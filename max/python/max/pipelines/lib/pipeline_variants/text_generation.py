@@ -15,10 +15,11 @@
 from __future__ import annotations
 
 import dataclasses
+import gc
 import json
 import logging
 from abc import abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from os import environ
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic
@@ -42,7 +43,7 @@ from max.graph.weights import (
     load_weights,
     weights_format,
 )
-from max.nn import ReturnLogits
+from max.nn.outputs import ReturnLogits
 from max.pipelines.context import (
     BatchLogitsProcessor,
     LogProbabilities,
@@ -53,12 +54,16 @@ from max.pipelines.context import (
 from max.pipelines.context.exceptions import (  # noqa: F401 (for docstring)
     InputError,
 )
-from max.pipelines.kv_cache import PagedKVCacheManagerInterface, load_kv_manager
+from max.pipelines.kv_cache import (
+    NullKVCache,
+    PagedKVCacheManagerInterface,
+    load_kv_manager,
+)
 from max.pipelines.lib.vision_encoder_cache import (
     SupportsPooledVisionMetrics,
-    SupportsVisionEncoding,
     VisionEncoderCache,
     as_vision_context_batches,
+    vision_encoding,
 )
 from max.pipelines.modeling.eager_validation import (
     eager_usage_validator,
@@ -73,6 +78,7 @@ from max.pipelines.modeling.types import (
 )
 from max.profiler import Tracer, traced
 from max.support.algorithm import flatten2d
+from max.tensor.compilation import CompiledCallable
 
 from ._label_scoring import BatchLabelScorer
 from .utils import StructuredOutputHelper, update_context_and_prepare_responses
@@ -86,22 +92,18 @@ from max.pipelines.sampling import (
     apply_logits_processors,
 )
 
-from ..graph_specs import (
-    CompiledArtifacts,
-    GraphRole,
-    GraphSpec,
-    compile_graphs,
-    init_graphs,
-)
+from .. import memory_ledger
+from ..graph_specs import GraphRole, GraphSpec, compile_and_init_graphs
 from ..interfaces import (
     ModelInputs,
     ModelOutputs,
     PipelineModel,
     PipelineModelWithKVCache,
 )
-from ..memory_estimation import MemoryPlan
+from ..memory_plan import MemoryPlan
 from ..utils import CompilationTimer
 from ..vision_encoder_cache import VideoEncoderMetrics, VisionEncoderMetrics
+from ..weight_transform import WeightEntry
 
 logger = logging.getLogger("max.pipelines")
 
@@ -112,7 +114,7 @@ def load_sampler_graphs(
     device: DeviceRef,
     vocab_size: int | None,
     custom_extensions: Sequence[Path] = (),
-) -> tuple[CompiledArtifacts, dict[str, Model]]:
+) -> dict[str, CompiledCallable[..., Any]]:
     """Compiles the sampler, and the bitmask sampler if constraints may fire.
 
     The bitmask sampler compiles when ``needs_bitmask_constraints`` is set.
@@ -126,7 +128,7 @@ def load_sampler_graphs(
         custom_extensions: Paths to custom kernel libraries the samplers use.
 
     Returns:
-        The compiled artifacts, and the initialized models keyed by role: the
+        The compiled, initialized samplers keyed by role: the
         :attr:`GraphRole.SAMPLER` role, and the
         :attr:`GraphRole.SAMPLER_BITMASK` role if compiled.
     """
@@ -149,8 +151,7 @@ def load_sampler_graphs(
                 custom_extensions=custom_extensions,
             )
         sampler_timer.mark_build_complete()
-        artifacts = compile_graphs(session, specs)
-        return artifacts, init_graphs(session, artifacts, specs)
+        return compile_and_init_graphs(session, specs)
 
 
 @dataclasses.dataclass
@@ -176,9 +177,14 @@ class TextGenerationPipelineInterface(
     _devices: list[Device]
     _pipeline_model: PipelineModelWithKVCache[TextGenerationContextType]
 
-    compiled_artifacts: CompiledArtifacts
+    compiled_modules: Mapping[str, CompiledCallable[..., Any]]
     """The graphs this pipeline compiled, by role, for export: the model's,
     then the sampler's."""
+
+    @property
+    def weight_naming(self) -> Mapping[str, Sequence[WeightEntry]]:
+        """The entries that name each of the model's graphs' weights, by role."""
+        return self._pipeline_model.weight_naming
 
     @property
     @abstractmethod
@@ -322,25 +328,48 @@ class TextGenerationPipeline(
                 memory_plan=memory_plan,
             )
 
-        available_cache_memory = memory_plan.available_cache_memory
         kv_params = self._pipeline_model.kv_params
-        self._kv_manager = load_kv_manager(
-            params=kv_params,
-            max_batch_size=max_batch_size,
-            max_seq_len=self._pipeline_model.max_seq_len,
-            session=session,
-            available_cache_memory=available_cache_memory,
-            is_di_enabled=pipeline_config.runtime.is_disaggregated,
-            model_name=pipeline_config.model.model_name,
-            max_num_input_tokens=pipeline_config.runtime.max_num_input_tokens,
+        self.memory_plan = memory_plan
+        """The plan the pipeline runs with, its KV budget filled in."""
+        self.memory_ledger: memory_ledger.Ledger | None = None
+        """The warmups' measurement, once :meth:`size_kv_cache` ran."""
+        # With no budget planned, the pipeline builds against the null page
+        # and memory_ledger.size_kv_cache swaps the real cache in once the
+        # weights are resident (and the warmups measured, when they run).
+        measuring = (
+            memory_plan.available_cache_memory is None
+            and memory_ledger.sizes_after_load(self._devices)
+        )
+        self._kv_manager: PagedKVCacheManagerInterface = (
+            NullKVCache(
+                params=kv_params,
+                max_batch_size=max_batch_size,
+                max_seq_len=self._pipeline_model.max_seq_len,
+                max_num_input_tokens=pipeline_config.runtime.max_num_input_tokens,
+            )
+            if measuring
+            else load_kv_manager(
+                params=kv_params,
+                max_batch_size=max_batch_size,
+                max_seq_len=self._pipeline_model.max_seq_len,
+                session=session,
+                available_cache_memory=memory_plan.available_cache_memory,
+                is_di_enabled=pipeline_config.runtime.is_disaggregated,
+                model_name=pipeline_config.model.model_name,
+                max_num_input_tokens=pipeline_config.runtime.max_num_input_tokens,
+            )
         )
 
         self._encoder_cache: VisionEncoderCache[TextAndVisionContext] | None = (
             None
         )
-        if isinstance(self._pipeline_model, SupportsVisionEncoding):
+        self._vision_encoding = vision_encoding(self._pipeline_model)
+        if self._vision_encoding is not None:
+            # A block reservation is carved from the measured budget, so
+            # the warmups run with the entry-count cache, which reserves
+            # nothing.
             self._encoder_cache = VisionEncoderCache[TextAndVisionContext](
-                plan=memory_plan.vision_cache_plan,
+                plan=None if measuring else memory_plan.vision_cache_plan,
                 devices=self._devices,
             )
 
@@ -352,19 +381,30 @@ class TextGenerationPipeline(
             else self._devices[0]
         )
         sampler_device_ref = DeviceRef.from_device(self._sampler_device)
-
-        sampler_artifacts, samplers = load_sampler_graphs(
-            session, pipeline_config, sampler_device_ref, self.vocab_size
+        sampler_extensions = (
+            ()
+            if self._sampler_device.is_host
+            else self._pipeline_model.sampler_custom_extensions
         )
-        self._sampler_with_bitmask: Model | None = samplers.get(
-            GraphRole.SAMPLER_BITMASK
+
+        samplers = load_sampler_graphs(
+            session,
+            pipeline_config,
+            sampler_device_ref,
+            self.vocab_size,
+            custom_extensions=sampler_extensions,
+        )
+        bitmask_sampler = samplers.get(GraphRole.SAMPLER_BITMASK)
+        self._sampler_with_bitmask: Model | None = (
+            bitmask_sampler.engine_model if bitmask_sampler else None
         )
         self._sampler_without_bitmask: Model | None = samplers[
             GraphRole.SAMPLER
-        ]
-        self.compiled_artifacts = (
-            self._pipeline_model.compiled_artifacts | sampler_artifacts
-        )
+        ].engine_model
+        self.compiled_modules = {
+            **self._pipeline_model.compiled_modules,
+            **samplers,
+        }
 
         # Pre-allocate pinned buffer for D2H token copies only when the
         # bitmask path is wired in. This buffer is used for async token
@@ -389,6 +429,39 @@ class TextGenerationPipeline(
                 pipeline_config, self._sampler_device, max_batch_size
             )
         )
+
+        if measuring:
+            memory_ledger.size_kv_cache(self, memory_plan)
+
+    def install_kv_manager(
+        self,
+        kv_manager: PagedKVCacheManagerInterface | None,
+        memory_plan: MemoryPlan,
+    ) -> None:
+        """Replaces the KV cache the pipeline runs against.
+
+        :func:`~max.pipelines.lib.memory_ledger.size_kv_cache` swaps the
+        null cache the warmups ran against for the real one, passing
+        ``None`` first so the null cache is gone before the real one
+        claims its memory.
+
+        Args:
+            kv_manager: The cache, or ``None`` to drop the current one.
+            memory_plan: The plan the cache was sized with.
+        """
+        self._kv_manager = kv_manager  # type: ignore[assignment]
+        self._max_batch_size = memory_plan.planned_max_batch_size
+        self.memory_plan = memory_plan
+        if kv_manager is None:
+            gc.collect()
+        elif (
+            self._vision_encoding is not None
+            and memory_plan.vision_cache_plan is not None
+        ):
+            self._encoder_cache = VisionEncoderCache[TextAndVisionContext](
+                plan=memory_plan.vision_cache_plan,
+                devices=self._devices,
+            )
 
     @property
     def max_batch_size(self) -> int:
@@ -520,14 +593,14 @@ class TextGenerationPipeline(
         )
 
         if self._encoder_cache is not None:
-            assert isinstance(self._pipeline_model, SupportsVisionEncoding)
+            assert self._vision_encoding is not None
             vision_result = self._encoder_cache.run_vision_encode(
-                self._pipeline_model,
+                self._vision_encoding,
                 as_vision_context_batches(replica_batches),
                 self._devices,
             )
             self._encoder_cache.finalize_vision_inputs(
-                self._pipeline_model,
+                self._vision_encoding,
                 model_inputs,
                 self._devices,
                 vision_result,
@@ -602,36 +675,11 @@ class TextGenerationPipeline(
         # Prepare the batch.
         model_inputs, bitmask, flat_batch = self.prepare_batch(inputs.batches)
 
-        batch_processors: list[BatchLogitsProcessor] = []
-        if len(flat_batch) > 0:
-            # If structured output is present in the batch, use the sampler with bitmask.
-            sampler: Model
-            if bitmask is not None:
-                assert self._sampler_with_bitmask is not None, (
-                    "Sampler must be built with bitmask sampling"
-                )
-                sampler = self._sampler_with_bitmask
-            else:
-                assert self._sampler_without_bitmask is not None
-                sampler = self._sampler_without_bitmask
-
-            with Tracer("FusedSamplingProcessor"):
-                sampling_processor = FusedSamplingProcessor(
-                    sampler=sampler,
-                    pipeline_config=self._pipeline_config,
-                    context_batch=flat_batch,
-                    device=self._sampler_device,
-                    pinned_new_tokens=self._pinned_new_tokens,
-                    identity_logit_offsets=self._identity_logit_offsets,
-                    bitmask=bitmask,
-                    vocab_size=self.vocab_size,
-                )
-
-            batch_processors.append(sampling_processor)
-
         curr_step_inputs = model_inputs
         batch_log_probabilities: list[list[LogProbabilities | None]] = []
-        # Launch the forward pass.
+        # Launch the forward pass before building the sampling processor so
+        # its host-side setup overlaps the device forward, and so a model that
+        # returns `next_tokens` skips the sampler entirely.
         model_outputs = self._launch_forward_pass(
             curr_step_inputs, flat_batch, step=0
         )
@@ -646,64 +694,42 @@ class TextGenerationPipeline(
                 "Model must return logit_offsets when enable_variable_logits is True."
             )
 
-        # Execute the single step if the batch is not empty.
-        label_log_probabilities: dict[RequestID, list[float]] = {}
-        if len(flat_batch) > 0:
-            # Scoring precedes sampling: the sampler's penalty and min-token
-            # processors edit the logits buffer in place.
-            label_log_probabilities = self._label_scorer.score(
-                model_outputs, flat_batch
-            )
-            # Sample next token.
-            with Tracer("sample_next_token"):
-                sample_logits, sample_offsets = (
-                    sampling_processor.logits_for_sampling(
-                        logits=model_outputs.logits,
-                        next_token_logits=model_outputs.next_token_logits,
-                        logit_offsets=model_outputs.logit_offsets,
-                    )
-                )
-                apply_logits_processors(
-                    context_batch=flat_batch,
-                    batch_logits=sample_logits,
-                    batch_logit_offsets=sample_offsets,
-                    batch_processors=batch_processors,
-                )
-                new_tokens = sampling_processor.new_tokens
-                assert new_tokens is not None
-
-            if inputs.enable_log_probs:
-                with Tracer("compute_log_probabilities"):
-                    try:
-                        batch_log_probabilities.append(
-                            self._pipeline_model.compute_log_probabilities(
-                                self.session,
-                                curr_step_inputs,
-                                model_outputs,
-                                new_tokens,
-                                inputs.batch_top_log_probs,
-                                inputs.batch_echo,
-                            )
-                        )
-                    except NotImplementedError:
-                        logger.warning(
-                            "Unable to compute log probabilities for"
-                            f" {self._pipeline_config.model.model_path}"
-                        )
-                        batch_log_probabilities.append(
-                            [None for _ in flat_batch]
-                        )
-
         # Return early if the batch is empty.
         if len(flat_batch) == 0:
             return {}
 
-        # Do the copy to host for each token generated. The sampler output
-        # lives on the sampler device (the model device, or the host CPU when
-        # ``sample_on_host`` is set), so stage the D2H copy from there.
-        sampler_device = self._sampler_device
+        # Scoring precedes sampling: the sampler's penalty and min-token
+        # processors edit the logits buffer in place.
+        label_log_probabilities = self._label_scorer.score(
+            model_outputs, flat_batch
+        )
+
+        if model_outputs.next_tokens is not None:
+            if bitmask is not None:
+                raise AssertionError(
+                    "Model returned next_tokens for a batch with a "
+                    "structured-output bitmask."
+                )
+            next_tokens = model_outputs.next_tokens
+            # [B] -> [B, 1]
+            generated_tokens_device = next_tokens.view(
+                dtype=next_tokens.dtype, shape=(next_tokens.shape[0], 1)
+            )
+        else:
+            generated_tokens_device = self._sample(
+                inputs,
+                flat_batch,
+                bitmask,
+                curr_step_inputs,
+                model_outputs,
+                batch_log_probabilities,
+            )
+
+        # Do the copy to host for each token generated. The tokens live on
+        # whichever device produced them (the model device, or the host CPU
+        # when ``sample_on_host`` is set), so stage the D2H copy from there.
+        sampler_device = generated_tokens_device.device
         with Tracer("d2h_generated_tokens"):
-            generated_tokens_device = sampling_processor.generated_tokens
             # Staging memory keeps the d2h transfer async on accelerators.
             # Left tracked (no UNTRACKED) so to_numpy() waits for the copy.
             generated_tokens_host = Buffer(
@@ -729,10 +755,90 @@ class TextGenerationPipeline(
 
         # Update the cache lengths in our kv_cache manager.
         # This should be done after the contexts are updated.
+        self._pipeline_model.finalize_kv_cache_writes(inputs.flat_batch)
         for ctx in inputs.flat_batch:
             self._kv_manager.step(ctx)
 
         return res
+
+    def _sample(
+        self,
+        inputs: TextGenerationInputs[TextGenerationContextType],
+        flat_batch: list[TextGenerationContextType],
+        bitmask: npt.NDArray[np.int32] | None,
+        curr_step_inputs: ModelInputs,
+        model_outputs: ModelOutputs,
+        batch_log_probabilities: list[list[LogProbabilities | None]],
+    ) -> Buffer:
+        """Runs the sampler graph over the step's logits.
+
+        Appends this step's log probabilities to `batch_log_probabilities`
+        when the batch requests them, and returns the ``[B, 1]`` generated
+        tokens on the sampler device.
+        """
+        # If structured output is present in the batch, use the sampler with bitmask.
+        sampler: Model
+        if bitmask is not None:
+            assert self._sampler_with_bitmask is not None, (
+                "Sampler must be built with bitmask sampling"
+            )
+            sampler = self._sampler_with_bitmask
+        else:
+            assert self._sampler_without_bitmask is not None
+            sampler = self._sampler_without_bitmask
+
+        with Tracer("FusedSamplingProcessor"):
+            sampling_processor = FusedSamplingProcessor(
+                sampler=sampler,
+                pipeline_config=self._pipeline_config,
+                context_batch=flat_batch,
+                device=self._sampler_device,
+                pinned_new_tokens=self._pinned_new_tokens,
+                identity_logit_offsets=self._identity_logit_offsets,
+                bitmask=bitmask,
+                vocab_size=self.vocab_size,
+            )
+        batch_processors: list[BatchLogitsProcessor] = [sampling_processor]
+
+        # Sample next token.
+        with Tracer("sample_next_token"):
+            sample_logits, sample_offsets = (
+                sampling_processor.logits_for_sampling(
+                    logits=model_outputs.logits,
+                    next_token_logits=model_outputs.next_token_logits,
+                    logit_offsets=model_outputs.logit_offsets,
+                )
+            )
+            apply_logits_processors(
+                context_batch=flat_batch,
+                batch_logits=sample_logits,
+                batch_logit_offsets=sample_offsets,
+                batch_processors=batch_processors,
+            )
+            new_tokens = sampling_processor.new_tokens
+            assert new_tokens is not None
+
+        if inputs.enable_log_probs:
+            with Tracer("compute_log_probabilities"):
+                try:
+                    batch_log_probabilities.append(
+                        self._pipeline_model.compute_log_probabilities(
+                            self.session,
+                            curr_step_inputs,
+                            model_outputs,
+                            new_tokens,
+                            inputs.batch_top_log_probs,
+                            inputs.batch_echo,
+                        )
+                    )
+                except NotImplementedError:
+                    logger.warning(
+                        "Unable to compute log probabilities for"
+                        f" {self._pipeline_config.model.model_path}"
+                    )
+                    batch_log_probabilities.append([None for _ in flat_batch])
+
+        return sampling_processor.generated_tokens
 
     def _launch_forward_pass(
         self,

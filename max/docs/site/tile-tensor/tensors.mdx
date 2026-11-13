@@ -59,21 +59,6 @@ of values. This is reflected by the tensor's `element_size`, which is derived
 from its `Engine` parameter (`DefaultEngine[element_width=N]`). For more
 information, see [Vectorizing tensors](#vectorizing-tensors).
 
-:::note TileTensor and LayoutTensor
-
-`TileTensor` is essentially a new version of
-[`LayoutTensor`](/api/mojo/layout/layout_tensor/LayoutTensor/). `TileTensor` is
-more memory-efficient and makes it much easier to mix compile-time and runtime
-dimensions. However, some operations that are supported on `LayoutTensor` aren't
-yet supported on `TileTensor`. For these operations, you can easily create a
-`LayoutTensor` from a `TileTensor` using
-[`to_layout_tensor()`](/api/mojo/layout/tile_tensor/TileTensor/#to_layout_tensor).
-This method requires non-vectorized `DefaultEngine` or `DevicePointerEngine`
-storage. The resulting view borrows the same memory; it doesn't allocate or
-extend the lifetime of the backing storage.
-
-:::
-
 Code snippets that show individual operations are context-dependent fragments:
 they assume an existing tensor, coordinates, and the relevant imports. The GPU
 examples define functions to call from a program with an available accelerator.
@@ -246,7 +231,7 @@ While `TileTensor` is often used on the GPU, you can also use it to create
 tensors for use on the CPU.
 
 To create a `TileTensor` for use on the CPU, you need a
-[`Layout`](/api/mojo/layout/tile_layout/Layout/) and a block of memory to store
+[`Layout`](/api/mojo/layout/layout/Layout/) and a block of memory to store
 the tensor data. A common way to allocate memory for a `TileTensor` is to use an
 [`Array`](https://mojolang.org/docs/std/collections/array/Array/) or a `List`:
 
@@ -308,7 +293,7 @@ comptime rows = 1024
 comptime columns = 1024
 comptime buf_size = rows * columns
 comptime layout = row_major[rows, columns]()
-var allocation = alloc[Float32]({count = buf_size})
+var allocation = alloc[Float32]({length = buf_size})
 var ptr = allocation.unsafe_ptr()
 unsafe_memset(ptr, 0, buf_size)
 var tensor = TileTensor(ptr, layout)
@@ -371,7 +356,7 @@ initializing a `TileTensor` from the CPU and passing it to a GPU kernel.
 from max.gpu import global_idx
 from max.gpu.host import DeviceContext
 from layout import TileTensor
-from layout.tile_layout import row_major
+from layout.layout import row_major
 
 def initialize_tensor_from_cpu_example() raises:
     comptime dtype = DType.float32
@@ -497,9 +482,9 @@ both tensors, instead of doing a bunch of math with thread and block indexes.
 The [`TileTensor` layouts](/tile-tensor/layouts/) page describes
 *tiled layouts*, which organize tensor elements by tile, so that all of the
 elements in a given tile are either contiguous in memory
-([`blocked_product()`](/api/mojo/layout/tile_layout/blocked_product/))
+([`blocked_product()`](/api/mojo/layout/layout/blocked_product/))
 or easily addressed by logical coordinates
-([`zipped_divide()`](/api/mojo/layout/tile_layout/zipped_divide/)).
+([`zipped_divide()`](/api/mojo/layout/layout/zipped_divide/)).
 
 These functions are distinct from the `TileTensor.tile()` method, which extracts
 a sub-tensor from a parent tensor. The `tile()` method works on both flat and
@@ -554,34 +539,33 @@ example, if the parent tensor has a row-major layout, as above, the extracted
 tile also has a row-major layout (with a stride of 1 between columns). But the
 stride between rows is the same as the parent's row stride.
 
-On a nested (tiled) parent layout, `tile()` behaves differently: instead of
-imposing its own grid, it slices one outer index per mode and returns the inner
-fragment at that position. This corresponds to the CuTe `local_tile` operation
-and is the common way to address a single register or shared-memory fragment of
-a tiled tensor.
+On a nested (tiled) parent layout, `tile()` reads each mode the way
+coordinates index it: the first leaf varies fastest. Tile `c` of size `t` along
+a mode starts at element `c * t` of that mode, and the tile keeps the leading
+leaves of each mode that it spans, with their strides. This matches the CuTe
+`local_tile` operation. When the first leaf of each mode is a fragment
+dimension, as in the output of `blocked_product()`, a tile of the fragment size
+is exactly one fragment.
 
-For a nested shape like `((2, 3), (2, 4))`—a 2x2 outer grid of 3x4 inner
-fragments—the tile sizes you pass are the *inner* dimensions, and you pass one
-coordinate per mode to select the *outer* grid position: the first coordinate
-selects the tile along the row mode, the second along the column mode.
+For the shape `((3, 2), (4, 2))`, a 2x2 grid of 3x4 fragments, pass the
+fragment dimensions as the tile size and one coordinate per mode to select the
+grid position: the first coordinate selects the tile along the row mode, the
+second along the column mode.
 
 ```mojo
 from std.collections import Array
-from layout import Coord, Idx, TileTensor
-from layout.tile_layout import row_major_nested
+from layout import TileTensor
+from layout.layout import blocked_product, row_major
 
-# A nested layout whose outer mode is a 2x2 grid of tiles and whose
-# inner mode is a 3x4 fragment: shape ((2, 3), (2, 4)).
-comptime grid_rows = 2
+# A tiled layout: a 2x2 grid of 3x4 fragments. `blocked_product()`
+# puts the fragment first in each mode: shape ((3, 2), (4, 2)).
 comptime frag_rows = 3
-comptime grid_cols = 2
 comptime frag_cols = 4
+comptime grid_rows = 2
+comptime grid_cols = 2
 comptime total = grid_rows * frag_rows * grid_cols * frag_cols
-var layout = row_major_nested(
-    Coord(
-        Coord(Idx[grid_rows], Idx[frag_rows]),
-        Coord(Idx[grid_cols], Idx[frag_cols]),
-    )
+var layout = blocked_product(
+    row_major[frag_rows, frag_cols](), row_major[grid_rows, grid_cols]()
 )
 def fragment_value(i: Int) {imm} -> Float32:
     return Float32(i)
@@ -589,25 +573,27 @@ def fragment_value(i: Int) {imm} -> Float32:
 var storage = Array[Float32, total](fill_with=fragment_value)
 var tensor = TileTensor(storage, layout)
 
-# On a nested parent, tile() slices one outer index per mode: the
-# first coordinate selects the tile along the row mode, the second
-# along the column mode. Here (1, 0) selects grid row 1, column 0,
-# returning that (frag_rows x frag_cols) fragment.
+# tile() indexes each mode first leaf first, so a frag_rows x frag_cols
+# tile covers exactly one fragment. Here (1, 0) selects grid row 1,
+# column 0.
 var fragment = tensor.tile[frag_rows, frag_cols](1, 0)
 ```
 
 The returned `fragment` is a rank-2 view of shape `(frag_rows, frag_cols)` whose
-strides are the parent's innermost sub-strides. See
-[`TileTensor` layouts](/tile-tensor/layouts/#nested-layouts) for how
-to construct nested layouts with
-[`row_major_nested()`](/api/mojo/layout/tile_layout/row_major_nested/)
-and
-[`col_major_nested()`](/api/mojo/layout/tile_layout/col_major_nested/).
+strides are the strides of each mode's first leaf. A tile that spans several
+leaves of a mode keeps them nested, so a 6x4 tile of this layout has the row
+mode `(3, 2)`. Along a nested mode, the tile size must be a product of the
+mode's leading leaves, the last one possibly cut to a divisor of its extent;
+any other size is a compile-time error. See
+[`TileTensor` layouts](/tile-tensor/layouts/#nested-layouts) for how to
+construct nested layouts with
+[`blocked_product()`](/api/mojo/layout/layout/blocked_product/)
+and other functions.
 
 ### Iterating over tiles
 
-`TileTensor` doesn't provide a tile iterator. To visit every tile in a tensor,
-loop over the tile coordinates and call `tile()` for each one:
+To visit every tile in a tensor, loop over the tile coordinates and call
+`tile()` for each one:
 
 ```mojo
 from std.math import ceildiv
@@ -624,14 +610,89 @@ for i in range(num_row_tiles):
 
 Because each tile is a view, this loop doesn't copy any data.
 
+### Stepping through a buffer of tiles
+
+When a buffer holds a sequence of equally shaped tiles, such as the stages of a
+pipelined shared-memory buffer,
+[`TileTensorIter`](/api/mojo/layout/tile_iterator/TileTensorIter/) steps
+through it one tile at a time. You create the iterator from a pointer to the
+buffer, the layout of one tile, and a `bound`: the buffer's size in elements.
+Dereferencing the iterator with `[]` (or calling `get()`) returns a `TileTensor`
+view of the current tile, and `+=` advances it:
+
+```mojo
+from std.collections import Array
+from layout import row_major
+from layout.tile_iterator import TileTensorIter
+
+comptime tile_rows = 4
+comptime tile_cols = 4
+comptime tile_size = tile_rows * tile_cols
+comptime num_tiles = 8
+comptime buf_size = num_tiles * tile_size
+var storage = Array[Int16, buf_size](
+    fill_with=lambda (i: Int) -> Int16: Int16(i)
+)
+
+# The tile layout's dimensions are all known, so the tiles sit back to
+# back: the iterator steps by the tile's element count.
+var tiles = TileTensorIter[.int16, _, _](
+    storage.unsafe_ptr(),
+    row_major[tile_rows, tile_cols](),
+    bound=buf_size,
+)
+for i in range(num_tiles):
+    var tile = tiles[]
+    # ... do something with the tile
+    tiles += 1
+```
+
+When the tile layout has run-time dimensions, or the tiles aren't back to back,
+pass the distance between consecutive tiles as `stride`, and optionally the
+first tile's position as `offset`, both in elements.
+
+An iterator created with `circular=True` wraps back to the start of the buffer
+when it reaches `bound`. This suits a multi-stage ring buffer, where the kernel
+computes on one stage while it fills the next. The `next()` method returns a
+copy of the iterator advanced by one tile (or by the number you pass), without
+moving the original:
+
+```mojo
+comptime num_stages = 3
+comptime ring_size = num_stages * tile_size
+var ring_storage = Array[Int16, ring_size](
+    fill_with=lambda (i: Int) -> Int16: Int16(i)
+)
+
+var stages = TileTensorIter[.int16, _, _, circular=True](
+    ring_storage.unsafe_ptr(),
+    row_major[tile_rows, tile_cols](),
+    bound=ring_size,
+)
+for k in range(8):
+    # Tile k lands in stage k % num_stages.
+    var stage = stages[]
+    # next() returns a copy that is one tile ahead, wrapping at bound.
+    var next_stage = stages.next()
+    # ... compute on stage while next_stage is being filled
+    stages += 1
+```
+
+Like `tile()`, the iterator never clips a tile. An iterator created with
+`masked=True` also stores a run-time count of valid rows, `num_valid_rows`,
+which you pass to the constructor, for tiles that reach past the edge of a
+tensor. The iterator doesn't shrink the tile, so pass that count as the bound
+when you copy the tile, as described in
+[Handling tensor boundaries](#handling-tensor-boundaries).
+
 ### Handling tensor boundaries
 
 The `tile()` method doesn't clip a tile at the edge of its parent tensor: the
 tile always has the shape you request. When a tensor's dimensions aren't
 multiples of the tile size, the last tile along each axis extends past the
 tensor's data, and accessing those positions reads or writes memory outside the
-tensor. (The legacy `LayoutTensor` type supports masked tiles that shrink at the
-boundary. `TileTensor` has no equivalent.)
+tensor. (A masked `TileTensorIter` carries a valid-row count without clipping
+the tile.)
 
 To process an incomplete edge tile, compare each position's coordinates in the
 parent tensor against the parent's dimensions before you access it:
@@ -723,8 +784,7 @@ scalar units, not vector elements.
 and the values in a vector must be contiguous in memory. For example, in
 a 2D row-major tensor, you can vectorize adjacent columns using a shape like
 `[1, 2]` or `[1, 4]`. For a column-major tensor, you can vectorize adjacent
-rows using a shape like `[4, 1]`. `LayoutTensor` supports vectorizing using
-a 2D vector shape.
+rows using a shape like `[4, 1]`.
 
 :::
 
@@ -944,7 +1004,7 @@ from max.gpu.host import DeviceContext
 from max.gpu.memory import async_copy_commit_group, async_copy_wait_all
 from layout import TileTensor, stack_allocation
 from layout.tile_io import GenericToSharedAsyncTileCopier, SharedToGenericTileCopier
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from std.sys import align_of
 
 

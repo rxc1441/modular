@@ -14,12 +14,21 @@
 #include "CABICallHelpers.h"
 #include "CABILowering.h"
 #include "LLVMLoweringUtils.h"
+#include "Mojo/KGENDialect/KGENTypes.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 using namespace mlir;
 using namespace mlir::LLVM;
 using namespace M::KGEN;
+
+bool M::KGEN::isSignedIntegerScalar(Type type) {
+  auto simd = dyn_cast<SIMDType>(type);
+  if (!simd || simd.getResolvedSize() != 1)
+    return false;
+  std::optional<KGENDType> dtype = simd.getResolvedDType();
+  return dtype && dtype->isSInt();
+}
 
 //===----------------------------------------------------------------------===//
 // CABICallHelper implementation
@@ -32,8 +41,9 @@ std::unique_ptr<CABIInfo> CABICallHelper::createABIHandler() const {
   return M::KGEN::createCABIInfo(triple, ctx, dataLayout);
 }
 
-Value CABICallHelper::createEntryBlockAlloca(
-    ConversionPatternRewriter &rewriter, Location loc, Type elemType) const {
+Value CABICallHelper::createEntryBlockAlloca(DirectRewriter &rewriter,
+                                             Location loc,
+                                             Type elemType) const {
   auto ptrType = LLVMPointerType::get(ctx);
 
   // Find the enclosing LLVM function.
@@ -52,25 +62,26 @@ Value CABICallHelper::createEntryBlockAlloca(
                           /*alignment=*/0);
 }
 
-Value CABICallHelper::bitcastViaMemory(
-    Value sourceValue, Type destType, Type allocType, Location loc,
-    ConversionPatternRewriter &rewriter) const {
+Value CABICallHelper::bitcastViaMemory(Value sourceValue, Type destType,
+                                       Type allocType, Location loc,
+                                       DirectRewriter &rewriter) const {
   Value alloca = createEntryBlockAlloca(rewriter, loc, allocType);
   StoreOp::create(rewriter, loc, sourceValue, alloca);
   return LoadOp::create(rewriter, loc, destType, alloca);
 }
 
-Value CABICallHelper::createOffsetGEP(
-    Value basePtr, int64_t byteOffset, Location loc,
-    ConversionPatternRewriter &rewriter) const {
+Value CABICallHelper::createOffsetGEP(Value basePtr, int64_t byteOffset,
+                                      Location loc,
+                                      DirectRewriter &rewriter) const {
   auto ptrType = LLVMPointerType::get(ctx);
   return GEPOp::create(rewriter, loc, ptrType, rewriter.getI8Type(), basePtr,
                        GEPArg(byteOffset), GEPNoWrapFlags::inbounds);
 }
 
-SmallVector<Value> CABICallHelper::prepareTwoRegisterArgument(
-    Value originalArg, Type firstType, Type secondType, Location loc,
-    ConversionPatternRewriter &rewriter) const {
+SmallVector<Value>
+CABICallHelper::prepareTwoRegisterArgument(Value originalArg, Type firstType,
+                                           Type secondType, Location loc,
+                                           DirectRewriter &rewriter) const {
   // Allocate struct containing both register types
   Type allocType = LLVMStructType::getLiteral(ctx, {firstType, secondType});
   Value alloca = createEntryBlockAlloca(rewriter, loc, allocType);
@@ -93,9 +104,11 @@ SmallVector<Value> CABICallHelper::prepareTwoRegisterArgument(
   return {first, second};
 }
 
-Value CABICallHelper::handleTwoRegisterReturn(
-    Value callResult, Type firstType, Type secondType, Type originalReturnType,
-    Location loc, ConversionPatternRewriter &rewriter) const {
+Value CABICallHelper::handleTwoRegisterReturn(Value callResult, Type firstType,
+                                              Type secondType,
+                                              Type originalReturnType,
+                                              Location loc,
+                                              DirectRewriter &rewriter) const {
   // Allocate struct containing both register types
   Type allocType = LLVMStructType::getLiteral(ctx, {firstType, secondType});
   Value alloca = createEntryBlockAlloca(rewriter, loc, allocType);
@@ -115,10 +128,9 @@ Value CABICallHelper::handleTwoRegisterReturn(
   return LoadOp::create(rewriter, loc, originalReturnType, alloca);
 }
 
-SmallVector<Value>
-CABICallHelper::prepareArg(const CoercionInfo &coercion, Value originalArg,
-                           Location loc,
-                           ConversionPatternRewriter &rewriter) const {
+SmallVector<Value> CABICallHelper::prepareArg(const CoercionInfo &coercion,
+                                              Value originalArg, Location loc,
+                                              DirectRewriter &rewriter) const {
   SmallVector<Value> result;
 
   if (coercion.isIdentity()) {
@@ -161,10 +173,11 @@ CABICallHelper::prepareArg(const CoercionInfo &coercion, Value originalArg,
   return result;
 }
 
-std::pair<SmallVector<Value>, Value> CABICallHelper::buildCallArgs(
-    ArrayRef<CoercionInfo> argClass, const CoercionInfo &retClass,
-    ValueRange originalArgs, Type origRetTy, Location loc,
-    ConversionPatternRewriter &rewriter) const {
+std::pair<SmallVector<Value>, Value>
+CABICallHelper::buildCallArgs(ArrayRef<CoercionInfo> argClass,
+                              const CoercionInfo &retClass,
+                              ValueRange originalArgs, Type origRetTy,
+                              Location loc, DirectRewriter &rewriter) const {
   SmallVector<Value> callArgs;
   Value sretPointer = nullptr;
 
@@ -187,7 +200,7 @@ std::pair<SmallVector<Value>, Value> CABICallHelper::buildCallArgs(
 Value CABICallHelper::extractReturn(const CoercionInfo &retClass,
                                     Value callResult, Value sretPointer,
                                     Type origRetTy, Location loc,
-                                    ConversionPatternRewriter &rewriter) const {
+                                    DirectRewriter &rewriter) const {
   if (retClass.useSRet) {
     // Load from sret pointer
     return LoadOp::create(rewriter, loc, origRetTy, sretPointer);
@@ -217,8 +230,7 @@ Value CABICallHelper::extractReturn(const CoercionInfo &retClass,
 
 CABICallPrep CABICallHelper::prepareCall(TypeRange argTypes,
                                          ValueRange argValues, Type origRetTy,
-                                         Location loc,
-                                         ConversionPatternRewriter &rewriter,
+                                         Location loc, DirectRewriter &rewriter,
                                          size_t numFixedArgs,
                                          bool isVariadic) const {
   auto handler = createABIHandler();
@@ -231,8 +243,11 @@ CABICallPrep CABICallHelper::prepareCall(TypeRange argTypes,
     llvmArgTypes.push_back(tc->convertType(t));
   Type llvmRetTy = origRetTy ? tc->convertType(origRetTy) : Type();
 
-  SignatureClassification sigClass =
-      handler->computeSignatureInfo(llvmArgTypes, llvmRetTy, loc, numFixedArgs);
+  SmallVector<bool> isArgSigned =
+      llvm::map_to_vector(argTypes, isSignedIntegerScalar);
+  SignatureClassification sigClass = handler->computeSignatureInfo(
+      llvmArgTypes, llvmRetTy, loc, CABIRole::caller(isArgSigned),
+      numFixedArgs);
 
   LLVMFunctionType sig = sigClass.getFunctionType(
       ctx, argValues.getTypes(), origRetTy, isVariadic, numFixedArgs);
@@ -257,7 +272,7 @@ static size_t getNumCallArgs(CallOp call) {
 
 Value CABICallHelper::finishCall(CallOp call, const CABICallPrep &prep,
                                  TailKind tailKind, Location loc,
-                                 ConversionPatternRewriter &rewriter) const {
+                                 DirectRewriter &rewriter) const {
   const SignatureClassification &sigClass = prep.classification;
 
   // A direct call lowers from the call-site attributes, so they must be set
@@ -273,15 +288,18 @@ Value CABICallHelper::finishCall(CallOp call, const CABICallPrep &prep,
         paramAttrs, [&](const NamedAttrList &attrs) -> Attribute {
           return attrs.getDictionary(ctx);
         })));
+  assert(sigClass.getResultAttrs(ctx).empty() &&
+         "Not expecting call-side result attrs");
 
-  // A tail call is only safe when the callee does not write through any
-  // pointer that lives in the caller's stack frame.  The sret alloca
-  // created by prepareCall lives in the caller's frame, so a tail call
-  // would free that frame before the callee stores its return value,
-  // producing a silent memory corruption (MOCO-3841).  Suppress the tail
-  // marker whenever sret is in use; non-sret returns are register-passed
-  // and remain eligible for tail-call optimization.
-  if (!sigClass.ret.useSRet)
+  // A tail call frees the caller's frame before the callee runs. The sret
+  // alloca and the copy behind a plain indirect argument live there; a
+  // `byval` pointee does not, since the attribute makes the call sequence
+  // copy it. See the requirements of `tail` in LLVM's LangRef.
+  bool usesCallerFrame = sigClass.ret.useSRet ||
+                         llvm::any_of(sigClass.args, [](const CoercionInfo &c) {
+                           return c.useIndirect && !c.useByval;
+                         });
+  if (!usesCallerFrame)
     applyTailKind(call, tailKind);
 
   if (!prep.retType)

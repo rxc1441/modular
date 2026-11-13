@@ -36,27 +36,28 @@ from max.graph import (
 )
 from max.graph import Module as GraphModule
 from max.graph.quantization import QuantizationEncoding
-from max.nn.comm import Signals
-from max.nn.comm.allreduce import Allreduce
-from max.nn.comm.ep import EPBatchManager
-from max.nn.data_parallelism import split_batch_replicated
-from max.nn.embedding import VocabParallelEmbedding
+from max.nn._graph_ops.data_parallel import split_batch_replicated
 from max.nn.kv_cache import (
     KVCacheInputsPerDevice,
     KVCacheParamInterface,
     PagedCacheValues,
 )
-from max.nn.layer import LayerList, Module
-from max.nn.linear import MLP, ColumnParallelLinear, Linear
-from max.nn.moe import MoE, MoEQuantized
-from max.nn.moe.expert_parallel import forward_moe_sharded_layers
-from max.nn.norm import RMSNorm
-from max.nn.rotary_embedding import Llama3RotaryEmbedding
-from max.nn.transformer.distributed_transformer import (
+from max.nn.legacy.comm import Signals
+from max.nn.legacy.comm.allreduce import Allreduce
+from max.nn.legacy.comm.ep import EPBatchManager
+from max.nn.legacy.embedding import VocabParallelEmbedding
+from max.nn.legacy.layer import LayerList, Module
+from max.nn.legacy.linear import MLP, ColumnParallelLinear, Linear
+from max.nn.legacy.moe import MoE, MoEQuantized
+from max.nn.legacy.moe.expert_parallel import forward_moe_sharded_layers
+from max.nn.legacy.norm import RMSNorm
+from max.nn.legacy.rotary_embedding import Llama3RotaryEmbedding
+from max.nn.legacy.transformer import DecoderOutputs, logits_outputs
+from max.nn.legacy.transformer.distributed_transformer import (
     DistributedLogitsPostprocessMixin,
-    ReturnLogits,
     forward_sharded_layers,
 )
+from max.nn.outputs import ReturnHiddenStates, ReturnLogits
 from max.pipelines.architectures.qwen3.layers.attention import Qwen3Attention
 from max.pipelines.architectures.qwen3.layers.moe import Qwen3MoEGate
 from max.pipelines.architectures.qwen3.model_config import Qwen3Config
@@ -258,7 +259,7 @@ def _dp_logits_postprocess(
     signal_buffers: list[BufferValue],
     devices: list[DeviceRef],
     return_logits: ReturnLogits,
-) -> tuple[TensorValue, ...]:
+) -> DecoderOutputs:
     """Logits postprocessing for DP mode.
 
     In DP mode each device has hidden states for its own batch shard. We gather
@@ -280,7 +281,7 @@ def _dp_logits_postprocess(
         DType.float32,
     )
 
-    return (last_logits,)
+    return logits_outputs(last_logits, None, None, ReturnHiddenStates.NONE, ())
 
 
 class Qwen3(DistributedLogitsPostprocessMixin, Module):
@@ -387,7 +388,7 @@ class Qwen3(DistributedLogitsPostprocessMixin, Module):
         signal_buffers: list[BufferValue],
         host_input_row_offsets: TensorValue | None = None,
         data_parallel_splits: TensorValue | None = None,
-    ) -> tuple[TensorValue, ...]:
+    ) -> DecoderOutputs:
         """Forward pass through the model.
 
         Args:
@@ -539,7 +540,7 @@ class Qwen3(DistributedLogitsPostprocessMixin, Module):
         """
         n_devices = len(self.devices)
 
-        def forward(*inputs: Value[Any]) -> tuple[TensorValue, ...]:
+        def forward(*inputs: Value[Any]) -> DecoderOutputs:
             if self.use_dp:
                 (
                     tokens,

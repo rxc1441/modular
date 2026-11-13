@@ -101,20 +101,15 @@ struct _DirHandle:
             raise Error("the directory '", path, "' does not exist")
 
         var handle = external_call[
-            "opendir", OptionalPointer[NoneType, UntrackedOrigin[mut=True]]
+            "opendir", Optional[Pointer[NoneType, UntrackedOrigin[mut=True]]]
         ](path.as_c_string_span())
 
-        if not handle:
-            var err = get_errno()
-            raise Error(
-                "unable to open the directory '",
-                path,
-                "'",
-                " Err: ",
-                String(err),
-            )
-
-        self._handle = handle.value()
+        match handle:
+            case .Some(handle):
+                self._handle = handle
+            case .None:
+                var err = get_errno()
+                raise Error(t"unable to open the directory '{path}' Err: {err}")
 
     def __deinit__(deinit self):
         """Closes the handle opened via popen."""
@@ -140,15 +135,12 @@ struct _DirHandle:
         """
         var res = List[String]()
 
-        while True:
-            var ep = external_call[
-                "readdir", OptionalPointer[_dirent_linux, MutUntrackedOrigin]
-            ](self._handle)
-            if not ep:
-                break
-            ref name = ep.unsafe_value().unsafe_take_pointee().name
+        while case .Some(ep) = external_call[
+            "readdir", Optional[Pointer[_dirent_linux, MutUntrackedOrigin]]
+        ](self._handle):
+            ref name = ep.unsafe_take_pointee().name
             var name_ptr = name.unsafe_ptr().unsafe_bitcast[Byte]()
-            var name_str = StringSlice(
+            var name_str = StringSpan(
                 unsafe_from_utf8=Span(
                     unsafe_ptr=name_ptr,
                     length=Int(
@@ -170,15 +162,12 @@ struct _DirHandle:
         """
         var res = List[String]()
 
-        while True:
-            var ep = external_call[
-                "readdir", OptionalPointer[_dirent_macos, MutUntrackedOrigin]
-            ](self._handle)
-            if not ep:
-                break
-            ref name = ep.unsafe_value().unsafe_take_pointee().name
+        while case .Some(ep) = external_call[
+            "readdir", Optional[Pointer[_dirent_macos, MutUntrackedOrigin]]
+        ](self._handle):
+            ref name = ep.unsafe_take_pointee().name
             var name_ptr = name.unsafe_ptr().unsafe_bitcast[Byte]()
-            var name_str = StringSlice(
+            var name_str = StringSpan(
                 unsafe_from_utf8=Span(
                     unsafe_ptr=name_ptr,
                     length=Int(
@@ -273,6 +262,10 @@ def _abort_report[
 
     comptime if is_apple_gpu():
         # FIXME: Remove after MOCO-3697 is fixed.
+        pass
+    elif is_gpu() and not CurrentPlugin.print_emit_fn:
+        # A GPU target without a print hook, such as one named only by its
+        # triple, has no way to report the message; `abort` still traps.
         pass
     elif is_gpu():
         # On GPU, gate the print to a single thread to avoid flooding the
@@ -648,6 +641,8 @@ def isatty(fd: Int) -> Bool:
         ```
     """
 
+    if fd < 0:
+        return False
     return RawFileDescriptor(c_int(fd)).isatty()
 
 

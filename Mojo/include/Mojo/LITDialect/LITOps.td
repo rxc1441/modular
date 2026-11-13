@@ -62,7 +62,6 @@ def LIT_FnOp : LITOp<"fn", [
   let arguments = (ins
     OptionalAttr<SymbolNameAttr>:$sym_name,
     OptionalAttr<StrAttr>:$sym_visibility,
-    OptionalAttr<KGEN_ParamDeclAttr>:$paramDecl,
     TypeAttrOf<LIT_FnTypeGeneratorType>:$funcTypeGenerator,
     TypeAttrOf<FunctionType>:$functionType,
     KGEN_ParamDeclArrayAttr:$params,
@@ -116,7 +115,6 @@ def LIT_FnOp : LITOp<"fn", [
     ArrayRef<ParamDeclAttr> getInputParams() { return getParams(); }
     Block *getBody() { return &getFunctionBody().back(); }
     Region *getCallableRegion() { return &getBodyRegion(); }
-    bool isOptionalSymbol() { return getParamDecl().has_value(); }
 
     /// Returns the result type of the MLIR function (not the user defined
     /// result type).  This is guaranteed to be present.
@@ -131,9 +129,12 @@ def LIT_FnOp : LITOp<"fn", [
     /// parameter bindings.
     TypedAttr getBoundReference(ParameterEvaluationContext &evalContext,
                                 ParameterExprArrayAttr bindings = {});
-    SymbolConstantAttr
+    FuncSymbolGenerator
     getBoundSymbolRef(ParameterEvaluationContext &evalContext,
                       ParameterExprArrayAttr bindings = {});
+    FuncSymbolGenerator
+    getBoundSymbolRef(ParameterEvaluationContext &evalContext,
+                      ArrayRef<TypedAttr> bindings);
 
     /// Return a GeneratorAttr that generates a FuncLiteralAttr for this
     /// function. `dischargedBodyConstraints` is an optional bitmask over the
@@ -365,7 +366,8 @@ def LIT_FileModuleOp : LITOp<"file_module", [
   let builders = [
     OpBuilder<(ins "StringAttr":$name)>
   ];
-  let assemblyFormat = "$sym_name attr-dict-with-keyword $bodyRegion";
+  let assemblyFormat =
+      "$sym_name $bodyRegion prop-dict attr-dict-with-keyword";
   let skipDefaultBuilders = 1;
 }
 
@@ -386,11 +388,19 @@ def LIT_PackageOp : LITOp<"package", [
     If the package was precompiled it may also contain:
     - The set of link dependencies for this package, `dependencies`.
 
+    A package marked `namespace` models a namespace: plain directories
+    spanning import roots, which group the packages within them but are not a
+    package themselves.
+
     Example:
 
     ```mlir
     lit.package @foo {
       lit.file_module @bar {
+      }
+    }
+    lit.package namespace @ns {
+      lit.package @baz {
       }
     }
     ```
@@ -402,7 +412,8 @@ def LIT_PackageOp : LITOp<"package", [
     OptionalAttr<LIT_DocStringAttr>:$docString,
     // References to the dependencies of this package.
     OptionalAttr<KGEN_LinkDependencyArrayAttr>:$dependencies,
-    OptionalAttr<LIT_DenseResourceElementsArrayAttr>:$externLLVMBitcodeModules
+    OptionalAttr<LIT_DenseResourceElementsArrayAttr>:$externLLVMBitcodeModules,
+    UnitAttr:$isNamespace
   );
   let regions = (region SizedRegion<1>:$bodyRegion);
 
@@ -414,7 +425,10 @@ def LIT_PackageOp : LITOp<"package", [
   let builders = [
     OpBuilder<(ins "StringAttr":$name)>
   ];
-  let assemblyFormat = "$sym_name attr-dict-with-keyword $bodyRegion";
+  let assemblyFormat = [{
+    (`namespace` $isNamespace^)? $sym_name $bodyRegion prop-dict
+    attr-dict-with-keyword
+  }];
   let hasVerifier = 1;
 }
 
@@ -467,8 +481,8 @@ def LIT_StructDeclOp : LITOp<"struct.decl", [
     TypeAttrOf<LIT_TraitType>:$canonicalTrait,
     UnitAttr:$synthetic,
     OptionalAttr<TypeAttr>:$nonmaterializableTarget,
-    OptionalAttr<KGEN_SymbolConstantAttr>:$moveInit,
-    OptionalAttr<KGEN_SymbolConstantAttr>:$copyInit,
+    OptionalAttr<KGEN_GeneratorAttr>:$moveInit,
+    OptionalAttr<KGEN_GeneratorAttr>:$copyInit,
     // This is the error message to produce if a non-destructible type needs an
     // implicit destructor call.
     OptionalAttr<StrAttr>:$linearTypeErrorMsg,
@@ -501,10 +515,11 @@ def LIT_StructDeclOp : LITOp<"struct.decl", [
   let assemblyFormat = [{
     $sym_name ``
     custom<StructParameterSpec>($params, $signature, $canonicalTrait) ``
-    custom<TypeConvention>($convention) attr-dict-with-keyword
+    custom<TypeConvention>($convention)
     (`\n` `move` custom<Symbol>($moveInit)^ ``)?
     (`\n` `copy` custom<Symbol>($copyInit)^ ``)?
-    custom<OptionalDecorators>($decorators) $fields
+    custom<OptionalDecorators>($decorators) $fields prop-dict
+    attr-dict-with-keyword
   }];
 
   let extraClassDeclaration = [{
@@ -534,7 +549,20 @@ def LIT_StructDeclOp : LITOp<"struct.decl", [
     ArrayAttr getSelectedAnnotations(int64_t fieldIndex);
 
     /// Get a bound reference to the struct type.
-    StructType bindReference(ArrayRef<TypedAttr> paramValues = {});
+    /// FIXME: this function is the major source of unbound attr in struct type,
+    /// which will be removed soonish.
+    StructType legacyBindReference(ArrayRef<TypedAttr> paramValues = {});
+
+    /// Get a type expression after binding the parameter value to the struct
+    /// decl.
+    TypedAttr bindReference(ParameterEvaluationContext *evalCtx,
+                            ArrayRef<TypedAttr> paramValues = {});
+
+    /// Get a fully bound struct type with the given parameter values.
+    /// The method assume that the provided parameter values will lead to a
+    /// fully bound struct type.
+    StructType bindAllReferences(ParameterEvaluationContext *evalCtx,
+                                 ArrayRef<TypedAttr> paramValues = {});
 
     /// Get whether this struct is compiler generated.
     bool isSynthetic();
@@ -585,7 +613,8 @@ def LIT_StructFieldOp : LITOp<"struct.field", [
     // library wraps as `reflect[T].field_annotation[field, index]`.
     DefaultValuedAttr<ArrayAttr, "{}">:$annotations
   );
-  let assemblyFormat = "custom<KeywordAsString>($name) attr-dict `:` $type";
+  let assemblyFormat =
+      "custom<KeywordAsString>($name) `:` $type prop-dict attr-dict";
 
   let builders = [
     OpBuilder<(ins "StringAttr":$name, "Type":$type)>,
@@ -633,7 +662,7 @@ def LIT_EnumCaseOp : LITOp<"enum.case", [HasParent<"StructDeclOp">]> {
     OptionalAttr<LIT_DocStringAttr>:$docString
   );
   let assemblyFormat = [{
-    custom<KeywordAsString>($name) (`:` $payloadTypes^)? attr-dict
+    custom<KeywordAsString>($name) (`:` $payloadTypes^)? prop-dict attr-dict
   }];
 
   let hasVerifier = 1;
@@ -767,7 +796,7 @@ def LIT_ExtensionDeclOp : LITOp<"extension.decl", [
   let assemblyFormat = [{
     $sym_name ``
     custom<StructParameterSpec>($params, $signature)
-    attr-dict-with-keyword $fields
+    $fields prop-dict attr-dict-with-keyword
   }];
 
   let extraClassDeclaration = [{
@@ -837,7 +866,8 @@ def LIT_TraitDeclOp : LITOp<"trait.decl", [
   let assemblyFormat = [{
     $sym_name ``
     custom<StructParameterSpec>($params, $signature, $canonicalTrait)
-    custom<TypeConvention>($convention) attr-dict-with-keyword $fields
+    custom<TypeConvention>($convention) $fields prop-dict
+    attr-dict-with-keyword
   }];
 
   let extraClassDeclaration = [{
@@ -934,7 +964,7 @@ def LIT_TryOp : LITOp<"try",
     ($label^)? ($err^ `:` type($err))? (`->` type($results)^)? $tryRegion
     `except` custom<RegionWithArgs>($exceptRegion)
     `else` custom<RegionWithArgs>($elseRegion)
-    (`finally` $finallyRegions^)? attr-dict
+    (`finally` $finallyRegions^)? prop-dict attr-dict
   }];
 
   let builders = [
@@ -1039,7 +1069,7 @@ def LIT_AliasDeclOp : LITOp<"alias.decl", [
     UnitAttr:$hasDocHiddenDecorator
   );
   let assemblyFormat = [{
-    custom<AliasDeclOpValue>($paramDecl, $value) attr-dict
+    custom<AliasDeclOpValue>($paramDecl, $value) prop-dict attr-dict
   }];
 
   let extraClassDeclaration = [{
@@ -1108,7 +1138,8 @@ def LIT_VarDeclOp : LITOp<"var.decl", [
   let builders = [
     OpBuilder<(ins "Type":$elementType, "StringRef":$name,
                    "StringRef":$originName,
-                   "VarDeclKind":$kind)>
+                   "VarDeclKind":$kind,
+                   CArg<"TypedAttr", "{}">:$addressSpace)>
   ];
   let extraClassDeclaration = [{
     bool isSynthetic();
@@ -1492,8 +1523,8 @@ def LIT_ImportOp : LITOp<"import", [NoRegionArguments, SymbolName,
   let regions = (region SizedRegion<1>:$bodyRegion);
 
   let assemblyFormat = [{
-    $sym_name `path` $modulePath
-    attr-dict-with-keyword $bodyRegion
+    $sym_name `path` $modulePath $bodyRegion prop-dict
+    attr-dict-with-keyword
   }];
 
   let skipDefaultBuilders = 1;
@@ -1666,7 +1697,8 @@ def LIT_OwnershipMarkDestroyedOp : LITOp<"ownership.mark_destroyed"> {
 
 class RefImmutType<string lhs, string rhs> : TypesMatchWith<
     "reference with mutability removed", lhs, rhs,
-    "llvm::cast<RefType>($_self).getWithMutability(false)">;
+    "llvm::isa<RefType>($_self) ? "
+    "llvm::cast<RefType>($_self).getWithMutability(false) : Type()">;
 
 def LIT_RefImmutOp : LITOp<"ref.immut", [RefImmutType<"ref", "result">]> {
   let summary = "Drop mutability from a reference";
@@ -1734,7 +1766,8 @@ def LIT_RefUpcastOp : LITOp<"ref.upcast", [Pure]> {
 // Given a `!lit.ref<X, life>`, return `!kgen.pointer<X>`.
 class RefPointerType<string lhs, string rhs> : TypesMatchWith<
     "reference as pointer type", lhs, rhs,
-    "llvm::cast<RefType>($_self).getAsPointerType()">;
+    "llvm::isa<RefType>($_self) ? "
+    "llvm::cast<RefType>($_self).getAsPointerType() : Type()">;
 
 def LIT_RefToPointerOp : LITOp<"ref.to_pointer",
                               [RefPointerType<"ref", "ptr">]> {
@@ -1762,27 +1795,30 @@ def LIT_RefFromPointerOp : LITOp<"ref.from_pointer",
   let summary = "Create an immortal reference from a pointer value";
   let description = [{
     This op converts a raw pointer to a reference with specified mutability and
-    origin.  When `startsUninit` is true, the reference is assumed to be
-    uninitialized but needs to be initialized before exit.  When false it is
-    assumed to be initialized and must be initialized on exit.
+    origin. `startUninit` and `endUninit` describe the referent's liveness
+    immediately before and after the operation, respectively. This represents
+    all four transitions: initialization, ownership transfer, and the two
+    no-op liveness states. The parser uses this for
+    `__get_address_as_uninit_lvalue` and `__get_address_as_owned_value`.
 
     ```mlir
     lit.ref.from_pointer %0, startUninit=true : !lit.ref<mut @Foo, life>
     ```
   }];
 
-  let arguments = (ins PointerType:$ptr, UnitAttr:$startUninit,
+  let arguments = (ins PointerType:$ptr, StrAttr:$name, UnitAttr:$startUninit,
                        UnitAttr:$endUninit);
   let results = (outs LIT_RefType:$ref);
   let assemblyFormat = [{
-    $ptr (`start_uninit` $startUninit^)? (`end_uninit` $endUninit^)?
+    $ptr $name (`start_uninit` $startUninit^)? (`end_uninit` $endUninit^)?
     `:` type($ref) attr-dict
   }];
 
   let builders = [
     // Create with a pointer and origin, to infer result type.
     OpBuilder<(ins "Value":$pointer, "TypedAttr":$origin,
-                   "bool":$startsUninit, "bool":$endsUninit)>,
+                   "StringAttr":$name, "bool":$startsUninit,
+                   "bool":$endsUninit)>,
   ];
 }
 
@@ -1801,7 +1837,7 @@ def LIT_RefFromPointerREPLOp : LITOp<"ref.from_pointer.repl",
 
   let arguments = (ins PointerType:$ptr, StrAttr:$name);
   let results = (outs LIT_RefType:$ref);
-  let assemblyFormat = "$ptr `:` type($ref) attr-dict";
+  let assemblyFormat = "$ptr $name `:` type($ref) attr-dict";
 }
 
 
@@ -2008,23 +2044,17 @@ def LIT_RefStoreOp : LITOp<"ref.store", [ReferenceElementType<"dest", "value">]>
 // MemcpyOp
 //===----------------------------------------------------------------------===//
 
-// Checks that all reference element types match.
-class EqualPointeeTypes<list<string> names> :
-    AllMatchSameOperatorTrait<
-        names, "llvm::cast<RefType>($_self.getType()).getElementType()",
-        "element types"
-    >;
-
-def LIT_MemcpyOp : LITOp<"memcpy", [EqualPointeeTypes<["src", "dst"]>]> {
+def LIT_MemcpyOp : LITOp<"memcpy"> {
   let summary = "memcpy operation";
   let description = [{
     Performs an in-memory copy operation between the source reference and
     destination reference. The source reference may either be mutable or
     immutable; the destination reference must be mutable. Unlike regular
     memcpy, this op doesn't work on bytes - it does a whole-value copy of the
-    references' element type. The two references may have differing address
-    space qualifiers. The destination is considered 'initialized' by this
-    operation.
+    references' element type. The element types must be canonically equal, so
+    they may differ in type sugar such as aliases. The two references may have
+    differing address space qualifiers. The destination is considered
+    'initialized' by this operation.
 
     Example:
 
@@ -2038,6 +2068,7 @@ def LIT_MemcpyOp : LITOp<"memcpy", [EqualPointeeTypes<["src", "dst"]>]> {
   let arguments = (ins LIT_RefType:$src, LIT_RefType:$dst);
   let results = (outs);
   let assemblyFormat = "$src `,` $dst attr-dict `:` type($src) `->` type($dst)";
+  let hasVerifier = 1;
 }
 
 //===----------------------------------------------------------------------===//
@@ -2128,6 +2159,47 @@ def LIT_RefPackExtractOp : LITOp<"ref.pack.extract",
   let assemblyFormat = [{
     $pack `[` custom<IndexParamValue>($index) `]` attr-dict `:` type($pack)
   }];
+}
+
+//===----------------------------------------------------------------------===//
+// RefPackConcatOp
+//===----------------------------------------------------------------------===//
+
+def LIT_RefPackConcatOp : LITOp<"ref.pack.concat", [Pure]> {
+  let summary = "concatenate reference packs";
+  let description = [{
+    The `lit.ref.pack.concat` operation makes one reference pack from the
+    elements of its operands, in sequence. The operation must have one or more
+    operands.
+
+    All operands have the same element type, address space and origin as the
+    result.
+
+    The variadic element list of the result is the `#kgen.param_list.concat` of
+    the lists of the operands. An element list can be parametric. With one
+    operand, the result can also have the list of the operand, because a
+    `#kgen.param_list.concat` of one parametric list does not fold.
+
+    Example:
+
+    ```mlir
+    %0 = lit.ref.pack.concat(%a, %b)
+      : !lit.ref.pack<:param_list<!kgen.type> [index], imm #lit.any.origin>,
+        !lit.ref.pack<:param_list<!kgen.type> Ts, imm #lit.any.origin>
+     -> !lit.ref.pack<:param_list<!kgen.type>
+          #kgen.param_list.concat<#kgen.param_list<[index], Ts>
+            : !kgen.param_list<param_list<type>>>, imm #lit.any.origin>
+    ```
+  }];
+
+  let arguments = (ins Variadic<LIT_RefPackType>:$packs);
+  let results = (outs LIT_RefPackType:$result);
+  let assemblyFormat = [{
+    `(` $packs `)` attr-dict `:` type($packs) `->` type($result)
+  }];
+
+  let hasVerifier = 1;
+  let hasFolder = 1;
 }
 
 //===----------------------------------------------------------------------===//

@@ -34,11 +34,13 @@ from max.algorithm.reduction import (
 from kv_cache.types import KVCacheT
 from layout import (
     Coord,
+    Idx,
     TileTensor,
     UNKNOWN_VALUE,
+    coord,
     row_major,
 )
-from layout.coord import coord_to_index_list
+from layout.coord import DynamicCoord, coord_to_index_list
 from layout.tile_tensor import stack_allocation as tt_stack_allocation
 from linalg.accumulate import _Accumulator
 from linalg.matmul.cpu.apple_accelerate import (
@@ -111,9 +113,9 @@ struct _Matmul[dtype: DType, simd_width: Int]:
         tile_m: Int, tile_n: Int
     ](
         K: Int,
-        a_ptr: UnsafePointer[Scalar[Self.dtype], _],
+        a_ptr: Pointer[Scalar[Self.dtype], _],
         a_stride: Int,
-        b_ptr: UnsafePointer[Scalar[Self.dtype], _],
+        b_ptr: Pointer[Scalar[Self.dtype], _],
         b_stride: Int,
         mut c_tile: _Accumulator[Self.dtype, tile_m, tile_n, Self.simd_width],
     ):
@@ -127,21 +129,21 @@ struct _Matmul[dtype: DType, simd_width: Int]:
             var a_tile = Array[_, tile_m](
                 fill_with=lambda (m: Int) -> SIMD[
                     Self.dtype, lane_count
-                ]: ak_ptr.load[width=lane_count](m * a_stride)
+                ]: ak_ptr.unsafe_load[width=lane_count](m * a_stride)
             )
 
-            ak_ptr += lane_count
+            ak_ptr = ak_ptr.unsafe_offset(lane_count)
 
             comptime for k in range(lane_count):
                 comptime for n in range(tile_n):
-                    var b_data = bk_ptr.load[width=Self.simd_width](
+                    var b_data = bk_ptr.unsafe_load[width=Self.simd_width](
                         n * Self.simd_width
                     )
 
                     comptime for m in range(tile_m):
                         c_tile.fma(m, n, a_tile[m][k], b_data)
 
-                bk_ptr += b_stride
+                bk_ptr = bk_ptr.unsafe_offset(b_stride)
 
         tile[[Self.simd_width, 1]](0, K, loop_body)
         # TODO(MOCO-2074): Suppress false positive unused var warning.
@@ -154,9 +156,9 @@ struct _Matmul[dtype: DType, simd_width: Int]:
         tile_m: Int, tile_n: Int
     ](
         K: Int,
-        a_ptr: UnsafePointer[Scalar[Self.dtype], _],
+        a_ptr: Pointer[Scalar[Self.dtype], _],
         a_stride: Int,
-        b_ptr: UnsafePointer[Scalar[Self.dtype], _],
+        b_ptr: Pointer[Scalar[Self.dtype], _],
         b_stride: Int,
         mut c_tile: _Accumulator[Self.dtype, tile_m, tile_n, Self.simd_width],
     ):
@@ -173,18 +175,18 @@ struct _Matmul[dtype: DType, simd_width: Int]:
 
             comptime for k in range(unroll_factor):
                 comptime for n in range(tile_n):
-                    b_tile[n] = bk_ptr.load[width=Self.simd_width](
+                    b_tile[n] = bk_ptr.unsafe_load[width=Self.simd_width](
                         n * Self.simd_width
                     )
 
                 comptime for m in range(tile_m):
-                    var a_data = ak_ptr.load(m * a_stride)
+                    var a_data = ak_ptr.unsafe_load(m * a_stride)
 
                     comptime for n in range(tile_n):
                         c_tile.fma(m, n, a_data, b_tile[n])
 
-                ak_ptr += 1
-                bk_ptr += b_stride
+                ak_ptr = ak_ptr.unsafe_offset(1)
+                bk_ptr = bk_ptr.unsafe_offset(b_stride)
 
         tile[[2, 1]](0, K, loop_body)
         # TODO(MOCO-2074): Suppress false positive unused var warning.
@@ -197,10 +199,10 @@ struct _Matmul[dtype: DType, simd_width: Int]:
         M: Int,
         N: Int,
         K: Int,
-        a_ptr: UnsafePointer[Scalar[Self.dtype], _],
+        a_ptr: Pointer[Scalar[Self.dtype], _],
         a_stride: Int,
-        b_ptr: UnsafePointer[Scalar[Self.dtype], _],
-        c_ptr: UnsafePointer[mut=True, Scalar[Self.dtype], _],
+        b_ptr: Pointer[Scalar[Self.dtype], _],
+        c_ptr: MutPointer[Scalar[Self.dtype], _],
         c_stride: Int,
         accumulate: Bool = False,
     ):
@@ -234,15 +236,15 @@ struct _Matmul[dtype: DType, simd_width: Int]:
 
                 c_tile.store(cn_ptr, c_stride)
 
-                bn_ptr += tile_n * Self.simd_width
-                cn_ptr += tile_n * Self.simd_width
+                bn_ptr = bn_ptr.unsafe_offset(tile_n * Self.simd_width)
+                cn_ptr = cn_ptr.unsafe_offset(tile_n * Self.simd_width)
 
             tile[Self._matmul_config.col_sizes](
                 0, ceildiv(N, Self.simd_width), process_cols
             )
 
-            am_ptr += tile_m * a_stride
-            cm_ptr += tile_m * c_stride
+            am_ptr = am_ptr.unsafe_offset(tile_m * a_stride)
+            cm_ptr = cm_ptr.unsafe_offset(tile_m * c_stride)
 
             # TODO(MOCO-2074): Suppress false positive unused var warning.
             _ = bn_ptr
@@ -259,7 +261,7 @@ struct _Matmul[dtype: DType, simd_width: Int]:
         InputBFnType: Self._input_fn_type, //, static_k: Int
     ](
         input_b_fn: InputBFnType,
-        packed_ptr: UnsafePointer[mut=True, Scalar[Self.dtype], _],
+        packed_ptr: MutPointer[Scalar[Self.dtype], _],
         N: Int,
         dynamic_k: Int,
     ):
@@ -286,17 +288,18 @@ struct _Matmul[dtype: DType, simd_width: Int]:
                 # input tensor.
                 comptime for i in range(transpose_width):
                     var val = input_b_fn[simd_width=transpose_width](n + i, k)
-                    transpose_buffer.store_linear[width=transpose_width](
-                        Index(i, 0), val
+                    transpose_buffer.store[alignment=align_of[type_of(val)]()](
+                        coord[i, 0], val
                     )
 
                 transpose_inplace[4, 4](transpose_buffer)
 
                 comptime for i in range(transpose_width):
-                    var val = transpose_buffer.load_linear[
-                        width=transpose_width
-                    ](Index(i, 0))
-                    packed_ptr.store((k + i) * aligned_n + n, val)
+                    var val = transpose_buffer.load[
+                        width=transpose_width,
+                        alignment=align_of[SIMD[Self.dtype, transpose_width]](),
+                    ](coord[i, 0])
+                    packed_ptr.unsafe_store((k + i) * aligned_n + n, val)
 
             else:
                 # Fallback to strided loads and stores of the tensors.
@@ -308,7 +311,7 @@ struct _Matmul[dtype: DType, simd_width: Int]:
                     var val = input_b_fn[simd_width=tile_k](n + nn, k)
 
                     comptime for kk in range(tile_k):
-                        packed_ptr.store(
+                        packed_ptr.unsafe_store(
                             (k + kk) * aligned_n + (n + nn), val[kk]
                         )
 
@@ -318,7 +321,8 @@ struct _Matmul[dtype: DType, simd_width: Int]:
         if aligned_n != N:
             for k in range(K):
                 unsafe_memset_zero(
-                    packed_ptr + k * aligned_n + N, aligned_n - N
+                    packed_ptr.unsafe_offset(k * aligned_n).unsafe_offset(N),
+                    aligned_n - N,
                 )
 
     @inline(.never)
@@ -327,7 +331,7 @@ struct _Matmul[dtype: DType, simd_width: Int]:
         InputBFnType: Self._input_fn_type
     ](
         input_b_fn: InputBFnType,
-        packed_ptr: UnsafePointer[mut=True, Scalar[Self.dtype], _],
+        packed_ptr: MutPointer[Scalar[Self.dtype], _],
         N: Int,
         K: Int,
     ):
@@ -340,14 +344,14 @@ struct _Matmul[dtype: DType, simd_width: Int]:
             @inline(.always)
             def packed_copy[_simd_width: Int](idx: Int) {var _k, imm}:
                 var val = input_b_fn[_simd_width](idx, _k)
-                output_ptr.store(idx, val)
+                output_ptr.unsafe_store(idx, val)
 
             tile[Self._matmul_config.pack_sizes](0, N, packed_copy)
 
             if aligned_n != N:
-                unsafe_memset_zero(output_ptr + N, aligned_n - N)
+                unsafe_memset_zero(output_ptr.unsafe_offset(N), aligned_n - N)
 
-            output_ptr += aligned_n
+            output_ptr = output_ptr.unsafe_offset(aligned_n)
 
     @inline(.never)
     @staticmethod
@@ -357,8 +361,8 @@ struct _Matmul[dtype: DType, simd_width: Int]:
         input_b_fn: InputBFnType,
         N: Int,
         dynamic_k: Int,
-        a_ptr: UnsafePointer[Scalar[Self.dtype], _],
-        c_ptr: UnsafePointer[mut=True, Scalar[Self.dtype], _],
+        a_ptr: Pointer[Scalar[Self.dtype], _],
+        c_ptr: MutPointer[Scalar[Self.dtype], _],
     ):
         var K = static_k if static_k != UNKNOWN_VALUE else dynamic_k
         var cn_ptr = c_ptr
@@ -374,7 +378,7 @@ struct _Matmul[dtype: DType, simd_width: Int]:
                 mut accum: Array[SIMD[Self.dtype, _simd_width], tile_n],
             ) {imm}:
                 for _k in range(start, end, _simd_width):
-                    var a_data = a_ptr.load[width=_simd_width](_k)
+                    var a_data = a_ptr.unsafe_load[width=_simd_width](_k)
 
                     comptime for nn in range(tile_n):
                         var b_data = input_b_fn[_simd_width](n + nn, _k)
@@ -411,9 +415,9 @@ struct _Matmul[dtype: DType, simd_width: Int]:
             do_reduce(simd_loop_end, K, scalar_accum)
 
             comptime for nn in range(tile_n):
-                cn_ptr.store(nn, scalar_accum[nn])
+                cn_ptr.unsafe_store(nn, scalar_accum[nn])
 
-            cn_ptr += tile_n
+            cn_ptr = cn_ptr.unsafe_offset(tile_n)
 
         tile[[4, 1]](0, N, process_cols)
         # TODO(MOCO-2074): Suppress false positive unused var warning.
@@ -428,8 +432,8 @@ struct _Matmul[dtype: DType, simd_width: Int]:
         input_b_fn: InputBFnType,
         N: Int,
         K: Int,
-        a_ptr: UnsafePointer[Scalar[Self.dtype], _],
-        c_ptr: UnsafePointer[mut=True, Scalar[Self.dtype], _],
+        a_ptr: Pointer[Scalar[Self.dtype], _],
+        c_ptr: MutPointer[Scalar[Self.dtype], _],
         accumulate: Bool = False,
     ):
         var cn_ptr = c_ptr
@@ -443,10 +447,10 @@ struct _Matmul[dtype: DType, simd_width: Int]:
                 accum = b_data.fma(a_ptr[k], accum)
 
             if accumulate:
-                accum += cn_ptr.load[width=_simd_width]()
+                accum += cn_ptr.unsafe_load[width=_simd_width]()
 
-            cn_ptr.store(accum)
-            cn_ptr += _simd_width
+            cn_ptr.unsafe_store(accum)
+            cn_ptr = cn_ptr.unsafe_offset(_simd_width)
 
         tile[Self._matmul_config.gemv_sizes](0, N, process_cols)
         # TODO(MOCO-2074): Suppress false positive unused var warning.
@@ -465,10 +469,10 @@ struct _Matmul[dtype: DType, simd_width: Int]:
         M: Int,
         N: Int,
         K: Int,
-        a_ptr: UnsafePointer[Scalar[Self.dtype], _],
+        a_ptr: Pointer[Scalar[Self.dtype], _],
         a_stride: Int,
-        packed_ptr: UnsafePointer[mut=True, Scalar[Self.dtype], _],
-        c_ptr: UnsafePointer[mut=True, Scalar[Self.dtype], _],
+        packed_ptr: MutPointer[Scalar[Self.dtype], _],
+        c_ptr: MutPointer[Scalar[Self.dtype], _],
         c_stride: Int,
         accumulate: Bool = False,
     ) raises:
@@ -503,9 +507,9 @@ struct _Matmul[dtype: DType, simd_width: Int]:
                 Int32(c_stride),
                 Float32(1.0),
                 Float32(1.0) if accumulate else Float32(0.0),
-                c_ptr.bitcast[Float32](),
-                a_ptr.bitcast[Float32](),
-                packed_ptr.bitcast[Float32](),
+                c_ptr.unsafe_bitcast[Float32](),
+                a_ptr.unsafe_bitcast[Float32](),
+                packed_ptr.unsafe_bitcast[Float32](),
             )
 
         Self._matmul_packed(
@@ -578,10 +582,10 @@ struct _FlashAttention[
         ) -> SIMD[Self.dtype, simd_width],
     ](
         mask_fn: MaskFnType,
-        qk_block_ptr: UnsafePointer[mut=True, Scalar[Self.dtype], _],
-        o_block_ptr: UnsafePointer[mut=True, Scalar[Self.dtype], _],
-        max_vals: UnsafePointer[mut=True, Scalar[Self.dtype], _],
-        sum_vals: UnsafePointer[mut=True, Scalar[Self.dtype], _],
+        qk_block_ptr: MutPointer[Scalar[Self.dtype], _],
+        o_block_ptr: MutPointer[Scalar[Self.dtype], _],
+        max_vals: TileTensor[mut=True, Self.dtype, ...],
+        sum_vals: TileTensor[mut=True, Self.dtype, ...],
         count_m: Int,
         count_n: Int,
         kv_seq_cnt: Int,
@@ -606,7 +610,7 @@ struct _FlashAttention[
             def pass1_input_gen_fn[
                 _dtype: DType, _simd_width: Int
             ](idx: Int) {imm} -> SIMD[_dtype, _simd_width]:
-                var val = qk_row_ptr.load[width=_simd_width](idx)
+                var val = qk_row_ptr.unsafe_load[width=_simd_width](idx)
                 return mask_fn(m, idx, val * scale.cast[Self.dtype]()).cast[
                     _dtype
                 ]()
@@ -616,7 +620,7 @@ struct _FlashAttention[
                 _dtype: DType, width: SIMDLength, rank: Int
             ](idx: Int, val: SIMD[_dtype, width]) {imm}:
                 qk_row.store[alignment=align_of[Self.dtype]()](
-                    Coord(idx), rebind[SIMD[Self.dtype, width]](val)
+                    (idx,), rebind[SIMD[Self.dtype, width]](val)
                 )
 
             # Update the row with the scale and mask. Find the maximum value
@@ -629,7 +633,7 @@ struct _FlashAttention[
                 _simd_max_elementwise,
                 output_fn,
                 qk_row.num_elements(),
-                max_vals[m],
+                max_vals.load[width=1]((m,)),
             )
 
             if do_sink:
@@ -639,7 +643,7 @@ struct _FlashAttention[
             def pass2_input_gen_fn[
                 _dtype: DType, _simd_width: Int
             ](idx: Int) {imm} -> SIMD[_dtype, _simd_width]:
-                var val = qk_row_ptr.load[width=_simd_width](idx)
+                var val = qk_row_ptr.unsafe_load[width=_simd_width](idx)
                 return rebind[SIMD[_dtype, _simd_width]](exp(val - max_val))
 
             # Update the row with the exponential of each value and accumulate
@@ -657,41 +661,42 @@ struct _FlashAttention[
             if do_sink:
                 accum_val += exp(sink_logit - max_val)
 
-            var fixup_val = exp(max_vals[m] - max_val)
+            var fixup_val = exp(max_vals.load[width=1]((m,)) - max_val)
 
             # Update the running maximum and sum for the row.
-            max_vals[m] = max_val
-            sum_vals[m] = sum_vals[m] * fixup_val + accum_val
+            max_vals.store((m,), max_val)
+            sum_vals.store(
+                (m,),
+                sum_vals.load[width=1]((m,)) * fixup_val + accum_val,
+            )
 
             @inline(.always)
             def do_correction[
                 _simd_width: Int
             ](idx: Int) {o_row_ptr, fixup_val, mut}:
-                var val = o_row_ptr.load[width=_simd_width](idx)
-                o_row_ptr.store(idx, val * fixup_val)
+                var val = o_row_ptr.unsafe_load[width=_simd_width](idx)
+                o_row_ptr.unsafe_store(idx, val * fixup_val)
 
             vectorize[Self.simd_width, unroll_factor=2](count_n, do_correction)
 
-            qk_row_ptr += Self._config.qk_block_n
-            o_row_ptr += Self._config.o_block_n
+            qk_row_ptr = qk_row_ptr.unsafe_offset(Self._config.qk_block_n)
+            o_row_ptr = o_row_ptr.unsafe_offset(Self._config.o_block_n)
 
     @staticmethod
     def run[
         q_origin: ImmOrigin,
         output_origin: Origin[mut=True],
-        InputQPtrFnType: def(IndexList[Self.rank]) -> UnsafePointer[
-            Scalar[Self.dtype], q_origin
-        ],
-        InputKFnType: def[simd_width: Int, rank: Int](IndexList[rank]) -> SIMD[
+        InputQPtrFnType: def(Coord) -> ImmPointer[Scalar[Self.dtype], q_origin],
+        InputKFnType: def[simd_width: Int](Coord) -> SIMD[
             Self.dtype, simd_width
         ],
-        InputVFnType: def[simd_width: Int, rank: Int](IndexList[rank]) -> SIMD[
+        InputVFnType: def[simd_width: Int](Coord) -> SIMD[
             Self.dtype, simd_width
         ],
-        MaskFnType: def[simd_width: SIMDLength, mask_rank: Int](
-            IndexList[mask_rank], SIMD[Self.dtype, simd_width], Int
+        MaskFnType: def[simd_width: SIMDLength](
+            Coord, SIMD[Self.dtype, simd_width], Int
         ) -> SIMD[Self.dtype, simd_width],
-        OutputPtrFnType: def(IndexList[Self.rank]) -> UnsafePointer[
+        OutputPtrFnType: def(Coord) -> MutPointer[
             Scalar[Self.dtype], output_origin
         ],
         QLengthFnType: def(Int) -> Int,
@@ -776,17 +781,20 @@ struct _FlashAttention[
                     Scalar[Self.dtype], alignment=packed_alignment
                 ]
             ]()
-            var packed_ptr = type_of(
-                packed_alloc.value().unsafe_ptr()
-            ).unsafe_dangling()
+            var packed_ptr = MutPointer[
+                Scalar[Self.dtype], origin_of(packed_alloc)
+            ].unsafe_dangling()
 
             if max_seq_len != 1:
-                packed_alloc = alloc(
+                var allocation = alloc(
                     AllocLayout[Scalar[Self.dtype], alignment=packed_alignment](
-                        count=packed_size
+                        length=packed_size
                     )
                 ).into_managed()
-                packed_ptr = packed_alloc.unsafe_value().unsafe_ptr()
+                packed_ptr = allocation.unsafe_ptr().unsafe_origin_cast[
+                    origin_of(packed_alloc)
+                ]()
+                packed_alloc = allocation^
 
             var q_seq_stride = num_heads * depth_dim
 
@@ -815,27 +823,35 @@ struct _FlashAttention[
                     is_kv: Bool = False
                 ](x: Int, y: Int) {
                     var batch, var kv_head, var head
-                } -> IndexList[Self.rank]:
+                } -> DynamicCoord[.int, Self.rank]:
                     comptime if Self.rank == 4:
-                        return IndexList[Self.rank](
-                            batch, x, kv_head if is_kv else head, y
+                        return rebind[DynamicCoord[.int, Self.rank]](
+                            Coord(batch, x, kv_head if is_kv else head, y)
                         )
                     else:
-                        return IndexList[Self.rank](batch, x, y)
+                        return rebind[DynamicCoord[.int, Self.rank]](
+                            Coord(batch, x, y)
+                        )
 
                 @inline(.always)
                 def get_mask_nd_index(
                     x: Int, y: Int
-                ) {var batch, var head} -> IndexList[Self.mask_rank]:
+                ) {var batch, var head} -> DynamicCoord[.int, Self.mask_rank]:
                     comptime match Self.mask_rank:
                         case 4:
-                            return IndexList[Self.mask_rank](batch, head, x, y)
+                            return rebind[DynamicCoord[.int, Self.mask_rank]](
+                                Coord(batch, head, x, y)
+                            )
                         case 3:
-                            return IndexList[Self.mask_rank](batch, x, y)
+                            return rebind[DynamicCoord[.int, Self.mask_rank]](
+                                Coord(batch, x, y)
+                            )
                         case 2:
-                            return IndexList[Self.mask_rank](x, y)
+                            return rebind[DynamicCoord[.int, Self.mask_rank]](
+                                Coord(x, y)
+                            )
                         case _:
-                            return IndexList[Self.mask_rank]()
+                            return DynamicCoord[.int, Self.mask_rank]()
 
                 var count_m = min(Self._config.block_m, seq_len - m)
                 var count_n = min(Self._config.o_block_n, depth_dim - n)
@@ -855,7 +871,7 @@ struct _FlashAttention[
                     def input_k_2d_fn[
                         _simd_width: Int
                     ](_n: Int, _k: Int) {imm} -> SIMD[Self.dtype, _simd_width]:
-                        return input_k_fn[_simd_width, Self.rank](
+                        return input_k_fn[_simd_width](
                             get_nd_index[is_kv=True](_n + kv_seq_idx, _k)
                         )
 
@@ -887,7 +903,7 @@ struct _FlashAttention[
                         _n: Int,
                         score_vec: SIMD[Self.dtype, _simd_width],
                     ) {imm} -> SIMD[Self.dtype, _simd_width]:
-                        return mask_fn[_simd_width, Self.mask_rank](
+                        return mask_fn[_simd_width](
                             get_mask_nd_index(_m + m, _n + kv_seq_idx),
                             score_vec,
                             kv_cache_len,
@@ -895,14 +911,14 @@ struct _FlashAttention[
 
                     var sink_weight: Optional[Scalar[Self.dtype]] = None
                     if case .Some(sink_weights) = sink_weights:
-                        sink_weight = sink_weights[head][0]
+                        sink_weight = sink_weights[head]
 
                     Self._online_softmax(
                         mask_2d_fn,
                         qk_block_ptr,
                         o_block_ptr,
-                        max_vals.ptr,
-                        sum_vals.ptr,
+                        max_vals,
+                        sum_vals,
                         count_m,
                         count_n,
                         kv_seq_cnt,
@@ -914,7 +930,7 @@ struct _FlashAttention[
                     def input_v_2d_fn[
                         _simd_width: Int
                     ](_n: Int, _k: Int) {imm} -> SIMD[Self.dtype, _simd_width]:
-                        return input_v_fn[_simd_width, Self.rank](
+                        return input_v_fn[_simd_width](
                             get_nd_index[is_kv=True](_k + kv_seq_idx, n + _n)
                         )
 
@@ -940,21 +956,21 @@ struct _FlashAttention[
                 var oz_ptr = o_block_ptr
 
                 for m in range(count_m):
-                    var reciprocal = 1 / sum_vals[m][0]
+                    var reciprocal = 1 / sum_vals[m]
 
                     @inline(.always)
                     def do_final[
                         _simd_width: Int
                     ](idx: Int) {oz_ptr, o_ptr, reciprocal, mut}:
-                        var v = oz_ptr.load[width=_simd_width](idx)
-                        o_ptr.store(idx, v * reciprocal)
+                        var v = oz_ptr.unsafe_load[width=_simd_width](idx)
+                        o_ptr.unsafe_store(idx, v * reciprocal)
 
                     vectorize[Self.simd_width, unroll_factor=4](
                         count_n, do_final
                     )
 
-                    o_ptr += q_seq_stride
-                    oz_ptr += Self._config.o_block_n
+                    o_ptr = o_ptr.unsafe_offset(q_seq_stride)
+                    oz_ptr = oz_ptr.unsafe_offset(Self._config.o_block_n)
 
             # NOTE: passing `dealloc[Scalar[Self.dtype]]` directly crashes the
             # when the dtype is parametric; wrap it in a local function as a workaround.
@@ -971,30 +987,25 @@ struct _FlashAttention[
 
 
 @inline(.always)
-def _flash_attention[
+def _flash_attention_mask_fn[
     dtype: DType,
     rank: Int,
-    mask_rank: Int,
     q_origin: ImmOrigin,
     output_origin: Origin[mut=True],
-    InputKFnType: def[simd_width: Int, rank: Int](IndexList[rank]) -> SIMD[
-        dtype, simd_width
-    ],
-    InputVFnType: def[simd_width: Int, rank: Int](IndexList[rank]) -> SIMD[
-        dtype, simd_width
-    ],
-    InputMaskFnType: def[simd_width: Int, mask_rank: Int](
-        IndexList[mask_rank]
+    InputKFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    InputVFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    MaskFnType: def[simd_width: SIMDLength](
+        Coord, SIMD[dtype, simd_width], Int
     ) -> SIMD[dtype, simd_width],
     //,
+    mask_rank: Int,
 ](
     input_k_fn: InputKFnType,
     input_v_fn: InputVFnType,
-    input_mask_fn: InputMaskFnType,
+    mask_fn: MaskFnType,
     q: TileTensor[dtype, _, q_origin, address_space=.GENERIC, ...],
     k_shape: IndexList[rank],
     v_shape: IndexList[rank],
-    mask_shape: IndexList[mask_rank],
     output: TileTensor[dtype, _, output_origin, address_space=.GENERIC, ...],
     scale: Float32,
     sink_weights: OptionalReg[ImmutTileTensor1D[dtype]] = None,
@@ -1019,29 +1030,17 @@ def _flash_attention[
 
     @inline(.always)
     def input_q_ptr_fn(
-        coords: IndexList[rank],
-    ) {imm} -> UnsafePointer[Scalar[dtype], q_origin]:
-        var coord = Coord(coords)
-        comptime assert coord.flat_rank == q.flat_rank
-        return q.ptr_at_offset(coord)
+        coords: Coord,
+    ) {imm} -> ImmPointer[Scalar[dtype], q_origin]:
+        comptime assert coords.flat_rank == q.flat_rank
+        return q.ptr_at_offset(coords)
 
     @inline(.always)
     def output_ptr_fn(
-        coords: IndexList[rank],
-    ) {imm} -> UnsafePointer[Scalar[dtype], output_origin]:
-        var coord = Coord(coords)
-        comptime assert coord.flat_rank == output.flat_rank
-        return output.ptr_at_offset(coord)
-
-    @inline(.always)
-    def mask_fn[
-        simd_width: SIMDLength, rank: Int
-    ](
-        idx: IndexList[rank],
-        score_vec: SIMD[dtype, simd_width],
-        kv_cache_len: Int,
-    ) {imm} -> SIMD[dtype, simd_width]:
-        return score_vec + input_mask_fn[simd_width, rank](idx)
+        coords: Coord,
+    ) {imm} -> MutPointer[Scalar[dtype], output_origin]:
+        comptime assert coords.flat_rank == output.flat_rank
+        return output.ptr_at_offset(coords)
 
     @inline(.always)
     def kv_cache_length_fn(batch: Int) {var kv_cache_len} -> Int:
@@ -1074,21 +1073,65 @@ def _flash_attention[
     )
 
 
+@inline(.always)
+def _flash_attention[
+    dtype: DType,
+    rank: Int,
+    mask_rank: Int,
+    q_origin: ImmOrigin,
+    output_origin: Origin[mut=True],
+    InputKFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    InputVFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    InputMaskFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    //,
+](
+    input_k_fn: InputKFnType,
+    input_v_fn: InputVFnType,
+    input_mask_fn: InputMaskFnType,
+    q: TileTensor[dtype, _, q_origin, address_space=.GENERIC, ...],
+    k_shape: IndexList[rank],
+    v_shape: IndexList[rank],
+    mask_shape: IndexList[mask_rank],
+    output: TileTensor[dtype, _, output_origin, address_space=.GENERIC, ...],
+    scale: Float32,
+    sink_weights: OptionalReg[ImmutTileTensor1D[dtype]] = None,
+    ctx: Optional[DeviceContext.CPU] = None,
+):
+    @inline(.always)
+    def mask_fn[
+        simd_width: SIMDLength
+    ](
+        idx: Coord,
+        score_vec: SIMD[dtype, simd_width],
+        kv_cache_len: Int,
+    ) {
+        imm
+    } -> SIMD[dtype, simd_width]:
+        return score_vec + input_mask_fn[simd_width](idx)
+
+    _flash_attention_mask_fn[mask_rank](
+        input_k_fn,
+        input_v_fn,
+        mask_fn,
+        q,
+        k_shape,
+        v_shape,
+        output,
+        scale,
+        sink_weights,
+        ctx,
+    )
+
+
 def flash_attention[
     dtype: DType,
     rank: Int,
     mask_rank: Int,
     q_origin: ImmOrigin,
     output_origin: Origin[mut=True],
-    InputKFnType: def[simd_width: Int, rank: Int](IndexList[rank]) -> SIMD[
-        dtype, simd_width
-    ],
-    InputVFnType: def[simd_width: Int, rank: Int](IndexList[rank]) -> SIMD[
-        dtype, simd_width
-    ],
-    InputMaskFnType: def[simd_width: Int, mask_rank: Int](
-        IndexList[mask_rank]
-    ) -> SIMD[dtype, simd_width],
+    InputKFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    InputVFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    InputMaskFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
     //,
 ](
     input_k_fn: InputKFnType,
@@ -1122,11 +1165,11 @@ def flash_attention[
 
     Args:
         input_k_fn: Function loading a `SIMD` vector of key elements at a
-            given `IndexList` index.
+            given `Coord` index.
         input_v_fn: Function loading a `SIMD` vector of value elements at a
-            given `IndexList` index.
+            given `Coord` index.
         input_mask_fn: Function loading a `SIMD` vector of additive mask
-            values at a given `IndexList` index.
+            values at a given `Coord` index.
         q: Query tensor in BSHD or BSD layout.
         k_shape: Shape of the key tensor.
         v_shape: Shape of the value tensor.
@@ -1151,25 +1194,93 @@ def flash_attention[
     )
 
 
+def flash_attention[
+    dtype: DType,
+    rank: Int,
+    q_origin: ImmOrigin,
+    output_origin: Origin[mut=True],
+    InputKFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    InputVFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    mask_t: MHAMask,
+    //,
+](
+    input_k_fn: InputKFnType,
+    input_v_fn: InputVFnType,
+    q: TileTensor[dtype, _, q_origin, address_space=.GENERIC, ...],
+    k_shape: IndexList[rank],
+    v_shape: IndexList[rank],
+    output: TileTensor[dtype, _, output_origin, address_space=.GENERIC, ...],
+    mask: mask_t,
+    scale: Float32,
+    ctx: Optional[DeviceContext.CPU] = None,
+):
+    """Computes scaled dot-product flash attention on CPU under an `MHAMask`.
+
+    Parameters:
+        dtype: The element type of the query, key, value, and output
+            tensors (inferred).
+        rank: The number of dimensions in the query, key, value, and output
+            tensors, either 3 or 4 (inferred).
+        q_origin: The memory origin of the read-only query tensor
+            (inferred).
+        output_origin: The memory origin of the writable output tensor
+            (inferred).
+        InputKFnType: The type of `input_k_fn` (inferred).
+        InputVFnType: The type of `input_v_fn` (inferred).
+        mask_t: The `MHAMask` type (inferred).
+
+    Args:
+        input_k_fn: Function loading a `SIMD` vector of key elements at a
+            given `Coord` index.
+        input_v_fn: Function loading a `SIMD` vector of value elements at a
+            given `Coord` index.
+        q: Query tensor in BSHD or BSD layout.
+        k_shape: Shape of the key tensor.
+        v_shape: Shape of the value tensor.
+        output: Output tensor to write the attention results into.
+        mask: The mask applied to the scaled query-key scores.
+        scale: Scaling factor applied to the query-key dot products.
+        ctx: Optional device context for controlling parallelism.
+    """
+
+    @inline(.always)
+    def mask_fn[
+        simd_width: SIMDLength
+    ](
+        idx: Coord,
+        score_vec: SIMD[dtype, simd_width],
+        kv_cache_len: Int,
+    ) {
+        imm
+    } -> SIMD[dtype, simd_width]:
+        # Shift the query position from local to global space.
+        return mask.mask(
+            (Int(idx[0]), Int(idx[1]), Int(idx[2]) + kv_cache_len, Int(idx[3])),
+            score_vec,
+        )
+
+    _flash_attention_mask_fn[4](
+        input_k_fn,
+        input_v_fn,
+        mask_fn,
+        q,
+        k_shape,
+        v_shape,
+        output,
+        scale,
+        ctx=ctx,
+    )
+
+
 def flash_attention_split_kv[
     dtype: DType,
     rank: Int,
     mask_rank: Int,
-    InputKFnType: def[simd_width: Int, rank: Int](IndexList[rank]) -> SIMD[
-        dtype, simd_width
-    ],
-    InputVFnType: def[simd_width: Int, rank: Int](IndexList[rank]) -> SIMD[
-        dtype, simd_width
-    ],
-    InputKCacheFnType: def[simd_width: Int, rank: Int](IndexList[rank]) -> SIMD[
-        dtype, simd_width
-    ],
-    InputVCacheFnType: def[simd_width: Int, rank: Int](IndexList[rank]) -> SIMD[
-        dtype, simd_width
-    ],
-    InputMaskFnType: def[simd_width: Int, mask_rank: Int](
-        IndexList[mask_rank]
-    ) -> SIMD[dtype, simd_width],
+    InputKFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    InputVFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    InputKCacheFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    InputVCacheFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+    InputMaskFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
     //,
 ](
     input_k_fn: InputKFnType,
@@ -1212,15 +1323,15 @@ def flash_attention_split_kv[
 
     Args:
         input_k_fn: Function loading a `SIMD` vector of current key
-            elements at a given `IndexList` index.
+            elements at a given `Coord` index.
         input_v_fn: Function loading a `SIMD` vector of current value
-            elements at a given `IndexList` index.
+            elements at a given `Coord` index.
         input_k_cache_fn: Function loading a `SIMD` vector of cached key
-            elements at a given `IndexList` index.
+            elements at a given `Coord` index.
         input_v_cache_fn: Function loading a `SIMD` vector of cached value
-            elements at a given `IndexList` index.
+            elements at a given `Coord` index.
         input_mask_fn: Function loading a `SIMD` vector of additive mask
-            values at a given `IndexList` index.
+            values at a given `Coord` index.
         q: Query tensor in BSHD layout.
         k_shape: Shape of the current key tensor in BSHD layout.
         v_shape: Shape of the current value tensor in BSHD layout.
@@ -1247,7 +1358,7 @@ def flash_attention_split_kv[
         return String(";").join(
             Span(
                 [
-                    trace_arg("q", coord_to_index_list(q.layout.shape_coord())),
+                    trace_arg("q", q.layout.shape_coord()),
                     trace_arg("k", k_shape),
                     trace_arg("v", v_shape),
                     trace_arg("k_cache", k_cache_shape),
@@ -1264,59 +1375,46 @@ def flash_attention_split_kv[
         "flash_attention_split_kv",
         Trace[TraceLevel.OP]._get_detail_str(description_fn),
     ):
-        comptime kv_rank = rank + 1
-
         var kv_cache_len = v_cache_shape[3]
 
         @inline(.always)
-        def kv_index[rank: Int](idx: IndexList[rank]) -> IndexList[kv_rank]:
-            # Index into the previous kv_cache by unsqueezing dim 0.
-            return IndexList[kv_rank](0, idx[0], idx[2], idx[1], idx[3])
-
-        @inline(.always)
         def load_from_split_cache[
-            CurrFnType: def[simd_width: Int, rank: Int](
-                IndexList[rank]
-            ) -> SIMD[dtype, simd_width],
-            CacheFnType: def[simd_width: Int, rank: Int](
-                IndexList[rank]
-            ) -> SIMD[dtype, simd_width],
+            CurrFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
+            CacheFnType: def[simd_width: Int](Coord) -> SIMD[dtype, simd_width],
             //,
-            rank: Int,
             simd_width: Int,
-        ](curr_fn: CurrFnType, cache_fn: CacheFnType, idx: IndexList[rank]) {
+        ](curr_fn: CurrFnType, cache_fn: CacheFnType, idx: Coord) {
             var kv_cache_len, imm
         } -> SIMD[dtype, simd_width]:
             # Load directly from either `curr_fn` or `cache_fn` depending on the
             # sequence index.
             # Boundary condition handling is done by the caller since
             # the last dim `depth_dim` is contiguous.
-            var seq_idx = idx[1]
+            var seq_idx = Int(idx[1])
 
             if seq_idx >= kv_cache_len:
-                return curr_fn[simd_width, rank](
-                    IndexList[rank](
-                        idx[0], seq_idx - kv_cache_len, idx[2], idx[3]
-                    )
+                return curr_fn[simd_width](
+                    Coord(idx[0], seq_idx - kv_cache_len, idx[2], idx[3])
                 )
 
-            return cache_fn[simd_width, kv_rank](kv_index(idx))
+            # Index into the previous kv_cache by unsqueezing dim 0.
+            return cache_fn[simd_width](
+                Coord(Idx[0], idx[0], idx[2], idx[1], idx[3])
+            )
 
         @inline(.always)
         def input_k_cache_fn_wrapper[
-            simd_width: Int,
-            rank: Int,
-        ](idx: IndexList[rank]) {imm} -> SIMD[dtype, simd_width]:
-            return load_from_split_cache[rank, simd_width](
+            simd_width: Int
+        ](idx: Coord) {imm} -> SIMD[dtype, simd_width]:
+            return load_from_split_cache[simd_width](
                 input_k_fn, input_k_cache_fn, idx
             )
 
         @inline(.always)
         def input_v_cache_fn_wrapper[
-            simd_width: Int,
-            rank: Int,
-        ](idx: IndexList[rank]) {imm} -> SIMD[dtype, simd_width]:
-            return load_from_split_cache[rank, simd_width](
+            simd_width: Int
+        ](idx: Coord) {imm} -> SIMD[dtype, simd_width]:
+            return load_from_split_cache[simd_width](
                 input_v_fn, input_v_cache_fn, idx
             )
 
@@ -1346,8 +1444,8 @@ def _flash_attention_kv_cache[
     cache_t: KVCacheT,
     q_origin: ImmOrigin,
     output_origin: Origin[mut=True],
-    MaskFnType: def[simd_width: SIMDLength, mask_rank: Int](
-        IndexList[mask_rank], SIMD[dtype, simd_width], Int
+    MaskFnType: def[simd_width: SIMDLength](
+        Coord, SIMD[dtype, simd_width], Int
     ) -> SIMD[dtype, simd_width],
     //,
     mask_rank: Int,
@@ -1372,19 +1470,19 @@ def _flash_attention_kv_cache[
 
     @inline(.always)
     def input_q_ptr_fn(
-        coords: IndexList[4],
-    ) {imm} -> UnsafePointer[Scalar[dtype], q_origin]:
-        var coord = Coord(coords)
-        comptime assert coord.flat_rank == q.flat_rank
-        return q.ptr_at_offset(coord)
+        coords: Coord,
+    ) {imm} -> ImmPointer[Scalar[dtype], q_origin]:
+        comptime assert coords.rank == 4
+        comptime assert coords.flat_rank == q.flat_rank
+        return q.ptr_at_offset(coords)
 
     @inline(.always)
     def output_ptr_fn(
-        coords: IndexList[4],
-    ) {imm} -> UnsafePointer[Scalar[dtype], output_origin]:
-        var coord = Coord(coords)
-        comptime assert coord.flat_rank == output.flat_rank
-        return output.ptr_at_offset(coord)
+        coords: Coord,
+    ) {imm} -> MutPointer[Scalar[dtype], output_origin]:
+        comptime assert coords.rank == 4
+        comptime assert coords.flat_rank == output.flat_rank
+        return output.ptr_at_offset(coords)
 
     @inline(.always)
     def q_length_fn(batch: Int) {var max_seq_len} -> Int:
@@ -1415,16 +1513,12 @@ def _flash_attention_kv_cache[
     cache_t: KVCacheT,
     q_origin: ImmOrigin,
     output_origin: Origin[mut=True],
-    InputQPtrFnType: def(IndexList[4]) -> UnsafePointer[
-        Scalar[dtype], q_origin
-    ],
-    OutputPtrFnType: def(IndexList[4]) -> UnsafePointer[
-        Scalar[dtype], output_origin
-    ],
+    InputQPtrFnType: def(Coord) -> ImmPointer[Scalar[dtype], q_origin],
+    OutputPtrFnType: def(Coord) -> MutPointer[Scalar[dtype], output_origin],
     QLengthFnType: def(Int) -> Int,
     KVLengthFnType: def(Int) -> Int,
-    MaskFnType: def[simd_width: SIMDLength, mask_rank: Int](
-        IndexList[mask_rank], SIMD[dtype, simd_width], Int
+    MaskFnType: def[simd_width: SIMDLength](
+        Coord, SIMD[dtype, simd_width], Int
     ) -> SIMD[dtype, simd_width],
     //,
     *,
@@ -1448,28 +1542,24 @@ def _flash_attention_kv_cache[
     comptime depth_dim = cache_t.kv_params.head_size
     comptime cache_type = cache_t.dtype
 
-    comptime assert cache_type == dtype, (
-        "Expected cache dtype ("
-        + String(cache_type)
-        + ") to match input dtype ("
-        + String(dtype)
-        + ")"
+    comptime assert cache_type == dtype, String(
+        t"Expected cache dtype ({cache_type}) to match input dtype ({dtype})"
     )
 
-    def input_k_fn[
-        width: Int, rank: Int
-    ](idx: IndexList[rank]) {imm} -> SIMD[dtype, width]:
+    def input_k_fn[width: Int](idx: Coord) {imm} -> SIMD[dtype, width]:
         # Unwrap BSHD->BHSD indices.
         return rebind[SIMD[dtype, width]](
-            k.load[width=width](idx[0], idx[2], idx[1], idx[3])
+            k.load[width=width](
+                Int(idx[0]), Int(idx[2]), Int(idx[1]), Int(idx[3])
+            )
         )
 
-    def input_v_fn[
-        width: Int, rank: Int
-    ](idx: IndexList[rank]) {imm} -> SIMD[dtype, width]:
+    def input_v_fn[width: Int](idx: Coord) {imm} -> SIMD[dtype, width]:
         # Unwrap BSHD->BHSD indices.
         return rebind[SIMD[dtype, width]](
-            v.load[width=width](idx[0], idx[2], idx[1], idx[3])
+            v.load[width=width](
+                Int(idx[0]), Int(idx[2]), Int(idx[1]), Int(idx[3])
+            )
         )
 
     @inline(.always)
@@ -1526,13 +1616,15 @@ def flash_attention_kv_cache[
 
     @inline(.always)
     def mask_fn[
-        simd_width: SIMDLength, rank: Int
+        simd_width: SIMDLength
     ](
-        idx: IndexList[rank],
+        idx: Coord,
         score_vec: SIMD[dtype, simd_width],
         kv_cache_len: Int,
-    ) {imm} -> SIMD[dtype, simd_width]:
-        return score_vec + mask.load[width=simd_width](Coord(idx))
+    ) {
+        imm
+    } -> SIMD[dtype, simd_width]:
+        return score_vec + mask.load[width=simd_width](idx)
 
     _flash_attention_kv_cache[mask.rank](
         mask_fn, q, k, v, scale, output, sink_weights
@@ -1571,16 +1663,18 @@ def flash_attention_kv_cache[
 
     @inline(.always)
     def mask_fn[
-        simd_width: SIMDLength,
-        rank: Int,
+        simd_width: SIMDLength
     ](
-        idx: IndexList[rank],
+        idx: Coord,
         score_vec: SIMD[dtype, simd_width],
         kv_cache_len: Int,
-    ) {imm} -> SIMD[dtype, simd_width]:
+    ) {
+        imm
+    } -> SIMD[dtype, simd_width]:
         # Shift the mask index from local->global space.
         return mask.mask(
-            Index(idx[0], idx[1], idx[2] + kv_cache_len, idx[3]), score_vec
+            (Int(idx[0]), Int(idx[1]), Int(idx[2]) + kv_cache_len, Int(idx[3])),
+            score_vec,
         )
 
     _flash_attention_kv_cache[4](mask_fn, q, k, v, scale, output, sink_weights)
@@ -1644,16 +1738,18 @@ def flash_attention_kv_cache[
 
     @inline(.always)
     def mask_fn[
-        simd_width: SIMDLength,
-        rank: Int,
+        simd_width: SIMDLength
     ](
-        idx: IndexList[rank],
+        idx: Coord,
         score_vec: SIMD[dtype, simd_width],
         kv_cache_len: Int,
-    ) {imm} -> SIMD[dtype, simd_width]:
+    ) {
+        imm
+    } -> SIMD[dtype, simd_width]:
         # Shift the mask index from local->global space.
         return mask.mask(
-            Index(idx[0], idx[1], idx[2] + kv_cache_len, idx[3]), score_vec
+            (Int(idx[0]), Int(idx[1]), Int(idx[2]) + kv_cache_len, Int(idx[3])),
+            score_vec,
         )
 
     @inline(.always)
@@ -1668,23 +1764,25 @@ def flash_attention_kv_cache[
 
     @inline(.always)
     def input_q_ptr_fn(
-        idx: IndexList[4],
-    ) {imm} -> UnsafePointer[Scalar[dtype], q_origin]:
-        var bs = idx[0]
-        var tok_idx = idx[1]
+        idx: Coord,
+    ) {imm} -> ImmPointer[Scalar[dtype], q_origin]:
+        comptime assert idx.rank == 4
+        var bs = Int(idx[0])
+        var tok_idx = Int(idx[1])
         var q_start = Int(q_input_row_offsets[bs]) + tok_idx
         comptime assert q.flat_rank == 3
-        return q.ptr_at_offset(Coord(q_start, idx[2], idx[3]))
+        return q.ptr_at_offset(Coord(q_start, Int(idx[2]), Int(idx[3])))
 
     @inline(.always)
     def output_ptr_fn(
-        idx: IndexList[4],
-    ) {imm} -> UnsafePointer[Scalar[dtype], output_origin]:
-        var bs = idx[0]
-        var tok_idx = idx[1]
+        idx: Coord,
+    ) {imm} -> MutPointer[Scalar[dtype], output_origin]:
+        comptime assert idx.rank == 4
+        var bs = Int(idx[0])
+        var tok_idx = Int(idx[1])
         var q_start = Int(q_input_row_offsets[bs]) + tok_idx
         comptime assert output.flat_rank == 3
-        return output.ptr_at_offset(Coord(q_start, idx[2], idx[3]))
+        return output.ptr_at_offset(Coord(q_start, Int(idx[2]), Int(idx[3])))
 
     comptime mask_rank = 4
     var num_batches = Int(q_input_row_offsets.dim[0]()) - 1

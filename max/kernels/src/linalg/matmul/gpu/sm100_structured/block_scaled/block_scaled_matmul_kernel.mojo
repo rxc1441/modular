@@ -62,14 +62,12 @@ from max.gpu.primitives.grid_controls import (
 )
 from max.gpu.sync import syncwarp
 from max.gpu.compute.arch.tcgen05 import *
-from layout import Layout
+from layout import Coord
 from layout.tensor_core_async import (
-    tile_layout_k_major_typed,
-    tile_layout_mn_major_typed,
-    tile_sf_layout_k_major,
+    tile_sf_layout_k_major_typed,
 )
 
-from std.utils.index import Index, IndexList
+from std.utils.index import IndexList
 from std.utils.static_tuple import StaticTuple
 
 from linalg.arch.sm100 import MmaOpSM100_BlockScaled_SS
@@ -103,7 +101,7 @@ from ..structured_kernels.tile_pipeline import (
     BlockScaledTilePayload,
 )
 from layout import RowMajorLayout
-from layout.tile_layout import _IntToComptimeInt
+from layout.layout import _IntToComptimeInt
 from structured_kernels.tile_types import (
     TmaOpType,
     internal_k_major_128B,
@@ -143,7 +141,7 @@ struct BlackwellBlockScaledMatmulKernel[
         a_type, b_type, c_type, sfa_dtype, sfb_dtype, transpose_b
     ],
     # Cluster shape (for LLVM metadata)
-    cluster_shape: StaticTuple[Int32, 3] = StaticTuple[Int32, 3](1),
+    cluster_shape: Coord[Int, Int, Int] = Coord[Int, Int, Int](1, 1, 1),
     # Optional features
     pdl_level: PDLLevel = PDLLevel(),
     max_profiled_tiles_per_SM: UInt32 = 0,
@@ -166,7 +164,7 @@ struct BlackwellBlockScaledMatmulKernel[
         cluster_shape: CTA cluster dimensions `(M, N, batch)` for LLVM
             cluster metadata (defaults to `(1, 1, 1)`).
         pdl_level: Programmatic dependency launch level controlling
-            inter-grid synchronization (defaults to `PDLLevel.OFF`).
+            inter-grid synchronization (defaults to `PDLLevel.OVERLAP_AT_BEGINNING`).
         max_profiled_tiles_per_SM: Maximum number of tiles to profile per
             SM; `0` disables profiling (defaults to `0`).
     """
@@ -252,41 +250,29 @@ struct BlackwellBlockScaledMatmulKernel[
 
     # ========== Shared Memory Layout Types ==========
 
-    comptime a_smem_layout = tile_layout_k_major_typed[
-        Self.a_type, Self.BM, Self.BK, swizzle_mode=Self.config.a_swizzle
-    ].to_layout()
-
-    comptime b_smem_layout = tile_layout_k_major_typed[
-        Self.b_type, Self.BN, Self.BK, swizzle_mode=Self.config.b_swizzle
-    ].to_layout() if Self.transpose_b else tile_layout_mn_major_typed[
-        Self.b_type, Self.BN, Self.BK, swizzle_mode=Self.config.b_swizzle
-    ].to_layout()
-
-    comptime c_smem_layout = Layout.row_major(Self.OutputM, Self.OutputN)
-
     # SF_K_GROUP_SIZE = SF_ATOM_K * vec_sf_size (from fp4_utils)
     comptime SF_K_GROUP_SIZE = SF_ATOM_K * Self.config.vec_sf_size
 
-    comptime sfa_smem_layout = tile_sf_layout_k_major[
+    comptime sfa_smem_layout = tile_sf_layout_k_major_typed[
         Self.BM,
         Self.SF_K_GROUP_SIZE * Self.config.num_sf_k_tiles,
         Self.config.vec_sf_size,
-    ]()
+    ]
 
-    comptime sfb_smem_layout = tile_sf_layout_k_major[
+    comptime sfb_smem_layout = tile_sf_layout_k_major_typed[
         align_up(Self.MMA_N, SF_MN_GROUP_SIZE),
         Self.SF_K_GROUP_SIZE * Self.config.num_sf_k_tiles,
         Self.config.vec_sf_size,
-    ]()
+    ]
 
     # ========== TMA Load Size Constants ==========
     # Expected bytes for TMA loads (used in expect_bytes)
     comptime a_expected_bytes = Self.BM * Self.BK * size_of[Self.a_type]()
     comptime b_expected_bytes = Self.BN * Self.BK * size_of[Self.b_type]()
-    comptime sfa_expected_bytes = Self.sfa_smem_layout.size() * size_of[
+    comptime sfa_expected_bytes = Self.sfa_smem_layout.static_product * size_of[
         Self.sfa_dtype
     ]()
-    comptime sfb_expected_bytes = Self.sfb_smem_layout.size() * size_of[
+    comptime sfb_expected_bytes = Self.sfb_smem_layout.static_product * size_of[
         Self.sfb_dtype
     ]()
     comptime input_expected_bytes = Self.cta_group * (
@@ -420,7 +406,11 @@ struct BlackwellBlockScaledMatmulKernel[
         Self.sfb_dtype,
         Self.config.scaling_kind,
         Self.config.block_tile_shape,
-        Self.config.mma_shape,
+        (
+            Self.config.mma_shape[0],
+            Self.config.mma_shape[1],
+            Self.config.mma_shape[2],
+        ),
         accum_type=Self.accum_type,
         cta_group=Self.cta_group,
         cluster_shape=Self.config.cluster_shape,
@@ -441,11 +431,7 @@ struct BlackwellBlockScaledMatmulKernel[
     # ========== Tile Scheduler Type ==========
     comptime Scheduler = StructuredTileScheduler[
         num_stages=Self.num_clc_pipeline_stages,
-        cluster_shape=Index[dtype=DType.uint32](
-            Self.config.cluster_shape[0],
-            Self.config.cluster_shape[1],
-            Self.config.cluster_shape[2],
-        ),
+        cluster_shape=Self.config.cluster_shape,
         block_swizzle_size=Self.config.block_swizzle_size,
         rasterize_order=Self.config.raster_order,
     ]
@@ -481,12 +467,6 @@ struct BlackwellBlockScaledMatmulKernel[
     # ========== Internal Swizzled Layouts ==========
     # These layouts encode the swizzle pattern used by TileTensor storage.
     # MMA extracts layout from TileTensor type parameters via coord_to_int_tuple.
-    comptime a_internal_layout = internal_k_major_128B[
-        Self.a_type, Self.BM, Self.BK
-    ]
-    comptime b_internal_layout = internal_k_major_128B[
-        Self.b_type, Self.BN, Self.BK
-    ]
 
     # ========== TMEM and Output Pipeline Types ==========
     comptime Tmem = TmemAllocation[Self.opc.cta_group]
@@ -519,7 +499,11 @@ struct BlackwellBlockScaledMatmulKernel[
         a_type=Self.a_type,
         accum_type=Self.accum_type,
         block_tile_shape=Self.config.block_tile_shape,
-        mma_shape=Self.config.mma_shape,
+        mma_shape=(
+            Self.config.mma_shape[0],
+            Self.config.mma_shape[1],
+            Self.config.mma_shape[2],
+        ),
         opc=Self.opc,
         c_swizzle=Self.config.c_swizzle,
         transpose_c=Self.config.AB_swapped,
@@ -611,11 +595,15 @@ struct BlackwellBlockScaledMatmulKernel[
 
                 # Peer CTA slice using TileTensor pattern (ptr + layout)
                 var a_peer_tile = type_of(a_tile)(
-                    a_tile._storage + peer_m_rank * Self.a_tma_load_size,
+                    a_tile._storage.unsafe_offset(
+                        peer_m_rank * Self.a_tma_load_size
+                    ),
                     a_tile.layout,
                 )
                 var b_peer_tile = type_of(b_tile)(
-                    b_tile._storage + peer_rank_m * Self.b_tma_load_size,
+                    b_tile._storage.unsafe_offset(
+                        peer_rank_m * Self.b_tma_load_size
+                    ),
                     b_tile.layout,
                 )
 
@@ -901,7 +889,13 @@ struct BlackwellBlockScaledMatmulKernel[
 
     @staticmethod
     @inline(.always)
-    @__llvm_metadata(`nvvm.cluster_dim`=Self.cluster_shape)
+    @__llvm_metadata(
+        `nvvm.cluster_dim`=StaticTuple[Int32, 3](
+            Int32(Self.cluster_shape[0]),
+            Int32(Self.cluster_shape[1]),
+            Int32(Self.cluster_shape[2]),
+        )
+    )
     @__llvm_arg_metadata(a_tma_op, `nvvm.grid_constant`)
     @__llvm_arg_metadata(b_tma_op, `nvvm.grid_constant`)
     @__llvm_arg_metadata(c_tma_op, `nvvm.grid_constant`)
@@ -939,7 +933,7 @@ struct BlackwellBlockScaledMatmulKernel[
             UInt8,
             address_space=.SHARED,
             alignment=128,
-        ]().bitcast[Self.SmemType]()[]
+        ]().unsafe_bitcast[Self.SmemType]()[]
 
         # Get typed tile arrays from SMEM accessors
         var a_tiles = smem.a_tiles()

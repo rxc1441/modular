@@ -12,7 +12,7 @@
 # ===----------------------------------------------------------------------=== #
 """Config for MiMo-V2.6-Flash (``MiMoV2ForCausalLM``).
 
-The model runs FP8 W8A8 dense linears and W4A4 MXFP4 experts, with Q/K (192)
+The model runs FP8 W8A8 dense linears and W4A8 MXFP4 experts, with Q/K (192)
 and V (128) zero-padded to a 256-wide KV cache for the fast attention kernels.
 """
 
@@ -26,10 +26,7 @@ from max.driver import DeviceSpec, load_devices
 from max.dtype import DType
 from max.graph import DeviceRef
 from max.nn.kv_cache import KVCacheParamInterface, MultiKVCacheParams
-from max.nn.transformer import ReturnHiddenStates, ReturnLogits
-from max.pipelines.architectures.gpt_oss.hybrid_kv_params_util import (
-    hybrid_swa_full_kv_params,
-)
+from max.nn.outputs import ReturnHiddenStates, ReturnLogits
 from max.pipelines.kv_cache import cache_dtype_for_encoding
 from max.pipelines.lib import KVCacheConfig, MAXModelConfig, PipelineConfig
 from max.pipelines.lib.config.model_config import (
@@ -43,6 +40,7 @@ from max.pipelines.modeling.config_enums import SupportedEncoding
 from transformers import AutoConfig
 from typing_extensions import Self, override
 
+from .hybrid_kv_params import hybrid_swa_full_kv_params
 from .layers.attention import QkvChunkLayout
 from .quant import MiMoV2QuantScheme, moe_layers, parse_quant_scheme
 
@@ -124,7 +122,7 @@ def attention_head_dim(huggingface_config: AutoConfig) -> int:
 def validate_devices(device_specs: Sequence[DeviceSpec]) -> None:
     """Raises unless every device is an NVIDIA SM100 (B200-class) GPU.
 
-    The W4A4 experts' grouped MXFP4 quantize and matmul are SM100 kernels;
+    The W4A8 experts' grouped MXFP8 quantize and MXFP4 matmul are SM100 kernels;
     elsewhere the graph fails late, with an error that does not name the
     cause.
 
@@ -139,7 +137,7 @@ def validate_devices(device_specs: Sequence[DeviceSpec]) -> None:
         if not arch.startswith("sm_10"):
             raise ValueError(
                 "MiMo-V2 runs only on NVIDIA SM100 (B200-class) GPUs, whose "
-                f"kernels its W4A4 experts use; {device.label}:{device.id} "
+                f"kernels its W4A8 experts use; {device.label}:{device.id} "
                 f"is {arch!r}."
             )
 
@@ -239,6 +237,13 @@ class MiMoV2Config(ArchConfigWithStoredKVParams, ArchConfigWithKVCache):
     kv_params: KVCacheParamInterface
     max_seq_len: int
 
+    fused_sliding_qkv: bool = False
+    """Whether sliding-window layers prepare Q, K and V with the fused
+    chunked QKV op instead of separate cache stores and RoPE. Experimental
+    and off by default."""
+    fused_full_qkv: bool = False
+    """Whether full-attention layers use fused chunked QKV preparation.
+    Experimental and off by default, independently of sliding fusion."""
     use_subgraphs: bool = True
     """Whether the MoE layers of each attention type share one compiled
     subgraph."""
@@ -382,6 +387,12 @@ class MiMoV2Config(ArchConfigWithStoredKVParams, ArchConfigWithKVCache):
             raise ValueError(
                 f"MiMo-V2: expert width {hf.moe_intermediate_size} does not "
                 f"split into whole 128-row scale granules over {num_devices} "
+                "devices."
+            )
+        if hf.intermediate_size % (128 * num_devices):
+            raise ValueError(
+                f"MiMo-V2: dense width {hf.intermediate_size} does not split "
+                f"into whole 128-row scale granules over {num_devices} "
                 "devices."
             )
         rotary_dim = int(hf.head_dim * hf.partial_rotary_factor)

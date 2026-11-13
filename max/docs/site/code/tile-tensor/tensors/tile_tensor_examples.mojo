@@ -17,11 +17,11 @@ from std.math import ceildiv
 from std.collections import Array
 from std.memory import dealloc, unsafe_memset
 
-from layout.tile_layout import (
+from layout.tile_iterator import TileTensorIter
+from layout.layout import (
     row_major,
     col_major,
     blocked_product,
-    row_major_nested,
 )
 from std.testing import assert_equal
 
@@ -133,7 +133,7 @@ def tile_tensor_from_allocation_example() raises:
     comptime columns = 1024
     comptime buf_size = rows * columns
     comptime layout = row_major[rows, columns]()
-    var allocation = alloc[Float32]({count = buf_size})
+    var allocation = alloc[Float32]({length = buf_size})
     var ptr = allocation.unsafe_ptr()
     unsafe_memset(ptr, 0, buf_size)
     var tensor = TileTensor(ptr, layout)
@@ -163,32 +163,65 @@ def tile_tensor_tile_example() raises:
     assert_equal(tile[0, 0][0], Float32(tile_size))
 
 
-# Iterates through a block of memory one tile at a time.
-# This essentially treats the memory as a flat array of
-# tiles (or a 2D row-major matrix of tiles).
-def layout_tensor_iterator_example() raises:
-    # start-layout-tensor-iterator-example-1
-    comptime buf_size = 128
+def tile_iterator_example() raises:
+    # start-tile-iterator-example
+    comptime tile_rows = 4
+    comptime tile_cols = 4
+    comptime tile_size = tile_rows * tile_cols
+    comptime num_tiles = 8
+    comptime buf_size = num_tiles * tile_size
     var storage = Array[Int16, buf_size](
         fill_with=lambda (i: Int) -> Int16: Int16(i)
     )
-    comptime tile_m = 4
-    comptime tile_n = 4
-    comptime tile_size = tile_m * tile_n
-    comptime num_tiles = buf_size // tile_size
-    # Interpret the flat buffer as (num_tiles * tile_m) rows × tile_n cols,
-    # then step through tile_m-row chunks.
-    comptime full_layout = row_major[num_tiles * tile_m, tile_n]()
-    var tensor = TileTensor(storage, full_layout)
 
+    # The tile layout's dimensions are all known, so the tiles sit back to
+    # back: the iterator steps by the tile's element count.
+    var tiles = TileTensorIter[.int16, _, _](
+        storage.unsafe_ptr(),
+        row_major[tile_rows, tile_cols](),
+        bound=buf_size,
+    )
     for i in range(num_tiles):
-        var tile = tensor.tile[tile_m, tile_n](i, 0)
-        # ... do something with tile
-        # end-layout-tensor-iterator-example-1
+        var tile = tiles[]
+        # ... do something with the tile
+        # end-tile-iterator-example
         assert_equal(tile[0, 0][0], Int16(i * tile_size))
+        # start-tile-iterator-advance-example
+        tiles += 1
+        # end-tile-iterator-advance-example
 
 
-def layout_tensor_iterator_example2() raises:
+def circular_tile_iterator_example() raises:
+    comptime tile_rows = 4
+    comptime tile_cols = 4
+    comptime tile_size = tile_rows * tile_cols
+    # start-circular-tile-iterator-example
+    comptime num_stages = 3
+    comptime ring_size = num_stages * tile_size
+    var ring_storage = Array[Int16, ring_size](
+        fill_with=lambda (i: Int) -> Int16: Int16(i)
+    )
+
+    var stages = TileTensorIter[.int16, _, _, circular=True](
+        ring_storage.unsafe_ptr(),
+        row_major[tile_rows, tile_cols](),
+        bound=ring_size,
+    )
+    for k in range(8):
+        # Tile k lands in stage k % num_stages.
+        var stage = stages[]
+        # next() returns a copy that is one tile ahead, wrapping at bound.
+        var next_stage = stages.next()
+        # ... compute on stage while next_stage is being filled
+        stages += 1
+        # end-circular-tile-iterator-example
+        assert_equal(stage[0, 0][0], Int16((k % num_stages) * tile_size))
+        assert_equal(
+            next_stage[][0, 0][0], Int16(((k + 1) % num_stages) * tile_size)
+        )
+
+
+def tile_coordinate_loop_example() raises:
     comptime rows = 4
     comptime cols = 8
     comptime size = rows * cols
@@ -199,7 +232,7 @@ def layout_tensor_iterator_example2() raises:
 
     comptime layout = row_major[rows, cols]()
     var tensor = TileTensor(storage, layout)
-    # start-layout-tensor-iterator-example-2
+    # start-tile-coordinate-loop-example
     # given a tensor of size rows x cols
     comptime num_row_tiles = ceildiv(rows, tile_size)
     comptime num_col_tiles = ceildiv(cols, tile_size)
@@ -208,38 +241,36 @@ def layout_tensor_iterator_example2() raises:
         for j in range(num_col_tiles):
             var tile = tensor.tile[tile_size, tile_size](i, j)
             # ... do something with the tile
-            # end-layout-tensor-iterator-example-2
-            _ = tile
+            # end-tile-coordinate-loop-example
+            assert_equal(
+                tile[0, 0][0], Int32(i * tile_size * cols + j * tile_size)
+            )
 
 
 def nested_tile_example() raises:
     # start-nested-tile-example
-    # A nested layout whose outer mode is a 2x2 grid of tiles and whose
-    # inner mode is a 3x4 fragment: shape ((2, 3), (2, 4)).
-    comptime grid_rows = 2
+    # A tiled layout: a 2x2 grid of 3x4 fragments. `blocked_product()`
+    # puts the fragment first in each mode: shape ((3, 2), (4, 2)).
     comptime frag_rows = 3
-    comptime grid_cols = 2
     comptime frag_cols = 4
+    comptime grid_rows = 2
+    comptime grid_cols = 2
     comptime total = grid_rows * frag_rows * grid_cols * frag_cols
-    var layout = row_major_nested(
-        Coord(
-            Coord(Idx[grid_rows], Idx[frag_rows]),
-            Coord(Idx[grid_cols], Idx[frag_cols]),
-        )
+    var layout = blocked_product(
+        row_major[frag_rows, frag_cols](), row_major[grid_rows, grid_cols]()
     )
     var storage = Array[Float32, total](
         fill_with=lambda (i: Int) -> Float32: Float32(i)
     )
     var tensor = TileTensor(storage, layout)
 
-    # On a nested parent, tile() slices one outer index per mode: the
-    # first coordinate selects the tile along the row mode, the second
-    # along the column mode. Here (1, 0) selects grid row 1, column 0,
-    # returning that (frag_rows x frag_cols) fragment.
+    # tile() indexes each mode first leaf first, so a frag_rows x frag_cols
+    # tile covers exactly one fragment. Here (1, 0) selects grid row 1,
+    # column 0.
     var fragment = tensor.tile[frag_rows, frag_cols](1, 0)
     # end-nested-tile-example
     assert_equal(fragment[0, 0], Float32(24))
-    assert_equal(fragment[2, 3], Float32(43))
+    assert_equal(fragment[2, 3], Float32(35))
 
 
 def tile_boundary_example() raises:
@@ -314,8 +345,9 @@ def main() raises:
     tile_tensor_from_allocation_example()
     tile_tensor_tile_example()
     nested_tile_example()
-    layout_tensor_iterator_example()
-    layout_tensor_iterator_example2()
+    tile_iterator_example()
+    circular_tile_iterator_example()
+    tile_coordinate_loop_example()
     tile_boundary_example()
     copy_from_example()
     split_static_example()

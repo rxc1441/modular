@@ -52,7 +52,7 @@ from max.nn.kv_cache import (
     PagedCacheValues,
     packed_page_stride,
 )
-from max.nn.rotary_embedding import Llama3RotaryEmbedding
+from max.nn.legacy.rotary_embedding import Llama3RotaryEmbedding
 from max.pipelines.architectures.qwen3_5.batch_processor import (
     Qwen3_5BatchProcessor,
 )

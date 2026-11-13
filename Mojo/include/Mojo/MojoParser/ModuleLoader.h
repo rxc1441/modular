@@ -20,6 +20,7 @@
 
 #include "Mojo/MojoParser/ModuleSpec.h"
 #include "Mojo/MojoParser/SharedState.h"
+#include "Support/SymbolExport.h"
 
 #include <memory>
 #include <optional>
@@ -59,7 +60,7 @@ struct BindingSpec {
 ///
 /// Its primary purpose is resolution: given an import path, work out what it
 /// names on disk and describe it as a `ModuleSpec`.
-class ModuleLoader : public SharedStateUser {
+class MODULAR_CXX_EXPORT ModuleLoader : public SharedStateUser {
 public:
   ModuleLoader(SharedState &shared);
   ~ModuleLoader();
@@ -133,7 +134,7 @@ public:
 
   /// Create the state the whole import tree nests inside. Called once, when
   /// the top-level decl exists.
-  void initializeTopLevel(ASTDecl &topLevelDecl);
+  void initializeTopLevel(TopLevelModuleASTDecl &topLevelDecl);
 
   /// The state of the top-level decl, which every import is nested within.
   ModuleState &getTopLevelState() const;
@@ -145,7 +146,7 @@ public:
   ///
   /// Given the binding that created it, `state` also takes its origin, and
   /// claims the naming of that origin's contents when no binding has yet.
-  void setState(ASTDecl &decl, ModuleState &state,
+  void setState(ModuleASTDecl &decl, ModuleState &state,
                 const BindingSpec *binding = nullptr);
 
   /// Record `state` as what `packageOp` was imported as.
@@ -161,9 +162,9 @@ public:
   /// Import the specified module or package, returning the decl. Always returns
   /// a valid decl, even if a corresponding module or package could not be
   /// found.
-  ASTDecl &importModule(const SharedState::ImportPath &path,
-                        PackageOp currentPackage, llvm::SMLoc loc,
-                        ASTDecl *importer);
+  ModuleASTDecl &importModule(const SharedState::ImportPath &path,
+                              PackageOp currentPackage, llvm::SMLoc loc,
+                              ASTDecl *importer);
 
   /// Import the specified module or package, returning the module state.
   /// Always returns a valid module state, even if the module could not be
@@ -181,8 +182,8 @@ public:
 
   /// Try to import a direct submodule with the given name, returning the
   /// submodule's decl, or null if no such submodule exists.
-  ASTDecl *tryImportSubModule(ModuleASTDecl &parent, StringRef name,
-                              llvm::SMLoc loc);
+  ModuleASTDecl *tryImportSubModule(ModuleASTDecl &parent, StringRef name,
+                                    llvm::SMLoc loc);
 
   /// Return true if the package has a nested module with the given name in the
   /// module-state cache. The package body must be resolved before calling this
@@ -192,7 +193,7 @@ public:
   /// Return the decls of every nested module/package currently materialized in
   /// the package's module-state cache. These are navigable but unlisted (not
   /// in the package's importable scope).
-  SmallVector<ASTDecl *> getNestedModuleDecls(PackageOp packageOp) const;
+  SmallVector<ModuleASTDecl *> getNestedModuleDecls(PackageOp packageOp) const;
 
   /// Scan a source package's directory and register a child decl for every
   /// sibling module/sub-package - a deferred `FileModuleOp` for each `.mojo`
@@ -237,13 +238,19 @@ public:
   ModuleState &createBinaryPackageState(SMLoc loc, const ModuleSpec &spec,
                                         ModuleState &parentState);
 
-  /// Create an error module state and emit the given error message. If
-  /// `unlisted` is set, the erroneous decl is not registered in
-  /// `errorContext`'s name table. A non-empty `note` is attached to the error.
+  /// Create the state for a module or package nested in an already-loaded
+  /// precompiled artifact. Like a child found by scanning a source package, its
+  /// decl is unlisted. It shares the artifact's origin and has no spec, since
+  /// resolution never produced a candidate for it. `importLoc` is where the
+  /// artifact was imported.
+  ModuleState &createArtifactChildState(Operation *op, ModuleState &parentState,
+                                        SMLoc importLoc);
+
+  /// Create an error module state and emit the given error message. A
+  /// non-empty `note` is attached to the error.
   ModuleState &createErrorModuleState(SMLoc loc, StringAttr name,
-                                      ASTDecl &errorContext,
+                                      ModuleASTDecl &errorContext,
                                       const Twine &errorMsg,
-                                      bool unlisted = false,
                                       const Twine &note = {});
 
   //===--------------------------------------------------------------------===//
@@ -254,6 +261,11 @@ public:
   /// nearest enclosing file module or package. No-ops if either end has no
   /// module state or is erroneous.
   void recordDepEdge(ASTDecl *importer, ASTDecl *imported);
+
+  /// Build the module import dependency graph from parse-time data (call after
+  /// all decls resolve). Sets the graph `root` if `rootDecl` is the main
+  /// module.
+  mlir::OwningOpRef<DepGraph::GraphOp> buildDepGraph(const ASTDecl *rootDecl);
 
 private:
   /// The state this package op was imported as, or null. Distinct from
@@ -291,11 +303,6 @@ private:
   /// each ancestor package, since editing an ancestor `__init__.mojo` can
   /// affect it.
   void recordModuleImportDepEdges(ASTDecl *importer, ASTDecl &module);
-
-  /// Build the module import dependency graph from parse-time data (call after
-  /// all decls resolve). Sets the graph `root` if `rootDecl` is the main
-  /// module.
-  mlir::OwningOpRef<DepGraph::GraphOp> buildDepGraph(const ASTDecl *rootDecl);
 
   /// The directories searched before the working directory and the source
   /// manager's include directories: configured search paths, or the defaults

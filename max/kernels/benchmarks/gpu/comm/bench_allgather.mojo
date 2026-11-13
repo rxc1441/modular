@@ -115,7 +115,7 @@ def bench_allgather[
     cache_busting: Bool,
 ](
     mut b: Bench,
-    list_of_ctx: List[DeviceContext],
+    list_of_ctx: List[DeviceContext[]],
     lengths: Array[Int, ngpus],
     max_num_blocks: Optional[Int],
 ) raises:
@@ -218,11 +218,11 @@ def bench_allgather[
 
     @inline(.always)
     def bench_iter(
-        mut bencher: Bencher, ctx: DeviceContext, ctx_idx: Int
+        mut bencher: Bencher, ctx: DeviceContext[], ctx_idx: Int
     ) raises {mut tt_in, imm}:
         @inline(.always)
         def call_fn(
-            ctx_inner: DeviceContext, cache_iter: Int
+            ctx_inner: DeviceContext[], cache_iter: Int
         ) raises {mut tt_in, imm}:
             # Update input pointers to the cache-busted offset.
             comptime for i in range(ngpus):
@@ -259,17 +259,8 @@ def bench_allgather[
     # See: https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md
     var busbw = gbps * Float64(ngpus - 1) / Float64(ngpus)
     print(
-        "|",
-        name,
-        "| slowest mean time",
-        max_time,
-        "ms |",
-        "algbw:",
-        gbps,
-        "GB/s |",
-        "busbw:",
-        busbw,
-        "GB/s |",
+        t"| {name} | slowest mean time {max_time} ms | algbw: {gbps} GB/s |"
+        t" busbw: {busbw} GB/s |"
     )
 
     # Copy results back and verify the benchmarked outputs directly.
@@ -291,12 +282,8 @@ def bench_allgather[
                 var expected = _per_gpu_value[dtype](src_idx, j)
                 if verify_host[j] != expected:
                     print(
-                        "Verification failed at GPU",
-                        gpu_idx,
-                        "source",
-                        src_idx,
-                        "index",
-                        j,
+                        t"Verification failed at GPU {gpu_idx} source"
+                        t" {src_idx} index {j}"
                     )
                     print("Value:", verify_host[j])
                     print("Expected:", expected)
@@ -336,7 +323,7 @@ def main() raises:
     )
 
     # Create GPU contexts.
-    var ctx = List[DeviceContext]()
+    var ctx = List[DeviceContext[]]()
     for i in range(num_gpus):
         ctx.append(DeviceContext(device_id=i))
 

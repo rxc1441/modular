@@ -21,7 +21,9 @@
 //===----------------------------------------------------------------------===//
 
 // Pull in all enum type definitions and utility function declarations.
+#pragma GCC visibility push(default)
 #include "Mojo/KGENDialect/KGENEnums.h.inc"
+#pragma GCC visibility pop
 
 namespace M::KGEN {
 
@@ -76,15 +78,11 @@ public:
 
   bool isThrows() const { return get(Impl::Throws); }
   bool isAsync() const { return get(Impl::Async); }
-  bool isCapturing() const { return get(Impl::Capturing); }
   bool isCABI() const { return get(Impl::CABI); }
   bool isRefResult() const { return get(Impl::RefResult); }
 
   FnEffects setThrows(bool throws = true) { return set(Impl::Throws, throws); }
   FnEffects setAsync(bool async = true) { return set(Impl::Async, async); }
-  FnEffects setCapturing(bool capturing = true) {
-    return set(Impl::Capturing, capturing);
-  }
   FnEffects setCABI(bool value = true) { return set(Impl::CABI, value); }
   FnEffects setRefResult(bool value = true) {
     return set(Impl::RefResult, value);

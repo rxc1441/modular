@@ -35,11 +35,11 @@ from max.graph import (
     ops,
 )
 from max.graph.weights import WeightData
-from max.nn.attention import MHAMaskVariant
-from max.nn.kernels import flash_attention_ragged
+from max.nn._graph_ops import flash_attention_ragged
+from max.nn.attention_mask import MHAMaskVariant
 from max.nn.kv_cache import PagedCacheValues
-from max.nn.linear import MLP, Linear
-from max.nn.transformer.transformer import forward_sharded_layers
+from max.nn.legacy.linear import MLP, Linear
+from max.nn.legacy.transformer.transformer import forward_sharded_layers
 from typing_extensions import Self
 
 from .context_writer import (
@@ -116,6 +116,7 @@ class DFlashMiMoV2Attention(DFlashContextAttention):
         freqs_cis: TensorValue,
         input_row_offsets: TensorValue,
     ) -> TensorValue:
+        """Runs the layer's windowed attention over ``x``."""
         config = self.config
         head_dim = config.head_dim
         q = self.q_norm(self.q_proj(x).reshape((-1, head_dim))).reshape(
@@ -177,6 +178,8 @@ class DFlashMiMoV2DecoderLayer(DFlashContextLayer):
         input_row_offsets: Sequence[TensorValue],
         signal_buffers: Sequence[BufferValue] | None,
     ) -> list[TensorValue]:
+        """Runs the block, all-reducing the sharded attention and MLP."""
+
         def reduce(xs: list[TensorValue]) -> list[TensorValue]:
             if len(xs) == 1:
                 return xs
@@ -211,6 +214,9 @@ class DFlashMiMoV2(DFlashContextWriter):
     ``mask_embedding``, not the target's embedding of ``mask_token_id``, which
     is an untrained padding row.
     """
+
+    supports_zero_draft_rows = False
+    ctx_at_draft_cache_length = True
 
     def __init__(
         self,
@@ -256,33 +262,49 @@ class DFlashMiMoV2(DFlashContextWriter):
             )
             self.mask_embedding_shards = self.mask_embedding.shard(devices)
 
-    def block_embeddings(
-        self, anchor_embeds: Sequence[TensorValue]
-    ) -> list[TensorValue]:
-        """Returns the block rows, ``[batch * block_size, hidden]`` per device.
+    def materialize(
+        self,
+        target_hidden: Sequence[TensorValue],
+        input_row_offsets: Sequence[TensorValue],
+        kv_collections: Sequence[PagedCacheValues],
+        signal_buffers: Sequence[BufferValue],
+    ) -> None:
+        """Writes the context K/V of the target's rows into the drafter cache.
 
         Args:
-            anchor_embeds: Per device, the ``[batch, hidden]`` target
-                embeddings of each request's anchor token.
+            target_hidden: Per device, the target's taps concatenated in
+                ``target_layer_ids`` order.
+            input_row_offsets: See :meth:`write`.
+            kv_collections: See :meth:`write`.
+            signal_buffers: See :meth:`project_features`.
         """
-        hidden = self.config.hidden_size
+        self.write(
+            self.project_features(target_hidden, signal_buffers),
+            input_row_offsets,
+            kv_collections,
+        )
+
+    def mask_embeddings(
+        self, target_mask: Sequence[TensorValue]
+    ) -> list[TensorValue]:
+        """Returns the trained mask embedding, ``[1, hidden]`` per device.
+
+        Args:
+            target_mask: Per device, the target's embedding of
+                ``mask_token_id``, whose dtype the rows take.
+        """
         masks_per_device = (
             self.mask_embedding_shards
             if self._mask_values is None
             else [
-                ops.constant(self._mask_values, DType.float32, a.device)
-                for a in anchor_embeds
+                ops.constant(self._mask_values, DType.float32, t.device)
+                for t in target_mask
             ]
         )
-        out = []
-        for anchor, mask in zip(anchor_embeds, masks_per_device, strict=True):
-            masks = ops.broadcast_to(
-                ops.cast(mask, anchor.dtype).reshape((1, 1, hidden)),
-                (anchor.shape[0], self.config.block_size - 1, hidden),
-            )
-            block = ops.concat([ops.unsqueeze(anchor, 1), masks], axis=1)
-            out.append(block.reshape((-1, hidden)))
-        return out
+        return [
+            ops.cast(mask, t.dtype).reshape((1, self.config.hidden_size))
+            for mask, t in zip(masks_per_device, target_mask, strict=True)
+        ]
 
     def forward_block(
         self,
@@ -294,7 +316,9 @@ class DFlashMiMoV2(DFlashContextWriter):
         """Runs the block, whose K/V lands at the caches' lengths.
 
         Args:
-            block_embeds: Per device, :meth:`block_embeddings`'s rows.
+            block_embeds: Per device, the block's rows: each anchor's target
+                embedding, then :meth:`mask_embeddings`'s row in every mask
+                slot.
             kv_collections: Per device, the drafter cache, whose lengths are
                 the anchors' positions and whose dispatch metadata is sized
                 for the block.

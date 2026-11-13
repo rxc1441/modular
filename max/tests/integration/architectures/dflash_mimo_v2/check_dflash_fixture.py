@@ -52,19 +52,20 @@ from max import tree
 from max.driver import CPU, Accelerator, Buffer, Device
 from max.dtype import DType
 from max.engine import InferenceSession
-from max.graph import DeviceRef, Graph, TensorType, TensorValue
+from max.graph import DeviceRef, Graph, TensorType, TensorValue, ops
 from max.graph.weights import load_weights
-from max.nn.comm import Signals
-from max.nn.embedding import Embedding
 from max.nn.kv_cache import (
     PACKED_PAGE_STRIDE,
     KVCacheInputsPerDevice,
     MHAKVCacheParams,
     padded_lut_cols,
 )
-from max.nn.layer import Module
-from max.nn.linear import Linear
-from max.nn.norm import RMSNorm
+from max.nn.kv_cache.input_types import MIXED_STEP_SPLIT_SIZE
+from max.nn.legacy.comm import Signals
+from max.nn.legacy.embedding import Embedding
+from max.nn.legacy.layer import Module
+from max.nn.legacy.linear import Linear
+from max.nn.legacy.norm import RMSNorm
 from max.pipelines.architectures.dflash_mimo_v2 import (
     DFlashContextWriter,
     DFlashMiMoV2,
@@ -199,6 +200,10 @@ class _Cache:
                 ),
                 attention_dispatch_metadata=key.pack_into_buffer(
                     device, max(seq_lens)
+                ),
+                # Every paged leaf declares the record; zeros mean no split.
+                mixed_step_split=Buffer.from_numpy(
+                    np.zeros(MIXED_STEP_SPLIT_SIZE, np.uint32)
                 ),
             )
             for blocks, device in zip(self.kv_blocks, self.devices, strict=True)
@@ -354,9 +359,25 @@ class _Drafter:
                 )
             )
             anchor_embeds = self.target.embed_tokens(anchors.tensor)
-            rows = self.drafter.block_embeddings(
-                [anchor_embeds.to(r) for r in self.refs]
+            mask_id = ops.constant(
+                self.config.mask_token_id, DType.int64, device=self.refs[0]
+            ).reshape((1,))
+            masks = self.drafter.mask_embeddings(
+                [self.target.embed_tokens(mask_id).to(r) for r in self.refs]
             )
+            rows = [
+                ops.concat(
+                    [
+                        ops.unsqueeze(anchor_embeds.to(r), 1),
+                        ops.broadcast_to(
+                            mask.reshape((1, 1, hidden)),
+                            (anchor_embeds.shape[0], block - 1, hidden),
+                        ),
+                    ],
+                    axis=1,
+                ).reshape((-1, hidden))
+                for r, mask in zip(self.refs, masks, strict=True)
+            ]
             h = self.drafter.forward_block(
                 rows,
                 kv,

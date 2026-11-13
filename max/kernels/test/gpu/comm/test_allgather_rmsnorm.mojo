@@ -116,29 +116,23 @@ def _rms_norm_full[
     )
 
     @inline(.always)
-    @__copy_capture(src_view)
-    @__parameter
-    def input_fn[width: Int](coords: Coord) -> SIMD[in_dtype, width]:
-        return src_view.raw_load[width=width](src_view.layout(coords))
+    def input_fn[
+        width: Int
+    ](coords: Coord) {var src_view} -> SIMD[in_dtype, width]:
+        return src_view.load[width=width](coords)
 
     @inline(.always)
-    @__copy_capture(dst_view)
-    @__parameter
     def output_fn[
         width: SIMDLength, alignment: Int
-    ](coords: Coord, val: SIMD[in_dtype, width]) -> None:
-        dst_view.raw_store[width=width, alignment=alignment](
-            dst_view.layout(coords), val
-        )
+    ](coords: Coord, val: SIMD[in_dtype, width]) {var dst_view} -> None:
+        dst_view.store[alignment=alignment](coords, val)
 
     rms_norm_gpu[
         2,
-        input_fn,
-        output_fn,
         epsilon=epsilon,
         weight_offset=weight_offset,
         multiply_before_cast=True,
-    ](Coord(Index(rows, num_cols)), gamma_view, ctx)
+    ](input_fn, output_fn, Coord(Index(rows, num_cols)), gamma_view, ctx)
 
 
 def _run_case[
@@ -148,7 +142,7 @@ def _run_case[
     use_dispatch: Bool = False,
 ](
     num_rows: Int,
-    list_of_ctx: List[DeviceContext],
+    list_of_ctx: List[DeviceContext[]],
     dispatch_threshold: Int = AG_NORM_FUSE_THRESHOLD,
 ) raises:
     """Run the fused kernel (or `_dispatch_ag_norm`) and gate the norm oracle,
@@ -419,22 +413,10 @@ def _run_case[
     var frac_gt1 = Float32(gt1_ulp) / Float32(total_elems)
     comptime mode_tag = "[dispatch straddle] " if use_dispatch else ""
     print(
-        String(
-            "  ",
-            mode_tag,
-            "M=",
-            num_rows,
-            ": NORM(vs host ref) frac>1ULP=",
-            frac_gt1 * 100.0,
-            "% max_ulp=",
-            max_ulp,
-            " | residual mismatches=",
-            sum_mismatch,
-            " max_ulp=",
-            sum_max_ulp,
-            " | replication mismatches=",
-            repl_mismatch,
-        )
+        t"  {mode_tag}M={num_rows}: NORM(vs host ref)"
+        t" frac>1ULP={frac_gt1 * 100.0}% max_ulp={max_ulp} | residual"
+        t" mismatches={sum_mismatch} max_ulp={sum_max_ulp} | replication"
+        t" mismatches={repl_mismatch}"
     )
 
     if frac_gt1 > 0.01 or max_ulp > 4:
@@ -544,7 +526,7 @@ def _allgather_full[
         comptime for src in range(group_size):
             var start = config.rank_unit_start(src)
             world_out_views[dev * group_size + src] = OutViewType(
-                dev_base + start * num_cols,
+                dev_base.unsafe_offset(start * num_cols),
                 row_major(Coord(Index(config.rank_units(src), num_cols))),
             )
     allgather[group_size=group_size](
@@ -558,7 +540,7 @@ def _run_prod_oracle_case[
     num_cols: Int,
     use_dispatch: Bool = False,
     group_size: Int = ngpus,
-](num_rows: Int, list_of_ctx: List[DeviceContext]) raises -> Int:
+](num_rows: Int, list_of_ctx: List[DeviceContext[]]) raises -> Int:
     """Compare the fused `normed_out` to the ACTUAL M3 production norm; return the
     fused-vs-production exact-mismatch count.
 
@@ -841,27 +823,14 @@ def _run_prod_oracle_case[
 
     var rate = Float32(normed_mismatch) / Float32(compared_elems) * 100.0
     comptime mode_tag = "dispatched-op-vs" if use_dispatch else "fused-vs"
+    var result_tag = (
+        "  <-- BIT-IDENTICAL" if normed_mismatch == 0 else "  <-- diverges"
+    )
     print(
-        String(
-            "  M=",
-            num_rows,
-            ": ",
-            mode_tag,
-            "-PRODUCTION mismatch=",
-            normed_mismatch,
-            "/",
-            compared_elems,
-            " (",
-            rate,
-            "%) max_ulp=",
-            normed_max_ulp,
-            " | sum_out mismatch=",
-            sum_mismatch,
-            (
-                "  <-- BIT-IDENTICAL" if normed_mismatch
-                == 0 else "  <-- diverges"
-            ),
-        )
+        t"  M={num_rows}: {mode_tag}-PRODUCTION"
+        t" mismatch={normed_mismatch}/{compared_elems} ({rate}%)"
+        t" max_ulp={normed_max_ulp} | sum_out"
+        t" mismatch={sum_mismatch}{result_tag}"
     )
 
     # sum_out must be bit-identical to a standalone all-gather at every M.
@@ -911,7 +880,7 @@ def _run_interleaved_barrier_case[
     ngpus: Int,
     group_size: Int,
     num_cols: Int,
-](rows_per_dev: Int, rounds: Int, list_of_ctx: List[DeviceContext]) raises:
+](rows_per_dev: Int, rounds: Int, list_of_ctx: List[DeviceContext[]]) raises:
     """Deadlock gate: a GROUPED fused AG+norm interleaved with a FULL-WORLD
     all-gather on the SAME `Signal` buffers, looped `rounds` times with a single
     up-front barrier init.
@@ -1119,22 +1088,10 @@ def _run_interleaved_barrier_case[
         _ = w_got^
 
     print(
-        String(
-            "  interleaved barrier (",
-            ngpus,
-            " GPUs, ",
-            ngpus // group_size,
-            "x TP",
-            group_size,
-            ", ",
-            rounds,
-            " rounds, rows/dev=",
-            rows_per_dev,
-            "): completed; grouped-gather errors=",
-            grp_bad,
-            " full-world-gather errors=",
-            world_bad,
-        )
+        t"  interleaved barrier ({ngpus} GPUs, {ngpus // group_size}x"
+        t" TP{group_size}, {rounds} rounds, rows/dev={rows_per_dev}):"
+        t" completed; grouped-gather errors={grp_bad} full-world-gather"
+        t" errors={world_bad}"
     )
 
     if grp_bad != 0 or world_bad != 0:
@@ -1167,7 +1124,7 @@ def _run_asymmetric_fuse_gate_case[
     group_size: Int,
     num_cols: Int,
     quant: Bool = False,
-](rows_first: Int, rows_second: Int, list_of_ctx: List[DeviceContext]) raises:
+](rows_first: Int, rows_second: Int, list_of_ctx: List[DeviceContext[]]) raises:
     """Dispatch gate: sibling groups whose gathered heights straddle
     `AG_NORM_FUSE_THRESHOLD`, as they do under TP-within-DP whenever one
     replica is idle.
@@ -1344,7 +1301,7 @@ def _run_asymmetric_fuse_gate_case[
                 ](sum_full[dev].unsafe_ptr())
                 comptime for src in range(group_size):
                     world_out_views[dev * group_size + src] = FullType(
-                        dev_base + src * dev_rows * num_cols,
+                        dev_base.unsafe_offset(src * dev_rows * num_cols),
                         row_major(Coord(Index(dev_rows, num_cols))),
                     )
             allgather[group_size=group_size](
@@ -1366,14 +1323,14 @@ def _run_asymmetric_fuse_gate_case[
                     list_of_ctx[i], quant_view, scale_view, normed_view
                 )
 
-        # `@__copy_capture` is mandatory: without it these reach the device as
-        # host-stack pointers and the stores land out of bounds.
-        @__copy_capture(quant_view, scale_view)
-        @__parameter
+        # The `{var}` copies are mandatory: captured by reference, these reach
+        # the device as host-stack pointers and the stores land out of bounds.
         @inline(.always)
         def mx_epilogue[
             width: Int
-        ](row: Int, col: Int, val: SIMD[in_dtype, width]):
+        ](row: Int, col: Int, val: SIMD[in_dtype, width]) {
+            var quant_view, var scale_view
+        }:
             var quantized: SIMD[.float8_e4m3fn, width]
             var e8m0: Float8_e8m0fnu
             # The block max is a cross-lane reduction: lanes past `num_cols`
@@ -1384,17 +1341,12 @@ def _run_asymmetric_fuse_gate_case[
                 SF_VECTOR_SIZE=MXFP8_SF_VECTOR_SIZE,
             ](val)
             if col < num_cols:
-                quant_view.store[width=width](Coord(row, col), quantized)
+                quant_view.store((row, col), quantized)
                 if col % MXFP8_SF_VECTOR_SIZE == 0:
-                    scale_view.store(
-                        Coord(row, col // MXFP8_SF_VECTOR_SIZE), e8m0
-                    )
+                    scale_view.store((row, col // MXFP8_SF_VECTOR_SIZE), e8m0)
 
         comptime if quant:
-            _dispatch_ag_norm_quant[
-                quant_epilogue=mx_epilogue,
-                group_size=group_size,
-            ](
+            _dispatch_ag_norm_quant[group_size=group_size](
                 world_shards,
                 normed_view,
                 sum_view,
@@ -1403,6 +1355,7 @@ def _run_asymmetric_fuse_gate_case[
                 weight_offset,
                 rank_sigs,
                 list_of_ctx[i],
+                mx_epilogue,
                 two_launch,
                 my_rank=i,
             )
@@ -1466,7 +1419,7 @@ def _run_rank_validation_case[
     ngpus: Int,
     group_size: Int,
     num_cols: Int,
-](list_of_ctx: List[DeviceContext]) raises:
+](list_of_ctx: List[DeviceContext[]]) raises:
     """Gate the public API's rank / output-size validation.
 
     Neither mistake below is visible to the numeric oracles above: a wrong rank
@@ -1619,20 +1572,13 @@ def _run_grouped_suite[
     The full-world cases cannot fail on any of the grouping logic (local rank ==
     device id, one group, whole-world gather), so these are the only cases that
     cover it."""
-    var list_of_ctx = List[DeviceContext]()
+    var list_of_ctx = List[DeviceContext[]]()
     for i in range(ngpus):
         list_of_ctx.append(DeviceContext(device_id=i))
 
     print(
-        "\n=== grouped: ",
-        ngpus,
-        " GPUs as ",
-        ngpus // group_size,
-        "x TP",
-        group_size,
-        " (H=",
-        num_cols,
-        ") ===",
+        t"\n=== grouped:  {ngpus}  GPUs as  {ngpus // group_size} x TP"
+        t" {group_size}  (H= {num_cols} ) ==="
     )
 
     # Every case routes through the dispatch, so bit-identity vs the grouped
@@ -1678,7 +1624,7 @@ def _run_grouped_suite[
         list_of_ctx
     )
 
-    print("grouped ", ngpus // group_size, "x TP", group_size, " passed.")
+    print(t"grouped  {ngpus // group_size} x TP {group_size}  passed.")
     _ = list_of_ctx^
 
 
@@ -1689,7 +1635,7 @@ def _run_suite[
 ]() raises:
     """Run the full correctness suite on `ngpus` GPUs (caller ensures >= ngpus
     are present and P2P is on). Driven at TP2 and TP4 from `main`."""
-    var list_of_ctx = List[DeviceContext]()
+    var list_of_ctx = List[DeviceContext[]]()
     for i in range(ngpus):
         list_of_ctx.append(DeviceContext(device_id=i))
 
@@ -1703,11 +1649,8 @@ def _run_suite[
     # wo=1.0/mbc=True): locates the crossover M* that calibrates the fuse
     # threshold. ---
     print(
-        "\nfused-vs-production bit-identity sweep (wo=1.0, mbc=True, TP",
-        ngpus,
-        "H=",
-        num_cols,
-        "):",
+        t"\nfused-vs-production bit-identity sweep (wo=1.0, mbc=True, TP"
+        t" {ngpus} H= {num_cols} ):"
     )
     var largest_bit_identical_m = 0
     var smallest_diverging_m = 0
@@ -1792,24 +1735,17 @@ def main() raises:
         _run_grouped_suite[in_dtype, 4, 2, num_cols]()
     else:
         print(
-            "\nSKIPPED grouped-TP coverage (needs >= 4 GPUs, found",
-            num_devices,
-            (
-                "): local-rank remap, group-local slicing, per-group gather and"
-                " the barrier-domain deadlock gate are NOT exercised in this"
-                " run."
-            ),
+            t"\nSKIPPED grouped-TP coverage (needs >= 4 GPUs, found"
+            t" {num_devices} ): local-rank remap, group-local slicing,"
+            t" per-group gather and the barrier-domain deadlock gate are NOT"
+            t" exercised in this run."
         )
     if num_devices >= 8:
         _run_grouped_suite[in_dtype, 8, 4, num_cols]()
     else:
         print(
-            (
-                "\nSKIPPED grouped 2xTP4 (M3's production TP4xDP2 topology,"
-                " needs 8 GPUs, found"
-            ),
-            num_devices,
-            ").",
+            t"\nSKIPPED grouped 2xTP4 (M3's production TP4xDP2 topology, needs"
+            t" 8 GPUs, found {num_devices} )."
         )
 
     print("All fused all-gather + RMSNorm tests passed!")

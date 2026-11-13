@@ -10,9 +10,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
+"""Registers Qwen3-VL-MoE with the pipeline registry."""
 
 from max.graph.weights import WeightsFormat
-from max.pipelines.kv_cache.memory_planner import PagedMemoryPlanner
 from max.pipelines.lib import SupportedArchitecture
 from max.pipelines.modeling.types import InputModality, PipelineTask
 
@@ -31,7 +31,11 @@ qwen3vl_moe_arch = SupportedArchitecture(
     ],
     default_weights_format=WeightsFormat.safetensors,
     multi_gpu_supported=True,
-    input_modalities={InputModality.TEXT, InputModality.IMAGE},
+    input_modalities={
+        InputModality.TEXT,
+        InputModality.IMAGE,
+        InputModality.VIDEO,
+    },
     default_encoding=Qwen3VLConfig.DEFAULT_ENCODING,
     supported_encodings=Qwen3VLConfig.SUPPORTED_ENCODINGS,
     weight_adapters={
@@ -45,9 +49,6 @@ qwen3vl_moe_arch = SupportedArchitecture(
         "enable_chunked_prefill": False,
     },
     config=Qwen3VLConfig,
-    memory_planner=PagedMemoryPlanner.with_activation_reservation(
-        10 * 1024**3, always_signal_buffers=True
-    ),
     supports_overlap_scheduler=False,
     supports_device_graph_capture=False,
 )
@@ -60,7 +61,11 @@ qwen3vl_arch = SupportedArchitecture(
     example_repo_ids=["Qwen/Qwen3-VL-4B-Instruct", "Qwen/Qwen3-VL-2B-Instruct"],
     default_weights_format=WeightsFormat.safetensors,
     multi_gpu_supported=True,
-    input_modalities={InputModality.TEXT, InputModality.IMAGE},
+    input_modalities={
+        InputModality.TEXT,
+        InputModality.IMAGE,
+        InputModality.VIDEO,
+    },
     default_encoding=Qwen3VLConfig.DEFAULT_ENCODING,
     supported_encodings=Qwen3VLConfig.SUPPORTED_ENCODINGS,
     weight_adapters={
@@ -74,9 +79,6 @@ qwen3vl_arch = SupportedArchitecture(
         "enable_chunked_prefill": False,
     },
     config=Qwen3VLConfig,
-    memory_planner=PagedMemoryPlanner.with_activation_reservation(
-        10 * 1024**3, always_signal_buffers=True
-    ),
     supports_overlap_scheduler=False,
     supports_device_graph_capture=False,
 )

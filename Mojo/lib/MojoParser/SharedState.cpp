@@ -32,6 +32,7 @@
 #include "Mojo/MojoParser/DeclResolver.h"
 #include "Mojo/MojoParser/EntryPoint.h"
 #include "Mojo/MojoParser/IRValues.h"
+#include "Mojo/MojoParser/ModuleCache.h"
 #include "Mojo/MojoParser/ModuleLoader.h"
 #include "Mojo/MojoParser/SharedState.h"
 
@@ -221,7 +222,7 @@ private:
   /// Process the given attributes and types for bytecode references.
   WalkResult processBytecodeReferences(Attribute attr) {
     return TypeSwitch<Attribute, WalkResult>(attr)
-        .Case<SymbolConstantAttr, FuncSymbolAttr>([&](auto ref) {
+        .Case([&](FuncSymbolAttr ref) {
           ASTDecl *decl =
               resolveBytecodeReferenceSignature(shared, ref.getSymbol());
           if (!decl)
@@ -255,7 +256,7 @@ private:
 
   WalkResult processBytecodeSignatureReferences(Attribute attr) {
     return TypeSwitch<Attribute, WalkResult>(attr)
-        .Case<SymbolConstantAttr, FuncSymbolAttr>([&](auto ref) {
+        .Case([&](FuncSymbolAttr ref) {
           return success(
               resolveBytecodeReferenceSignature(shared, ref.getSymbol()));
         })
@@ -324,9 +325,6 @@ struct SharedState::Impl {
 
   /// Flag indicating if the deps of a module are currently being resolved.
   bool activelyResolvingModuleDeps = false;
-
-  /// Flag indicating if we should diagnose missing doc strings while parsing.
-  bool diagnoseMissingDocStrings = false;
 
   /// This keeps track of body decorators for a given declaration, this is
   /// logically part of ASTDecl, but is stored out of line to reduce its size
@@ -429,27 +427,24 @@ static std::string canonicalizeFileCompilationDir(StringRef stripFilePrefix) {
   return workingFileCompilationDir.str().str();
 }
 
-SharedState::SharedState(llvm::SourceMgr &sourceMgr, ParserConfig &config)
-    : diags(sourceMgr, config.context, config.useMLIRDiagnostics,
-            config.maxNotesPerDiagnostic,
-            canonicalizeFileCompilationDir(config.stripFilePrefix),
-            /*disableWarnings=*/config.options.disableWarnings,
-            /*warningsAsErrors=*/config.options.warningsAsErrors,
+SharedState::SharedState(llvm::SourceMgr &sourceMgr, MLIRContext *context,
+                         const CompilationOptions &options,
+                         const FrontendOptions &frontendOptions)
+    : diags(sourceMgr, context, frontendOptions.useMLIRDiagnostics,
+            frontendOptions.maxNotesPerDiagnostic,
+            canonicalizeFileCompilationDir(frontendOptions.stripFilePrefix),
+            /*disableWarnings=*/frontendOptions.disableWarnings,
+            /*warningsAsErrors=*/frontendOptions.warningsAsErrors,
             /*extraContext=*/this,
-            /*autoFixItHandler=*/config.autoFixItHandler),
-      options(config.options),
+            /*autoFixItHandler=*/frontendOptions.autoFixItHandler),
+      options(options), frontendOptions(frontendOptions),
       declResolver(std::make_unique<DeclResolver>(*this)),
       moduleLoader(std::make_unique<ModuleLoader>(*this)),
-      parserListener(config.parserListener),
-      extensionsScopeMarker(StringAttr::get(config.context, "extension:")),
-      disablePrebuiltPackages(config.disablePrebuiltPackages),
-      useBuiltinModule(config.useBuiltinModule),
+      parserListener(frontendOptions.parserListener),
+      extensionsScopeMarker(StringAttr::get(context, "extension:")),
       impl(std::make_unique<Impl>(*this)) {
-  impl->diagnoseMissingDocStrings = config.diagnoseMissingDocStrings;
-  docsBasePath = config.docsBasePath;
-
-  preloadAllKGENDialects(config.context);
-  compilerCaches = KGEN::CompilerCaches::getOrCreate(config.context);
+  preloadAllKGENDialects(context);
+  compilerCaches = KGEN::CompilerCaches::getOrCreate(context);
 
   // Record any existing buffers in the source manager.
   for (int i = 0, e = sourceMgr.getNumBuffers(); i < e; ++i) {
@@ -464,7 +459,7 @@ SharedState::SharedState(llvm::SourceMgr &sourceMgr, ParserConfig &config)
       [this](SMLoc &loc) { adjustTokenEndPoint(*this, loc); });
 
   if (options.getDebugInfoLevelForInput() > CompilationOptions::kSynthetic) {
-    diBuilder = std::make_unique<DebugInfo::DIBuilder>(config.context);
+    diBuilder = std::make_unique<DebugInfo::DIBuilder>(context);
 
     diBuilder->initializeCompileUnit(
         options.debugInfoLanguage,
@@ -478,7 +473,7 @@ SharedState::SharedState(llvm::SourceMgr &sourceMgr, ParserConfig &config)
 SharedState::~SharedState() { declResolver.reset(); }
 
 bool SharedState::shouldDiagnoseMissingDocStrings() const {
-  return impl->diagnoseMissingDocStrings;
+  return frontendOptions.diagnoseMissingDocStrings;
 }
 
 void SharedState::initialize(TopLevelModuleASTDecl &topLevelDecl) {
@@ -577,8 +572,8 @@ void SharedState::addBuiltinTypes(ASTDecl &builtinsDecl) {
   auto anyNonStructTypeType = NonStructTypeType::get(getContext());
   auto addMagicMLIRDecl = [&](StringRef name, Type magicType) {
     TypedAttr value = TypeParamAttr::get(magicType, anyNonStructTypeType);
-    resolver.addFullyResolvedDecl(PValue(value), name, builtinsDecl.getLoc(),
-                                  &builtinsDecl);
+    resolver.addFullyResolvedDecl(PValue(value), StringAttr::get(context, name),
+                                  builtinsDecl.getLoc(), &builtinsDecl);
   };
 
   addMagicMLIRDecl("__mlir_attr", MagicMLIRAttrType::get(context));
@@ -707,10 +702,11 @@ auto SharedState::lookupAndResolveDecl(StringRef name, SMLoc loc,
     // scope. Redirect any lookup *rooted at* a package to __init__, so
     // component access and re-export resolution see the package's symbols.
     if (auto *package = dyn_cast<PackageASTDecl>(&scope)) {
-      FailureOr<ASTDecl *> initOrFailure = package->resolveInitModule(loc);
+      FailureOr<ModuleASTDecl *> initOrFailure =
+          package->resolveInitModule(loc);
       if (failed(initOrFailure))
         return LookupResult::getErroneous();
-      if (ASTDecl *initDecl = *initOrFailure)
+      if (ModuleASTDecl *initDecl = *initOrFailure)
         return lookupAndResolveDecl(name, loc, *initDecl, searchParentScopes,
                                     resolveTarget);
       return LookupResult::getFailure({});
@@ -909,13 +905,13 @@ void SharedState::materializePrecompiledStdlibOp(Operation *op) {
     (void)reader.materialize(op);
 }
 
-ASTDecl &SharedState::importModule(const ImportPath &path,
-                                   PackageOp currentPackage, llvm::SMLoc loc,
-                                   ASTDecl *importer) {
+ModuleASTDecl &SharedState::importModule(const ImportPath &path,
+                                         PackageOp currentPackage,
+                                         llvm::SMLoc loc, ASTDecl *importer) {
   return getModuleLoader().importModule(path, currentPackage, loc, importer);
 }
 
-SmallVector<ASTDecl *>
+SmallVector<ModuleASTDecl *>
 SharedState::getNestedModuleDecls(PackageOp packageOp) const {
   return getModuleLoader().getNestedModuleDecls(packageOp);
 }
@@ -938,8 +934,9 @@ const llvm::MemoryBuffer *SharedState::openModuleFile(StringRef path,
   return getSourceMgr().getMemoryBuffer(fileID);
 }
 
-ASTDecl *SharedState::tryImportSubModule(ModuleASTDecl &parent, StringRef name,
-                                         llvm::SMLoc loc) {
+ModuleASTDecl *SharedState::tryImportSubModule(ModuleASTDecl &parent,
+                                               StringRef name,
+                                               llvm::SMLoc loc) {
   return getModuleLoader().tryImportSubModule(parent, name, loc);
 }
 
@@ -960,7 +957,9 @@ void SharedState::recordDepEdge(ASTDecl *importer, ASTDecl *imported) {
   return getModuleLoader().recordDepEdge(importer, imported);
 }
 
-bool SharedState::hasBuiltinModule() const { return useBuiltinModule; }
+bool SharedState::hasBuiltinModule() const {
+  return frontendOptions.useBuiltinModule;
+}
 
 /// Builds the fully-qualified cache key for a builtin/std lookup into a stack
 /// buffer, so the hot lookup path allocates nothing and interns nothing. The
@@ -1043,7 +1042,7 @@ ASTDecl *SharedState::lookupNamedTypeDecl(StringRef name, ASTDecl &context,
 static ASTType typeForResolvedTypeDecl(SharedState &state, ASTDecl *decl,
                                        SMLoc loc) {
   if (auto *structDecl = dyn_cast_if_present<StructASTDecl>(decl))
-    return structDecl->getOp().bindReference();
+    return structDecl->getOp().bindReference(&state.getEvaluationContext());
   if (auto *aliasDecl = dyn_cast<AliasASTDecl>(decl)) {
     if (failed(state.declResolver->resolveBody(*decl, loc)))
       return state.getTypeCheckErrorType();
@@ -1070,7 +1069,8 @@ ASTDecl *SharedState::getCachedBuiltinTypeDecl(const ImportPath &path,
       it != impl->builtinTypeDeclCache.end())
     return it->second;
 
-  ASTDecl &moduleDecl = importModule(path, /*currentPackage=*/nullptr, loc);
+  ModuleASTDecl &moduleDecl =
+      importModule(path, /*currentPackage=*/nullptr, loc);
   if (ASTDecl *decl = lookupNamedTypeDecl(name, moduleDecl, loc)) {
     impl->builtinTypeDeclCache.try_emplace(cacheKey, decl);
     return decl;
@@ -1093,7 +1093,7 @@ ASTDecl *SharedState::getBuiltinCoroutineType(llvm::SMLoc loc) {
 }
 
 TraitASTDecl *SharedState::getBuiltinDevicePassableTrait(llvm::SMLoc loc) {
-  ASTDecl &devicePassableModule =
+  ModuleASTDecl &devicePassableModule =
       importModule({"std", "builtin", "device_passable"},
                    /*currentPackage=*/nullptr, loc);
   LookupResult result = lookupAndResolveDecl(
@@ -1128,7 +1128,8 @@ ASTType SharedState::getBuiltinStubsMLIRType(llvm::SMLoc loc) {
 ArrayRef<ASTDecl *>
 SharedState::getBuiltinFunction(ASTDecl &context, const ImportPath &modulePath,
                                 StringRef fnName, llvm::SMLoc loc) {
-  ASTDecl &module = importModule(modulePath, /*currentPackage=*/nullptr, loc);
+  ModuleASTDecl &module =
+      importModule(modulePath, /*currentPackage=*/nullptr, loc);
   return getBuiltinFunction(module, fnName, loc);
 }
 
@@ -1144,7 +1145,7 @@ ArrayRef<ASTDecl *> SharedState::getBuiltinFunction(ASTDecl &module,
   }
   ArrayRef<ASTDecl *> decls = result.getIfSuccess();
   auto *defDecl = dyn_cast<DefASTDecl>(decls.front());
-  if (!defDecl || !defDecl->getOp()) {
+  if (!defDecl) {
     emitError(loc, "internal error: builtin '")
         << fnName << "' does not refer to a function";
     return {};
@@ -1152,7 +1153,7 @@ ArrayRef<ASTDecl *> SharedState::getBuiltinFunction(ASTDecl &module,
   return decls;
 }
 
-void SharedState::importBuiltinModules(ASTDecl &moduleDecl) {
+void SharedState::importBuiltinModules(ModuleASTDecl &moduleDecl) {
   // Check if this is the first attempt at resolving the builtin modules.
   if (impl->implicitBuiltinImports.empty()) {
     // Import the main standard library package.
@@ -1175,7 +1176,7 @@ void SharedState::importBuiltinModules(ASTDecl &moduleDecl) {
       return;
 
     // Import the prelude package.
-    ASTDecl &preludePackageDecl =
+    ModuleASTDecl &preludePackageDecl =
         *getModuleLoader()
              .importModuleState({"std", "prelude"}, impl->topLevelDecl,
                                 moduleDecl.getLoc(), /*isImplicit=*/true)
@@ -1194,7 +1195,7 @@ void SharedState::importBuiltinModules(ASTDecl &moduleDecl) {
   // Child modules must be explicitly imported by the user or re-exported by
   // std's __init__.mojo.
   StringAttr stdAttr = StringAttr::get(getContext(), "std");
-  auto &block = moduleDecl.getIfOperation()->getRegion(0).front();
+  auto &block = moduleDecl.getOp()->getRegion(0).front();
   OpBuilder builder = OpBuilder::atBlockEnd(&block);
   declResolver->createImportOp(
       moduleDecl, builder, stdAttr,
@@ -1207,9 +1208,10 @@ void SharedState::importBuiltinModules(ASTDecl &moduleDecl) {
   }
 }
 
-ASTDecl &SharedState::createModule(StringRef moduleName,
-                                   const llvm::MemoryBuffer *moduleBuffer,
-                                   FileLineColLoc loc) {
+FileModuleASTDecl &
+SharedState::createModule(StringRef moduleName,
+                          const llvm::MemoryBuffer *moduleBuffer,
+                          FileLineColLoc loc) {
   // Create a new module state.
   ModuleSpec spec{moduleName.str(),
                   /*path=*/std::string(moduleBuffer->getBufferIdentifier()),
@@ -1218,10 +1220,10 @@ ASTDecl &SharedState::createModule(StringRef moduleName,
   ModuleState &state = loader.createModuleState(
       StringAttr::get(getContext(), moduleName), moduleBuffer,
       loader.getTopLevelState(), loc, spec, /*importLoc=*/{});
-  return *state.decl;
+  return cast<FileModuleASTDecl>(*state.decl);
 }
 
-ASTDecl &SharedState::createPackage(StringRef path, StringRef name) {
+PackageASTDecl &SharedState::createPackage(StringRef path, StringRef name) {
   // Note the importLoc here is empty as this is a top-level package and so
   // isn't imported from anywhere.
   ModuleSpec spec{name.str(), path.str(), ModuleSpec::Kind::SourcePackage};
@@ -1229,26 +1231,20 @@ ASTDecl &SharedState::createPackage(StringRef path, StringRef name) {
   ModuleState &state =
       loader.createPackageState(spec, loader.getTopLevelState(),
                                 /*importLoc=*/{});
-  return *state.decl;
+  return cast<PackageASTDecl>(*state.decl);
 }
 
-ASTDecl &SharedState::createBinaryPackage(StringRef path, StringRef name) {
+PackageASTDecl &SharedState::createBinaryPackage(StringRef path,
+                                                 StringRef name) {
   ModuleSpec spec{name.str(), path.str(), ModuleSpec::Kind::Precompiled};
   ModuleLoader &loader = getModuleLoader();
   ModuleState &state =
       loader.createBinaryPackageState(SMLoc(), spec, loader.getTopLevelState());
-  return *state.decl;
+  return cast<PackageASTDecl>(*state.decl);
 }
 
-std::optional<std::string>
-SharedState::getModuleSourcePath(ModuleASTDecl &module) {
-  ModuleState *state = getModuleLoader().lookupState(&module);
-  if (!state)
-    return std::nullopt;
-  return state->sourcePath();
-}
-
-LogicalResult SharedState::materializeDeferredModule(ASTDecl &decl, SMLoc loc) {
+LogicalResult SharedState::materializeDeferredModule(ModuleASTDecl &decl,
+                                                     SMLoc loc) {
   // Only a deferred source module (FileModuleOp with an invalid cursor and a
   // recorded source path) needs materializing; everything else is a no-op.
   ModuleState *state = getModuleLoader().lookupState(&decl);
@@ -1301,6 +1297,107 @@ bool SharedState::tryRegisterConversionThunk(Attribute key, FnOp thunk) {
   return true;
 }
 
+bool SharedState::isIncrParsingEnabled() const {
+  return !frontendOptions.incrParsingCacheFile.empty();
+}
+
+void SharedState::addIncrParsingCacheResumeAttrs(
+    Operation *op, ASTDecl &decl, const llvm::MemoryBuffer &buffer) {
+  LexerCursor resumeCursor = decl.getDeclStartCursor();
+  std::optional<size_t> resumeIndent = resumeCursor.getToken().getIndentation();
+  // A compiler-synthesized decl (e.g. an implicit `__del__`) has no source
+  // cursor to resume from; it serves from its serialized form instead.
+  if (resumeCursor.isInvalid() || !resumeIndent)
+    return;
+  const char *bufferStart = buffer.getBufferStart();
+  // Use the resume token's own spelling, not `resumeCursor.getState()`, which
+  // points past the current token rather than at its start.
+  const char *resumeTokenStart = resumeCursor.getToken().getSpelling().data();
+  int64_t resumeOffset = resumeTokenStart - bufferStart;
+  int64_t resumeIndentation = static_cast<int64_t>(*resumeIndent);
+  int64_t endOffset = decl.getEndCursorState() - bufferStart;
+  int64_t declIndentation = decl.getIndentation();
+  int64_t resumeInfo[] = {resumeOffset, resumeIndentation, endOffset,
+                          declIndentation};
+  op->setAttr(kIncrParsingCacheResumeInfoAttrName,
+              mlir::DenseI64ArrayAttr::get(getContext(), resumeInfo));
+}
+
+/// An alias whose attr payload is fully materialized is complete even when
+/// unparsed (its meaning is just its attrs), so it needs no resume mark.
+static bool isAttrCompleteAlias(Operation *op) {
+  auto alias = dyn_cast<AliasDeclOp>(op);
+  if (!alias || isa<UnresolvedType>(alias.getType()))
+    return false;
+  if (TypedAttr value = alias.getValueAttr())
+    return !isa<UnresolvedAliasValueAttr>(value);
+  // No initializer is legal only for a trait's associated aliases.
+  return isa_and_nonnull<TraitDeclOp>(op->getParentOp());
+}
+
+/// True if the lazy parse left this decl incomplete, so a cache-served run
+/// must resume its parse from source.
+static bool needsSourceResumeMark(const ASTDecl &decl, Operation *op) {
+  switch (decl.resolvedness) {
+  case DeclResolvedness::unparsed:
+    return !isa<ImportOp, UnresolvedImportOp, UnresolvedWildcardImportOp>(op) &&
+           !isAttrCompleteAlias(op);
+  case DeclResolvedness::signature:
+    return isa<FnOp, StructDeclOp, TraitDeclOp, ExtensionDeclOp, FileModuleOp>(
+        op);
+  case DeclResolvedness::body:
+    return false;
+  }
+  llvm_unreachable("unknown DeclResolvedness");
+}
+
+void SharedState::prepareModuleForIncrParsingCache() {
+  auto theModule = cast_or_null<ModuleOp>(getTopLevelDecl().getIfOperation());
+  if (!theModule)
+    return;
+
+  // Reverse index op -> decl, consulted only by walking live IR (decl op links
+  // can dangle).
+  llvm::DenseMap<Operation *, ASTDecl *> opToDecl;
+  for (ASTDecl *decl : declResolver->parsedDeclList)
+    if (decl && !decl->loadedFromBytecode && !decl->isErroneous())
+      if (Operation *op = decl->getIfOperation())
+        if (!decl->getDeclStartCursor().isInvalid())
+          opToDecl[op] = decl;
+
+  // Resolve each module's source buffer once (null = cache-ineligible) so the
+  // mark loop below skips a FindBufferContainingLoc scan per decl.
+  llvm::DenseMap<Operation *, const llvm::MemoryBuffer *> moduleBuffers;
+  auto cacheableModuleBuffer =
+      [&](Operation *op) -> const llvm::MemoryBuffer * {
+    Operation *moduleOp = op;
+    while (moduleOp && !isa<FileModuleOp>(moduleOp))
+      moduleOp = moduleOp->getParentOp();
+    if (!moduleOp)
+      return nullptr;
+    auto [it, inserted] = moduleBuffers.try_emplace(moduleOp, nullptr);
+    if (!inserted)
+      return it->second;
+    ASTDecl *moduleDecl = opToDecl.lookup(moduleOp);
+    ModuleState *state =
+        moduleDecl ? getModuleLoader().lookupState(moduleDecl) : nullptr;
+    if (!state || !state->contentHash)
+      return nullptr;
+    if (unsigned bufferId =
+            getSourceMgr().FindBufferContainingLoc(moduleDecl->getLoc()))
+      it->second = getSourceMgr().getMemoryBuffer(bufferId);
+    return it->second;
+  };
+
+  theModule->walk([&](Operation *op) {
+    ASTDecl *decl = opToDecl.lookup(op);
+    if (!decl || !needsSourceResumeMark(*decl, op))
+      return;
+    if (const llvm::MemoryBuffer *buffer = cacheableModuleBuffer(op))
+      addIncrParsingCacheResumeAttrs(op, *decl, *buffer);
+  });
+}
+
 ASTDecl *
 SharedState::lookupAndResolveMangledDecl(StringAttr leafRef, SMLoc loc,
                                          ASTDecl &container,
@@ -1333,42 +1430,30 @@ SharedState::lookupAndResolveMangledDecl(StringAttr leafRef, SMLoc loc,
     name = declOp.getDeclName();
   }
 
-  // If the container is loaded from bytecode, the decl should already be
-  // defined within the container decl, look it up directly. This avoids going
-  // through the more complex resolution paths (which also resolve other things
-  // in the container that aren't needed for this lookup).
-  ArrayRef<ASTDecl *> result;
-  if (container.loadedFromBytecode) {
-    result = container.lookupInCurrentScope(name);
-  } else {
-    LookupResult lookup = lookupAndResolveDecl(name, loc, container,
-                                               /*searchParentScopes=*/false);
-    result = lookup.getIfSuccess();
+  // Packages and modules are reached through the module-state tree, where
+  // source and precompiled packages alike register them. Neither flow needs to
+  // list them in a name table for this.
+  if (isa<FileModuleOp, PackageOp>(declOp.getOperation())) {
+    ModuleState *state = getModuleLoader().lookupState(&container);
+    ModuleState *child = state ? state->nestedModules.lookup(name) : nullptr;
+    if (!child || !child->decl || child->decl->getIfOperation() != declOp)
+      llvm::report_fatal_error(
+          "expected module in symbol table to appear in module states: " +
+          name.getValue());
+    if (failed(declResolver->resolve(*child->decl, howResolved, loc)))
+      return nullptr;
+    return child->decl;
   }
 
-  // Find the entry that matches the full symbol name.
-  for (ASTDecl *decl : result) {
+  // The op is in the container's own symbol table, so its decl is declared in
+  // the container's own scope. Look it up there directly rather than through
+  // name resolution, which would also resolve things this lookup doesn't need.
+  for (ASTDecl *decl : container.lookupInCurrentScope(name)) {
     if (decl->getIfOperation() != declOp)
       continue;
     if (failed(declResolver->resolve(*decl, howResolved, loc)))
       return nullptr;
     return decl;
-  }
-
-  // The scope lookup above only surfaces a package's *public* interface (its
-  // __init__, via the redirect in lookupAndResolveDecl). A mangled symbol,
-  // however, can reference an *internal* submodule - one that is a child of the
-  // package but unlisted (navigable only through the module-state cache, not
-  // the importable scope). Resolving an IR symbol is internal access, so fall
-  // back to the nested-module cache for it.
-  if (ModuleState *state = getModuleLoader().lookupState(&container)) {
-    auto it = state->nestedModules.find(name);
-    if (it != state->nestedModules.end() && it->second->decl &&
-        it->second->decl->getIfOperation() == declOp) {
-      if (failed(declResolver->resolve(*it->second->decl, howResolved, loc)))
-        return nullptr;
-      return it->second->decl;
-    }
   }
 
   llvm::report_fatal_error(
@@ -1421,9 +1506,10 @@ SharedState::resolveDeclFromBytecode(ASTDecl &decl,
 
     LogicalResult result =
         llvm::TypeSwitch<Operation *, LogicalResult>(declOp)
-            .Case([&](FnOp funcOp) {
-              declResolver->declForFuncSymbol[decl.getSymbolRef()] =
-                  &cast<DefASTDecl>(decl);
+            .Case([&](FnOp) {
+              auto &fnDecl = cast<DefASTDecl>(decl);
+              declResolver->declForFuncSymbol[decl.getSymbolRef()] = &fnDecl;
+              fnDecl.createIRSignatureDecls(*declResolver);
 
               // Resolve the references from the signature.
               refWalker.walk(declOp->getAttrDictionary());
@@ -1457,7 +1543,7 @@ SharedState::resolveDeclFromBytecode(ASTDecl &decl,
               auto *structDecl = dyn_cast<StructASTDecl>(&structAstDecl);
               assert(structDecl && "extension target is not a struct");
               cast<ExtensionASTDecl>(decl).setSelfType(
-                  StructASTDecl::computeSelfType(structDecl->getOp()));
+                  structDecl->computeSelfType());
               return success();
             })
             .Case([&](ImportOp) {
@@ -1546,8 +1632,8 @@ SharedState::resolveDeclFromBytecode(ASTDecl &decl,
 
   // If this isn't a container op, we don't need to resolve any nested decls,
   // simply materialize everything nested within.
-  if (!isa<FileModuleOp, PackageOp, StructDeclOp, TraitDeclOp, ExtensionDeclOp>(
-          declOp)) {
+  if (!isa<FileModuleOp, PackageOp, StructDeclOp, TraitDeclOp, ExtensionDeclOp,
+           ImportOp>(declOp)) {
     return failure(declOp->walk<mlir::WalkOrder::PreOrder>(resolveSingleOp)
                        .wasInterrupted());
   }
@@ -1565,12 +1651,15 @@ SharedState::resolveDeclFromBytecode(ASTDecl &decl,
 
     // Fully resolve any dependencies of the package.
     if (LinkDependencyArrayAttr deps = declPackage.getDependenciesAttr()) {
-      // Each dependency is a top-level package's symbol name (see
-      // mojo-precompile's buildPackage), so any periods belong to the package
-      // name itself; this is never a dotted path.
-      for (FlatSymbolRefAttr dep : deps) {
-        ASTDecl *depDecl =
-            &importModule({dep.getValue()},
+      // Each dependency is a package's symbol reference, nested when the
+      // package is within a namespace. Its components are the import path; any
+      // periods belong to a component's name itself.
+      for (SymbolRefAttr dep : deps) {
+        SmallVector<StringRef> components = {dep.getRootReference()};
+        for (FlatSymbolRefAttr nested : dep.getNestedReferences())
+          components.push_back(nested.getValue());
+        ModuleASTDecl *depDecl =
+            &importModule(ImportPath(ArrayRef<StringRef>(components)),
                           /*currentPackage=*/nullptr, packageImportLoc);
         if (failed(declResolver->resolveBody(*depDecl, decl.getLoc())))
           return failure();
@@ -1609,18 +1698,24 @@ SharedState::resolveDeclFromBytecode(ASTDecl &decl,
           .Case([&](StructDeclOp op) {
             auto &structDecl =
                 cast<StructASTDecl>(addDeclForOp(op, op.getSymNameAttr()));
-            structDecl.setSelfType(StructASTDecl::computeSelfType(op));
-            for (ParamDeclAttr param : op.getParams()) {
+            structDecl.setSelfType(structDecl.computeSelfType());
+            SmallVector<ASTDecl *> paramDecls;
+            for (auto [paramIndex, param] : llvm::enumerate(op.getParams())) {
               // Add the parameters as accessible member decls. Make sure
               // to only demangle user-visible names. Synthetic closure structs
               // use internal parameter names that should remain hidden.
               StringRef paramName =
                   op.isSynthetic() ? param.getName()
                                    : demangleParameterName(param.getName());
-              declResolver->addFullyResolvedDecl(
-                  PValue(ParamDeclRefAttr::get(param)), paramName,
-                  structDecl.getLoc(), &structDecl);
+              auto &paramDecl = declResolver->addFullyResolvedDecl(
+                  PValue(ParamDeclRefAttr::get(param)),
+                  StringAttr::get(getContext(), paramName), structDecl.getLoc(),
+                  &structDecl);
+              paramDecl.setArgOrParamNumber(static_cast<ssize_t>(paramIndex),
+                                            /*isParameter=*/true);
+              paramDecls.push_back(&paramDecl);
             }
+            structDecl.setParamDecls(paramDecls);
           })
           .Case([&](TraitDeclOp op) {
             auto &traitDecl =
@@ -1641,29 +1736,11 @@ SharedState::resolveDeclFromBytecode(ASTDecl &decl,
                                                  op.getParamDecl().getName())));
           })
           .Case([&](StructFieldOp op) { addDeclForOp(op, op.getNameAttr()); })
-          .Case<FileModuleOp, PackageOp>([&](auto op) {
+          .Case<FileModuleOp, PackageOp>([&](Operation *op) {
             assert(packageState &&
                    "FileModule or Package nested in non-package");
-            StringAttr name = op.getSymNameAttr();
-            // Record the import location *before* materializing the bytecode
-            // decl, as in the process of translating the loc to an SMLoc we
-            // resolve/register a buffer ID. After that happens we're unable to
-            // stamp on an import loc.
-            diags.recordImportedFileIncludeLoc(op->getLoc(), packageImportLoc);
-            ASTDecl &decl = addDeclForOp(op, name);
-
-            // Record a nested module state for this decl. The child is a
-            // module inside the artifact's one file, so it shares the
-            // enclosing package's origin and holds no spec of its own: it was
-            // never resolved, so there is no candidate to describe.
-            auto childState = std::make_unique<ModuleState>(&decl);
-            childState->origin = packageState->origin;
-            ModuleState &moduleState =
-                packageState->insertNestedModule(name, std::move(childState));
-
-            getModuleLoader().setState(decl, moduleState);
-            if constexpr (std::is_same_v<decltype(op), PackageOp>)
-              getModuleLoader().setPackageState(op, moduleState);
+            getModuleLoader().createArtifactChildState(op, *packageState,
+                                                       packageImportLoc);
           })
           .Case([&](ConformanceOp op) {
             // Witness tables are considered signature-resolved from the start
@@ -1719,9 +1796,7 @@ LogicalResult SharedState::finalizeImportedBytecodeModules() {
         materializedUnparsedOps.push_back(op);
     }
   }
-  for (ASTDecl *decl : unparsedBytecodeDecls)
-    if (llvm::is_contained(declResolver->parsedDeclList, decl))
-      declResolver->eraseDecl(*decl);
+  declResolver->eraseDecls(unparsedBytecodeDecls);
 
   for (auto &origin : getModuleLoader().getOrigins()) {
     if (!origin->bytecodeReader)
@@ -1751,26 +1826,21 @@ SharedState::getSourceName(mlir::SymbolOpInterface op) {
   return impl->sourceNames.getSourceName(op);
 }
 
-/// Given a valid pointer into a source buffer for some token, return the
-/// length of the token by re-lex'ing it.  This is efficient.
+/// Returns the length of the token that starts at `loc` by re-lexing it.
+/// Returns 0 when `loc` is not inside a source buffer.
 static size_t getTokenLength(SharedState &shared, SMLoc loc) {
-  // Because we know the pointer is to a valid place in a source buffer, and
-  // because we know that all source buffers are NUL terminated, we know that
-  // the end of buffer check isn't needed.  This allows us to form a lexer
-  // without having to find the MemoryBuffer it came from, saving some expense
-  // in diagnostic emission.
-  const char *curPtr = loc.getPointer();
-
-  // If the byte is NUL, it is an invalid token and might be end of buffer.
-  if (*curPtr == '\0')
+  llvm::SourceMgr &sourceMgr = shared.getSourceMgr();
+  unsigned bufferId = sourceMgr.FindBufferContainingLoc(loc);
+  if (!bufferId)
     return 0;
 
-  // Use ~0U to indicate the end of the buffer, that should be fine as we don't
-  // expect tokens to be >= 2^32 charachetrs long.
-  // NOTE: We cannot use ~0ULL as it leads to integer overflow when computing
-  // end of the StringRef.
-  Lexer lexer(shared.diags,
-              StringRef(curPtr, std::numeric_limits<uint32_t>::max()), curPtr);
+  StringRef buffer = sourceMgr.getMemoryBuffer(bufferId)->getBuffer();
+  const char *curPtr = loc.getPointer();
+  // No token starts at the buffer end, and that byte may not be readable.
+  if (curPtr >= buffer.end() || *curPtr == '\0')
+    return 0;
+
+  Lexer lexer(shared.diags, buffer, curPtr);
   return lexer.getToken().getSpelling().size();
 }
 
@@ -1859,7 +1929,7 @@ void SharedState::addCaptureToScope(ASTDecl &scope, ASTDecl *captureDecl,
                                     Capture capture) {
   getImpl().capturesInScope[&scope].insert({capture.getSpelling(), capture});
   if (captureDecl->getParentDecl() != scope.getParentDecl()) {
-    if (scope.getNearestDeclOfType<FnOp>())
+    if (scope.getNearestDeclOfType<DefASTDecl>())
       addCaptureToScope(*scope.getParentDecl(), captureDecl, capture);
   }
 }
@@ -2053,6 +2123,12 @@ void SharedState::notifyListenerOnVariableDecl(ASTDecl &decl,
                                                SMLoc identifierLoc) {
   if (isListenerInterestedInLoc(parserListener, identifierLoc))
     parserListener->onVariableDecl(&decl, identifierLoc);
+}
+
+void SharedState::notifyListenerOnDeclReplaced(ASTDecl &oldDecl,
+                                               ASTDecl &newDecl) {
+  if (parserListener)
+    parserListener->onDeclReplaced(&oldDecl, &newDecl);
 }
 
 void SharedState::notifyListenerOnRef(ArrayRef<ASTDecl *> decls,
@@ -2655,7 +2731,7 @@ FailureOr<TypedAttr> BuiltinFunctionFolder::fold(Operation &op) {
     // Check for recursion. At this point we have only marked the callee as
     // being processed if we have already visited it in an always-inline
     // context.
-    if (auto symCst = dyn_cast<SymbolConstantAttr>(callee)) {
+    if (auto symCst = FuncSymbolGenerator::dynCast(callee)) {
       auto &resolver = shared.getDeclResolver();
       if (ASTDecl *calleeDecl =
               resolver.getDeclForFuncSymbol(symCst.getSymbol())) {
@@ -2860,7 +2936,7 @@ TypedAttr SharedState::foldInlineBuiltinFunction(ArrayRef<TypedAttr> operands,
 
   // Resolve the callee and check to verify it is a "builtin" call that is
   // eligible for parameter inlining.
-  auto symCst = dyn_cast<SymbolConstantAttr>(operands.front());
+  auto symCst = FuncSymbolGenerator::dynCast(operands.front());
   if (!symCst) {
     folder.emitError(callLoc) << "only supports direct calls";
     return {};
@@ -2933,7 +3009,6 @@ TypedAttr SharedState::foldInlineBuiltinFunction(ArrayRef<TypedAttr> operands,
   return {};
 }
 
-bool Capture::isCopy() const { return !isRef(); }
 bool Capture::isRef() const {
   return kind == CaptureConvention::kConventionRef ||
          kind == CaptureConvention::kConventionRead ||

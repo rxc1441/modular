@@ -12,7 +12,7 @@
 # ===----------------------------------------------------------------------=== #
 
 from std.random import random_float64
-from std.sys import get_defined_dtype
+from std.sys import align_of, get_defined_dtype
 
 from max.benchmark import bencher_iter_custom
 from std.benchmark import Bench, BenchConfig, Bencher, BenchId
@@ -26,7 +26,7 @@ from std.utils.index import Index, IndexList
 
 def bench_rms_norm_fused_residual_add_gpu[
     rank: Int, //, dtype: DType, shape: IndexList[rank]
-](ctx: DeviceContext, mut b: Bench, fn_name: String) raises:
+](ctx: DeviceContext[], mut b: Bench, fn_name: String) raises:
     comptime cols = shape[rank - 1]
     comptime rows = shape.flattened_length() // cols
 
@@ -74,27 +74,35 @@ def bench_rms_norm_fused_residual_add_gpu[
     # `..._gpu` kernel's order.
     @inline(.always)
     def input_fn[
-        width: Int
+        width: Int, alignment: Int
     ](coords: Coord) {var data_buf} -> SIMD[dtype, width]:
-        return data_buf.load[width=width](coords)
+        # `alignment` counts elements; `load` takes bytes.
+        return data_buf.load[
+            width=width, alignment=alignment * align_of[dtype]()
+        ](coords)
 
     @inline(.always)
     def residual_input_fn[
-        width: Int
+        width: Int, alignment: Int
     ](coords: Coord) {var residual_buf} -> SIMD[dtype, width]:
-        return residual_buf.load[width=width](coords)
+        # `alignment` counts elements; `load` takes bytes.
+        return residual_buf.load[
+            width=width, alignment=alignment * align_of[dtype]()
+        ](coords)
 
     @inline(.always)
     def output_fn[
         width: SIMDLength, alignment: Int
     ](coords: Coord, val: SIMD[dtype, width]) {var output_buf} -> None:
-        output_buf.store[alignment=alignment](coords, val)
+        output_buf.store[alignment=alignment * align_of[dtype]()](coords, val)
 
     @inline(.always)
     def residual_output_fn[
         width: SIMDLength, alignment: Int
     ](coords: Coord, val: SIMD[dtype, width]) {var residual_output_buf} -> None:
-        residual_output_buf.store[alignment=alignment](coords, val)
+        residual_output_buf.store[alignment=alignment * align_of[dtype]()](
+            coords, val
+        )
 
     @inline(.always)
     def bench_fn(
@@ -109,11 +117,10 @@ def bench_rms_norm_fused_residual_add_gpu[
         imm,
     }:
         @inline(.always)
-        def kernel_launch(ctx: DeviceContext) raises {imm}:
+        def kernel_launch(ctx: DeviceContext[]) raises {imm}:
             rms_norm_fused_residual_add[
                 dtype,
                 rank,
-                target="gpu",
                 epsilon1=epsilon1,
                 weight_offset1=weight_offset1,
                 epsilon2=epsilon2,

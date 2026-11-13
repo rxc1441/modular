@@ -39,7 +39,7 @@ def test_dispatch_epilogue_fn[
 ](ctx: DeviceContext, m: Int) raises:
     """Checks that a store closure receives each output at its index and,
     unless the path runs the matmul into `c` first, that `c` is untouched."""
-    print("epilogue_fn:", a_type, "->", c_type, m, "x", N, "x", K)
+    print(t"epilogue_fn: {a_type} -> {c_type} {m} x {N} x {K}")
     var a_dev = ctx.enqueue_create_buffer[a_type](m * K)
     var b_dev = ctx.enqueue_create_buffer[a_type](N * K)
     var c_ref_dev = ctx.enqueue_create_buffer[c_type](m * N)
@@ -65,8 +65,8 @@ def test_dispatch_epilogue_fn[
         dtype: DType, width: SIMDLength, *, alignment: Int
     ](idx: Coord, val: SIMD[dtype, width]) {var d}:
         comptime assert idx.rank == 2, "the matmul epilogue contract is rank 2"
-        var row_scale = -2 if Int(idx[0].value()) % 2 == 1 else 2
-        d.store[width=width](
+        var row_scale = -2 if Int(idx[0]) % 2 == 1 else 2
+        d.store(
             idx,
             (val * SIMD[dtype, width](row_scale)).cast[c_type](),
         )

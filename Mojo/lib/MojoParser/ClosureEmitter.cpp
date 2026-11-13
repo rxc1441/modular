@@ -16,6 +16,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ClosureEmitter.h"
+#include "ExprNodes.h"
 #include "IREmitter.h"
 #include "Mojo/KGENDialect/KGENUtils.h"
 #include "Mojo/MojoParser/ASTDecl.h"
@@ -70,8 +71,7 @@ static constexpr char kIsImplicitlyEncodableTo[] =
 static constexpr char kDeviceType[] = "device_type";
 
 static bool usesClosurePipeline(FnOp fn) {
-  return fn->getParentOfType<FnOp>() && !fn.isOptionalSymbol() &&
-         !fn.getFuncTypeGenerator().isCapturing();
+  return fn->getParentOfType<FnOp>() && !fn.isOptionalSymbol();
 }
 } // namespace
 
@@ -90,7 +90,8 @@ static VarDeclOp emitInitializerCall(ASTDecl &declScope,
                                      Location location, StructDeclOp structDecl,
                                      ArrayRef<TypedAttr> paramArgs,
                                      ArrayRef<CValue> args, StringRef name) {
-  LIT::StructType boundType = structDecl.bindReference(paramArgs);
+  LIT::StructType boundType = structDecl.bindAllReferences(
+      &declScope.getShared().getEvaluationContext(), paramArgs);
   VarDeclOp var =
       VarDeclOp::create(builder, location, boundType, name,
                         declScope.mangleParamName(name), VarDeclKind::Var);
@@ -210,7 +211,7 @@ addConformanceTable(StructASTDecl &structDecl,
   // it during constraint checking.
   ASTDecl &conformDecl = structDecl.getShared().getDeclResolver().addDecl(
       witnessTable, structDecl.getLoc(), parentName, &structDecl, {}, {}, -1);
-  conformDecl.resolvedness = DeclResolvedness::signature;
+  conformDecl.resolvedness = DeclResolvedness::body;
 
   // Update the types of the struct wrapper.
   TraitType oldTraitType = structDeclOp.getCanonicalTrait();
@@ -293,12 +294,12 @@ static StructFieldOp addFieldOpAndDecl(StringAttr name, Type type,
 }
 
 static std::pair<StructASTDecl &, StructDeclOp>
-createStruct(SharedState &shared, ASTDecl &moduleDecl, StringAttr name,
+createStruct(SharedState &shared, ModuleASTDecl &moduleDecl, StringAttr name,
              ArrayRef<ParamDeclAttr> params, SMLoc loc,
              ArrayRef<PassingKind> passingKinds) {
   assert(passingKinds.size() == params.size() &&
          "passing kind per struct parameter");
-  OpBuilder b(moduleDecl.getIfOperation()->getRegion(0));
+  OpBuilder b(&moduleDecl.getOp()->getRegion(0));
   SmallVector<StringAttr> paramNames;
 #ifndef NDEBUG // Only used for assertion checks below.
   SmallPtrSet<StringAttr, 16> paramNamesSet;
@@ -334,7 +335,7 @@ createStruct(SharedState &shared, ASTDecl &moduleDecl, StringAttr name,
       cast<StructASTDecl>(shared.declResolver->addFullyResolvedDecl(
           &*declOp, name, loc, &moduleDecl));
 
-  structDecl.setSelfType(StructASTDecl::computeSelfType(declOp));
+  structDecl.setSelfType(structDecl.computeSelfType());
   return {structDecl, declOp};
 }
 
@@ -380,7 +381,7 @@ getReboundCaptureDeviceFieldType(ASTType captureStorageHostType,
 }
 
 static FailureOr<LIT::StructType>
-createDeviceTypeStruct(SharedState &shared, ASTDecl &moduleDecl,
+createDeviceTypeStruct(SharedState &shared, ModuleASTDecl &moduleDecl,
                        StructASTDecl &storageStructDecl,
                        ArrayRef<Type> deviceFieldTypes) {
   MLIRContext *ctx = shared.getContext();
@@ -416,7 +417,8 @@ createDeviceTypeStruct(SharedState &shared, ASTDecl &moduleDecl,
       llvm::map_to_vector(structParams, [](ParamDeclAttr param) -> TypedAttr {
         return ParamDeclRefAttr::get(param);
       });
-  return deviceStructOp.bindReference(structBindings);
+  return deviceStructOp.bindAllReferences(&shared.getEvaluationContext(),
+                                          structBindings);
 }
 
 /// Given a signature of a function, create a FuncType by inserting a closure
@@ -495,29 +497,13 @@ static SmallVector<TypedAttr> getCaptureBindings(StructDeclOp structDeclOp) {
   return bindings;
 }
 
-static SymbolConstantAttr
-buildSymbol(FnOp impl, ArrayRef<ParamDeclAttr> structLevelParams) {
-  MLIRContext *ctx = impl.getContext();
-  SymbolRefAttr implSymbol = getFullyResolvedSymbolRef(
-      cast<mlir::SymbolOpInterface>(impl.getOperation()));
-  // Build symbol by binding struct level parameters and explicit parameters.
-  FuncTypeGeneratorType baseSigGen = impl.getFuncTypeGenerator();
-  SmallVector<TypedAttr> params;
-  llvm::append_range(
-      params, llvm::map_range(structLevelParams, [](ParamDeclAttr param) {
-        return ParamDeclRefAttr::get(param);
-      }));
-  mlir::AttrTypeReplacer replacer;
-  replacer.addReplacement([&](ParamDeclRefAttr reference) -> TypedAttr {
-    return UnboundAttr::get(reference.getType());
-  });
-  for (auto param : impl.getInputParams().drop_back(
-           impl.getFuncTypeGenerator().getNumImplicitOriginDecls()))
-    params.push_back(
-        cast<TypedAttr>(replacer.replace(ParamDeclRefAttr::get(param))));
-  SymbolConstantAttr symbolConstant =
-      SymbolConstantAttr::get(ctx, implSymbol, params, baseSigGen);
-  return symbolConstant;
+static FuncSymbolGenerator
+buildSymbol(ParameterEvaluationContext &evalCtx, FnOp impl,
+            ArrayRef<ParamDeclAttr> structLevelParams) {
+  SmallVector<TypedAttr> bindings;
+  for (ParamDeclAttr param : structLevelParams)
+    bindings.push_back(ParamDeclRefAttr::get(param));
+  return impl.getBoundSymbolRef(evalCtx, bindings);
 }
 
 static size_t explicitParamCount(FnOp fn) {
@@ -604,7 +590,8 @@ static FnOp emitStorageCallWitness(
     return paramRef;
   });
 
-  TypedAttr calleeSymbol = buildSymbol(promotedCall, structOp.getInputParams());
+  TypedAttr calleeSymbol = buildSymbol(shared.getEvaluationContext(),
+                                       promotedCall, structOp.getInputParams());
   SmallVector<TypedAttr> paramArgs;
   for (ParamDeclAttr param : callParameters.drop_front(extraAux)) {
     Type paramType = cast<Type>(aliasReplacer.replace(param.getType()));
@@ -678,21 +665,6 @@ ClosureEmitter::pushBackTraitFunctionImpl(FnTypeGeneratorType traitFnSignature,
   size_t synthesizedOrigins =
       op.getFuncTypeGenerator().getNumImplicitOriginDecls();
   return {op, op.getInputParams().drop_back(synthesizedOrigins), result};
-}
-
-static SymbolConstantAttr getSymbolNoParamValues(StructDeclOp declOp,
-                                                 FnOp impl) {
-  SymbolRefAttr implSymbol = getFullyResolvedSymbolRef(
-      cast<mlir::SymbolOpInterface>(impl.getOperation()));
-  FnTypeGeneratorType baseSigGen = impl.getFuncTypeGenerator();
-  baseSigGen = FuncTypeGeneratorType::remapToFuncTypeGenerator(
-      declOp.getInputParams(),
-      FunctionType::get(baseSigGen.getContext(),
-                        baseSigGen.getBody().getArguments(),
-                        baseSigGen.getResultType()),
-      baseSigGen.getArgConventions(), baseSigGen.getFnEffects(),
-      baseSigGen.getFnMetaOriginData(), {});
-  return SymbolConstantAttr::get(implSymbol, baseSigGen, {});
 }
 
 static ConformanceOp lookupConformanceTable(StructDeclOp op,
@@ -772,9 +744,10 @@ void ClosureEmitter::addTrivialClosureLifecycle(
     witnessDecl.resolvedness = DeclResolvedness::body;
     Block &block = witnessTable.getBody().emplaceBlock();
     b.setInsertionPointToStart(&block);
-    SymbolConstantAttr symbolConstant = buildSymbol(impl, declOp.getParams());
+    FuncSymbolGenerator symbol =
+        buildSymbol(shared.getEvaluationContext(), impl, declOp.getParams());
     WitnessOp::create(b, parent.getWitnessName(), /*sym_visibility=*/nullptr,
-                      symbolConstant);
+                      symbol);
   };
 
   // The constructor is a no-op: the struct carries only compile-time
@@ -803,14 +776,15 @@ void ClosureEmitter::addTrivialClosureLifecycle(
   auto delFnOp = structEmitter.synthesizeEmptyDtor();
   addLifecycleWitness(deinitable, delFnOp);
 
+  auto evalCtx = shared.getEvaluationContext();
   // Empty move ctor.
   auto moveFnOp = structEmitter.synthesizeEmptyMoveOrCopyInit(true);
-  declOp.setMoveInitAttr(getSymbolNoParamValues(declOp, moveFnOp));
+  declOp.setMoveInitAttr(moveFnOp.getBoundSymbolRef(evalCtx));
   addLifecycleWitness(movable, moveFnOp);
 
   // Empty copy ctor.
   auto copyFnOp = structEmitter.synthesizeEmptyMoveOrCopyInit(false);
-  declOp.setCopyInitAttr(getSymbolNoParamValues(declOp, copyFnOp));
+  declOp.setCopyInitAttr(copyFnOp.getBoundSymbolRef(evalCtx));
   addLifecycleWitness(copyable, copyFnOp);
 
   // All of these operations are trivial in all cases; the struct has no
@@ -903,13 +877,15 @@ ClosureEmitter::getInflatedClosureForFnSymbol(IREmitter &emitter, SMLoc loc,
         };
         addConformanceTable(
             structDecl, callParent,
-            {{"__call__", buildSymbol(callMethod, structParams)}});
+            {{"__call__", buildSymbol(shared.getEvaluationContext(), callMethod,
+                                      structParams)}});
 
         addStorageConformanceToDevicePassable(structDecl, {}, extName);
         return declOp;
       });
 
-  return inflatedDeclOp.bindReference(bindings);
+  return inflatedDeclOp.bindAllReferences(&shared.getEvaluationContext(),
+                                          bindings);
 }
 
 bool ClosureEmitter::isInflatedClosureForFnSymbol(PValue fnSymbol,
@@ -918,19 +894,6 @@ bool ClosureEmitter::isInflatedClosureForFnSymbol(PValue fnSymbol,
   return wrapper.getSymbolRef().getLeafReference().getValue().starts_with(
              kClosureInflatedPrefix) &&
          isEqualCanon(wrapper.getParamValues().back(), fnSymbol.get());
-}
-
-static bool hasCapturingParameterType(ArrayRef<ParamDeclAttr> params) {
-  mlir::AttrTypeWalker walker;
-  walker.addWalk([](FuncType sig) {
-    if (sig.isCapturing())
-      return WalkResult::interrupt();
-    return WalkResult::advance();
-  });
-
-  return llvm::any_of(params, [&](ParamDeclAttr param) {
-    return walker.walk(param).wasInterrupted();
-  });
 }
 
 /// Prepend a new implicit origin at index 0 in `sig`, shifting all existing
@@ -976,8 +939,7 @@ struct PromotedSignature {
 static PromotedSignature buildPromotedSignature(
     SharedState &shared, FnTypeGeneratorType sig,
     ArrayRef<ParamDeclAttr> params, ArrayRef<ParamDeclAttr> prependedParams,
-    std::optional<ClosureEmitter::PromotedClosureSelfArg> selfArg,
-    TriBool capturingOverride = TriBool::unknown()) {
+    std::optional<ClosureEmitter::PromotedClosureSelfArg> selfArg) {
   MLIRContext *ctx = shared.getContext();
   size_t oldNumImplicitOrigins =
       sig.getFnMetaOriginData().getNumImplicitOriginDecls();
@@ -1027,16 +989,9 @@ static PromotedSignature buildPromotedSignature(
   FunctionType promotedFunctionType = replaceIndexRefsWithNamedRefs(
       sig.getValues(), explicitParamDecls, implicitOriginDecls);
 
-  bool shouldBeCapturing;
-  if (capturingOverride.isDefinite())
-    shouldBeCapturing = capturingOverride.isTrue();
-  else
-    shouldBeCapturing =
-        sig.isCapturing() || hasCapturingParameterType(explicitPrependedParams);
   FnTypeGeneratorType promotedSignature = FnTypeGeneratorType::get(
       sig.getInputParamTypes(), sig.getValues(), sig.getArgConventions(),
-      sig.getFnEffects().setCapturing(shouldBeCapturing),
-      sig.getFnMetaOriginData(), sig.getParamListAttrs(),
+      sig.getFnEffects(), sig.getFnMetaOriginData(), sig.getParamListAttrs(),
       sig.getArgListAttrs());
 
   Type selfRuntimeArgType;
@@ -1060,10 +1015,9 @@ static PromotedSignature buildPromotedSignature(
           std::move(newParams)};
 }
 
-DefASTDecl *ClosureEmitter::promoteClosure(
+ClosureEmitter::PromotedClosure ClosureEmitter::promoteClosure(
     DefASTDecl &nestedFnDecl, ArrayRef<ParamDeclAttr> prependedParams,
-    std::optional<PromotedClosureSelfArg> selfArg, TriBool capturingOverride,
-    ASTDecl *targetParent) {
+    std::optional<PromotedClosureSelfArg> selfArg, OpASTDecl *targetParent) {
   assert(nestedFnDecl.resolvedness == DeclResolvedness::body &&
          "nested decl must be fully resolved to promote");
   // Mark dead unparsed code as resolved to prevent resolution dependent on
@@ -1079,14 +1033,13 @@ DefASTDecl *ClosureEmitter::promoteClosure(
   FnOp function = nestedFnDecl.getOp();
   SMLoc loc = nestedFnDecl.getLoc();
   if (!targetParent)
-    targetParent = nestedFnDecl.getNearestDeclOfType<FileModuleOp>();
+    targetParent = nestedFnDecl.getNearestDeclOfType<FileModuleASTDecl>();
   assert(targetParent && "expected a target parent for promotion");
 
   auto [promotedSignature, promotedFunctionType, selfRuntimeArgType,
         newParams] =
       buildPromotedSignature(shared, function.getFuncTypeGenerator(),
-                             function.getParams(), prependedParams, selfArg,
-                             capturingOverride);
+                             function.getParams(), prependedParams, selfArg);
 
   OpBuilder builder = targetParent->getDeclEndBuilder();
   function->moveBefore(builder.getInsertionBlock(),
@@ -1102,6 +1055,22 @@ DefASTDecl *ClosureEmitter::promoteClosure(
       selfArgLoc = sourceLoc;
     entryBlock.insertArgument(static_cast<unsigned>(0), selfRuntimeArgType,
                               selfArgLoc);
+
+    DenseSet<ASTDecl *> adjustedDecls;
+    for (auto &[_, children] : nestedFnDecl.getDeclsInScope()) {
+      for (ASTDecl *child : children) {
+        if (!adjustedDecls.insert(child).second ||
+            child->getParentDecl() != &nestedFnDecl)
+          continue;
+        if (auto irDecl = dyn_cast<IRASTDecl>(child);
+            irDecl && irDecl->isArgumentDecl())
+          irDecl->setArgOrParamNumber(irDecl->getArgNumber() + 1,
+                                      /*isParameter=*/false);
+        if (auto varDecl = dyn_cast<VarASTDecl>(child);
+            varDecl && varDecl->isArgument())
+          varDecl->setArgNumber(varDecl->getArgNumber() + 1);
+      }
+    }
 
     if (ArrayAttr argAttrs = function.getFnArgAttrs();
         argAttrs && !argAttrs.empty()) {
@@ -1155,14 +1124,14 @@ DefASTDecl *ClosureEmitter::promoteClosure(
   // Transfer child decls from the original to the promoted decl. Since the op
   // was moved (not cloned), all mlir::Value pointers are still valid.
   decl.takeDecls(nestedFnDecl);
+  decl.setParamDecls(nestedFnDecl.getParamDecls());
+  decl.setArgDecls(nestedFnDecl.getArgDecls());
   // Register the lifted function to the symbol table.
   [[maybe_unused]] Operation *existing =
       shared.declResolver->finalizeFuncSignature(function, decl);
   assert(!existing && "unexpected redefinition of promoted closure");
-  if (prependedParams.empty()) {
-    nestedFnDecl.setIRValue(function);
-    return &decl;
-  }
+  if (prependedParams.empty())
+    return {&decl, nullptr};
 
   ArrayRef<ParamDeclAttr> promotedFnParams = function.getParams();
   ArrayRef<ParamDeclAttr> captureParams =
@@ -1179,22 +1148,22 @@ DefASTDecl *ClosureEmitter::promoteClosure(
   }
   assert(captureIndex == captureParams.size() &&
          "all capture params must be rebound");
-  nestedFnDecl.setIRValue(PValue(function.getFuncLiteralGenerator(
+  PValue boundFunction(function.getFuncLiteralGenerator(
       shared.getEvaluationContext(),
-      ParameterExprArrayAttr::get(ctx, bindings))));
-  return &decl;
+      ParameterExprArrayAttr::get(ctx, bindings)));
+  ASTDecl &valueDecl =
+      shared.declResolver->replaceDecl(nestedFnDecl, boundFunction);
+  return {&decl, &valueDecl};
 }
 
-DefASTDecl *ClosureEmitter::promoteClosure(
+ClosureEmitter::PromotedClosure ClosureEmitter::promoteClosure(
     DefASTDecl &nestedFnDecl, ArrayRef<ParamDeclRefAttr> prependedParamRefs,
-    std::optional<PromotedClosureSelfArg> selfArg, TriBool capturingOverride,
-    ASTDecl *targetParent) {
+    std::optional<PromotedClosureSelfArg> selfArg, OpASTDecl *targetParent) {
   SmallVector<ParamDeclAttr> prependedParams =
       llvm::map_to_vector(prependedParamRefs, [](ParamDeclRefAttr paramRef) {
         return ParamDeclAttr::get(paramRef);
       });
-  return promoteClosure(nestedFnDecl, prependedParams, selfArg,
-                        capturingOverride, targetParent);
+  return promoteClosure(nestedFnDecl, prependedParams, selfArg, targetParent);
 }
 
 template <typename T>
@@ -1288,40 +1257,6 @@ static bool checkOriginAndOutline(
   return true;
 }
 
-template <typename AttrOrType>
-static void checkOriginAndOutlineImpl(
-    MLIRContext *ctx, DenseMap<StringAttr, bool> &originMutability,
-    llvm::MapVector<TypedAttr, ParamDeclRefAttr> &interiorOrigins,
-    AttrOrType attrOrType) {
-  if (!attrOrType)
-    return;
-  if constexpr (std::is_convertible_v<AttrOrType, Attribute>) {
-    if (!checkOriginAndOutline(ctx, originMutability, interiorOrigins,
-                               attrOrType))
-      return;
-  }
-  attrOrType.walkImmediateSubElements(
-      [&](Attribute attribute) {
-        checkOriginAndOutlineImpl(ctx, originMutability, interiorOrigins,
-                                  attribute);
-      },
-      [&](Type type) {
-        checkOriginAndOutlineImpl(ctx, originMutability, interiorOrigins, type);
-      });
-}
-
-template <typename AttrOrType>
-static void checkOriginAndOutline(
-    MLIRContext *ctx, DenseMap<StringAttr, bool> &originMutability,
-    llvm::MapVector<TypedAttr, ParamDeclRefAttr> &interiorOrigins,
-    AttrOrType attrOrType) {
-  if constexpr (std::is_convertible_v<AttrOrType, Attribute>)
-    attrOrType = cast<AttrOrType>(getCanonicalAttr(attrOrType));
-  else
-    attrOrType = cast<AttrOrType>(getCanonicalType(attrOrType));
-  checkOriginAndOutlineImpl(ctx, originMutability, interiorOrigins, attrOrType);
-}
-
 static SmallPtrSet<StringAttr, 8>
 collectPromotedOrigins(MLIRContext *ctx,
                        const DenseMap<StringAttr, bool> &originMutability,
@@ -1377,14 +1312,22 @@ static LogicalResult outlineAndPromoteOrigins(
   DenseMap<StringAttr, bool> originMutability;
   llvm::MapVector<TypedAttr, ParamDeclRefAttr> interiorOrigins;
 
+  // One walker for all roots, so each shared sub-tree is visited once.
+  mlir::AttrTypeWalker walker;
+  walker.addWalk([&](Attribute attr) {
+    return checkOriginAndOutline(ctx, originMutability, interiorOrigins, attr)
+               ? WalkResult::advance()
+               : WalkResult::skip();
+  });
+  auto walk = [&](auto root) {
+    if (root)
+      walker.walk<mlir::WalkOrder::PreOrder>(root);
+  };
   for (StructDefFieldAttr fieldDecl : fieldDecls)
-    checkOriginAndOutline(ctx, originMutability, interiorOrigins,
-                          fieldDecl.getTypeValue());
+    walk(getCanonicalAttr(fieldDecl.getTypeValue()));
   for (ParamDeclAttr param : allStructParams)
-    checkOriginAndOutline(ctx, originMutability, interiorOrigins,
-                          param.getType());
-  checkOriginAndOutline(ctx, originMutability, interiorOrigins,
-                        nestedFn.getFuncTypeGenerator());
+    walk(getCanonicalType(param.getType()));
+  walk(getCanonicalType(nestedFn.getFuncTypeGenerator()));
 
   // Append fresh parameter declarations and their parent-scope bindings.
   for (auto &[interiorAttr, paramRef] : interiorOrigins) {
@@ -1427,7 +1370,7 @@ static LogicalResult outlineAndPromoteOrigins(
   // Replace all interior origin occurrences and promoted origin references in a
   // single walk.
   mlir::AttrTypeReplacer originReplacer;
-  originReplacer.addReplacement([&](SymbolConstantAttr sym)
+  originReplacer.addReplacement([&](FuncSymbolAttr sym)
                                     -> std::pair<Attribute, WalkResult> {
     bool bindsOutlinedInterior = false;
     bool changed = false;
@@ -1476,9 +1419,8 @@ static LogicalResult outlineAndPromoteOrigins(
                                       OriginType::stripMutCastAndRebind(attr),
                                       promotedOriginNames);
         });
-    auto newType =
-        cast<FuncTypeGeneratorType>(symTypeReplacer.replace(sym.getType()));
-    return {SymbolConstantAttr::get(sym.getSymbol(), newType, newParamValues),
+    auto newType = cast<FuncType>(symTypeReplacer.replace(sym.getType()));
+    return {FuncSymbolAttr::get(sym.getSymbol(), newType, newParamValues),
             WalkResult::skip()};
   });
   originReplacer.addReplacement(
@@ -1639,10 +1581,11 @@ DefASTDecl *ClosureEmitter::liftClosureIntoMethod(
   MLIRContext *ctx = shared.getContext();
   // Nest under the storage struct as a method. Captured parameters already
   // live on the storage struct, so do not prepend them to the method.
-  DefASTDecl *promotedDecl = promoteClosure(
-      nestedFnDecl, ArrayRef<ParamDeclAttr>{}, /*selfArg=*/selfArg,
-      /*capturingOverride=*/TriBool::yes(),
-      /*targetParent=*/&storageStructDecl);
+  DefASTDecl *promotedDecl =
+      promoteClosure(nestedFnDecl, ArrayRef<ParamDeclAttr>{},
+                     /*selfArg=*/selfArg,
+                     /*targetParent=*/&storageStructDecl)
+          .functionDecl;
   FnOp promotedCallFunction = promotedDecl->getOp();
   assert(concreteFieldDecls.size() == concreteFieldCaptures.size() &&
          "expected one capture value per closure field");
@@ -1723,7 +1666,7 @@ DefASTDecl *ClosureEmitter::liftClosureIntoMethod(
 }
 
 ClosureEmitter::Closure ClosureEmitter::liftClosure(
-    ASTDecl &moduleDecl, SMLoc smLoc,
+    ModuleASTDecl &moduleDecl, SMLoc smLoc,
     SmallVector<ClosureParent> &closureParents, SymbolRefAttr parentSymbolRef,
     SmallVector<StructDefFieldAttr> &&concreteFieldDecls,
     SmallVector<Value> &&concreteFieldCaptures,
@@ -1776,8 +1719,8 @@ ClosureEmitter::Closure ClosureEmitter::liftClosure(
   for (auto [index, fieldDecl] : llvm::enumerate(concreteFieldDecls))
     addFieldOpAndDecl(fieldDecl.getName(), selfBoundFieldTypes[index], structOp,
                       structDecl, structBuilder, *shared.declResolver);
-  LIT::StructType closureStructType =
-      structOp.bindReference(selfRefParamValues);
+  LIT::StructType closureStructType = structOp.bindAllReferences(
+      &shared.getEvaluationContext(), selfRefParamValues);
   PromotedClosureSelfArg selfArg{closureStructType, ArgConvention::ImmMem};
   DefASTDecl *promotedCallDecl = liftClosureIntoMethod(
       nestedFnDecl, structDecl, selfArg, concreteFieldDecls,
@@ -1992,7 +1935,7 @@ ClosureEmitter::Closure ClosureEmitter::liftClosure(
 
     ASTDecl &conformDecl = shared.declResolver->addDecl(
         witnessTable, structDecl.getLoc(), parentName, &structDecl, {}, {}, -1);
-    conformDecl.resolvedness = DeclResolvedness::signature;
+    conformDecl.resolvedness = DeclResolvedness::body;
 
     // Marker traits like AnyType have no methods -- empty ConformanceOp is
     // sufficient for TypeConformsToTraitAttr::simplify().
@@ -2005,7 +1948,8 @@ ClosureEmitter::Closure ClosureEmitter::liftClosure(
     assert(it != methodImpls.end() &&
            "non-marker closure method missing an implementation");
 
-    TypedAttr symbol = buildSymbol(it->second, structOp.getInputParams());
+    TypedAttr symbol = buildSymbol(shared.getEvaluationContext(), it->second,
+                                   structOp.getInputParams());
     WitnessOp::create(builder, closureParent.getWitnessName(),
                       /*sym_visibility=*/nullptr, symbol);
   };
@@ -2021,8 +1965,8 @@ ClosureEmitter::Closure ClosureEmitter::liftClosure(
   if (methodImpls.contains(ClosureMethod::COPY))
     generateIsTrivialSpecialAlias("__copy_ctor_is_trivial", isTrivial, shared,
                                   structDecl, getCopyParent());
-  LIT::StructType boundClosureStructType =
-      structOp.bindReference(concreteStructBindings);
+  LIT::StructType boundClosureStructType = structOp.bindAllReferences(
+      &shared.getEvaluationContext(), concreteStructBindings);
   TypedAttr typeParamAttr =
       TypeParamAttr::get(boundClosureStructType, kgenStructType, traitType);
   if (capturesEncodable) {
@@ -2100,7 +2044,8 @@ static TypeConvention typeConventionOf(SharedState &shared, ParamType paramType,
                                                    shared);
 }
 
-Value ClosureEmitter::emitClosure(ASTDecl &moduleDecl, DefASTDecl &nestedFnDecl,
+Value ClosureEmitter::emitClosure(ModuleASTDecl &moduleDecl,
+                                  DefASTDecl &nestedFnDecl,
                                   ArrayRef<Capture> captures, Location location,
                                   bool isCopyable,
                                   ArrayRef<ParamDeclRefAttr> paramCaptures) {
@@ -2388,8 +2333,9 @@ ASTDecl *ClosureEmitter::addCaptureValue(DefASTDecl &closure, SMLoc location,
     return existing.front();
   }
   FnOp funcOp = closure.getOp();
-  ASTDecl *fnParentDecl = closure.getParentDecl()->getNearestDeclOfType<FnOp>();
-  auto &parentDef = cast<DefASTDecl>(*fnParentDecl);
+  DefASTDecl *fnParentDecl =
+      closure.getParentDecl()->getNearestDeclOfType<DefASTDecl>();
+  auto &parentDef = *fnParentDecl;
   auto parentFn = parentDef.getOp();
   ASTDecl *result = nullptr;
   if (usesClosurePipeline(parentFn)) {
@@ -2604,9 +2550,11 @@ ASTDecl *ClosureEmitter::addCaptureValue(DefASTDecl &closure, SMLoc location,
   assert(captureValue && "must set capture value");
   // Ensure the capture value we created is used when parsing the body of the
   // closure.
-  ASTDecl &captureValueDecl = shared.getDeclResolver().addFullyResolvedDecl(
-      captureValue, name, closure.getLoc(),
+  StringAttr captureName = StringAttr::get(shared.getContext(), name);
+  IRASTDecl &captureValueDecl = shared.getDeclResolver().addFullyResolvedDecl(
+      captureValue, captureName, closure.getLoc(),
       signatureDecl ? signatureDecl : &closure);
+  captureValueDecl.setCapturedName(captureName);
   shared.addCaptureToScope(closure, result,
                            Capture(captureValue, convention, name));
   return &captureValueDecl;
@@ -2642,17 +2590,35 @@ PValue ClosureEmitter::createParamClosureExtensionType(
 
   // This is the bridging thunk generated.
   auto thunkSymbol =
-      cast<SymbolConstantAttr>(ParamOperatorAttr::stripRebind(converted));
+      FuncSymbolGenerator::dynCast(ParamOperatorAttr::stripRebind(converted));
+  assert(thunkSymbol && "expected the thunk to be a function symbol");
+
+  auto getBindings = [](FuncSymbolGenerator funcGen) {
+    IndexDepthAdjuster adjuster(-1);
+    return llvm::map_to_vector(
+        funcGen.getFuncSymbol().getParamValues(),
+        [&](TypedAttr value) -> TypedAttr {
+          auto ref = sugarDynCast<ParamIndexRefAttr>(value);
+          // This is technically wrong, it is possible to have a:
+          // `#func.symbol[*(0, 0), *(0, 0)]`, and only the first one is unbound
+          // not the second one.
+          if (ref && ref.getDepth() == 0)
+            return UnboundAttr::get(adjuster.replace(ref.getType()));
+          return cast<TypedAttr>(adjuster.replace(value));
+        });
+  };
+
+  SmallVector<TypedAttr> thunkBindings = getBindings(thunkSymbol);
 
   // Collecting all the parameter
   SmallVector<TypedAttr> thunkParams;
-  for (auto param : thunkSymbol.getParamValues()) {
+  for (auto param : thunkBindings) {
     if (sugarIsa<UnboundAttr>(param))
       continue;
     thunkParams.push_back(param);
   }
 
-  assert(thunkSymbol.getParamValues().size() - thunkParams.size() ==
+  assert(thunkBindings.size() - thunkParams.size() ==
          tgtSig.getInputParamTypes().size());
 
   // The generated thunk always append an extra parameter for the function.
@@ -2718,7 +2684,8 @@ PValue ClosureEmitter::createParamClosureExtensionType(
         return declOp;
       });
 
-  StructType extType = extDeclOp.bindReference(bindings);
+  StructType extType =
+      extDeclOp.bindAllReferences(&shared.getEvaluationContext(), bindings);
   return PValue(TypeParamAttr::get(extType, StructMetaType::get(extType)));
 }
 
@@ -2744,7 +2711,8 @@ static void populateDevicePassableTypeName(FnOp implementation,
       "StringLiteral", structDecl, structDecl.getLoc());
   StructDeclOp strLitDecl =
       cast<StructASTDecl>(strLitType.getDecl(shared))->getOp();
-  Type boundStrLitType = strLitDecl.bindReference({closureName});
+  Type boundStrLitType = strLitDecl.bindAllReferences(
+      &shared.getEvaluationContext(), {closureName});
   CValue literalValue = emitter.emitConstructorCall(
       ASTType(boundStrLitType),
       CallOperands(CallSyntax::kTypeCall, &loc, EC_CallArgValue));
@@ -2842,8 +2810,8 @@ void ClosureEmitter::addConformanceToDevicePassable(
 
   for (Operation &member : trait.getFields().getOps()) {
     if (auto function = dyn_cast<FnOp>(member)) {
-      FailureOr<SymbolConstantAttr> witness =
-          [&]() -> FailureOr<SymbolConstantAttr> {
+      FailureOr<FuncSymbolGenerator> witness =
+          [&]() -> FailureOr<FuncSymbolGenerator> {
         if (function.getSourceName() == kIsDeviceTypeConvertible)
           return populators.isConvertible(function);
         if (function.getSourceName() == kIsImplicitlyEncodableTo)
@@ -2884,7 +2852,8 @@ void ClosureEmitter::addConformanceToDevicePassable(
 void ClosureEmitter::addStorageConformanceToDevicePassable(
     StructASTDecl &structDecl, ArrayRef<Type> deviceCaptureFieldTypes,
     StringRef name) {
-  ASTDecl *fileModule = structDecl.getNearestDeclOfType<FileModuleOp>();
+  ModuleASTDecl *fileModule =
+      structDecl.getNearestDeclOfType<FileModuleASTDecl>();
   if (!fileModule) {
     // for parametric trait based closure, the struct decl is put within the top
     // level decl.
@@ -2900,7 +2869,7 @@ void ClosureEmitter::addStorageConformanceToDevicePassable(
 
   TypedAttr deviceTypeValue;
   auto populateIsConvertible =
-      [&](FnOp function) -> FailureOr<SymbolConstantAttr> {
+      [&](FnOp function) -> FailureOr<FuncSymbolGenerator> {
     auto [implementation, parameters, result] = pushBackTraitFunctionImpl(
         function.getFullSignature(), structDecl, /*synthetic=*/true,
         function.getSourceNameAttr(), function.getSpecialFunctionKind(),
@@ -2909,10 +2878,11 @@ void ClosureEmitter::addStorageConformanceToDevicePassable(
         pushFnDebugScope(shared, implementation);
     emitIsConvertibleToDeviceTypeBody(implementation, parameters, b,
                                       deviceTypeValue);
-    return buildSymbol(implementation, structDeclOp.getInputParams());
+    return buildSymbol(shared.getEvaluationContext(), implementation,
+                       structDeclOp.getInputParams());
   };
   auto populateIsEncodable =
-      [&](FnOp function) -> FailureOr<SymbolConstantAttr> {
+      [&](FnOp function) -> FailureOr<FuncSymbolGenerator> {
     auto [implementation, parameters, result] = pushBackTraitFunctionImpl(
         function.getFullSignature(), structDecl,
         /*synthetic=*/true, function.getSymNameAttr(),
@@ -2921,10 +2891,11 @@ void ClosureEmitter::addStorageConformanceToDevicePassable(
     DebugInfo::DIBuilder::ScopeGuard diScopeGuard =
         pushFnDebugScope(shared, implementation);
     cloneTraitDefaultBody(implementation, function, structDecl);
-    return buildSymbol(implementation, structDeclOp.getInputParams());
+    return buildSymbol(shared.getEvaluationContext(), implementation,
+                       structDeclOp.getInputParams());
   };
   auto populateToDeviceType =
-      [&](FnOp function) -> FailureOr<SymbolConstantAttr> {
+      [&](FnOp function) -> FailureOr<FuncSymbolGenerator> {
     auto [toDevice, params, result] = pushBackTraitFunctionImpl(
         function.getFullSignature(), structDecl, /*synthetic=*/true,
         function.getSourceNameAttr(), function.getSpecialFunctionKind(),
@@ -2950,8 +2921,9 @@ void ClosureEmitter::addStorageConformanceToDevicePassable(
     OverloadSet overloads = OverloadSet::lookup(
         structDecl, encoderValue.getRValueType(), "encode_closure_state",
         &syntheticNode, CallSyntax::kMethodCall);
-    overloads.paramBindings.add(&syntheticNode, PValue(deviceTypeValue),
-                                StringAttr::get(ctx, "DeviceStructType"));
+    overloads.explicitParamBindings.add(
+        &syntheticNode, PValue(deviceTypeValue),
+        StringAttr::get(ctx, "DeviceStructType"));
     auto calleeResult = overloads.filterOverloadSet(
         callOperands, /*emitDiagnosticOnFailure=*/true, emitter);
     if (!calleeResult.isYes())
@@ -2964,9 +2936,10 @@ void ClosureEmitter::addStorageConformanceToDevicePassable(
         KGEN::ParamConstantOp::create(b, KGEN::NoneAttr::get(b.getContext()));
     IREmitter::emitNormalReturn(b, noneAttr);
 
-    return buildSymbol(toDevice, structDeclOp.getInputParams());
+    return buildSymbol(shared.getEvaluationContext(), toDevice,
+                       structDeclOp.getInputParams());
   };
-  auto populateTypeName = [&](FnOp function) -> FailureOr<SymbolConstantAttr> {
+  auto populateTypeName = [&](FnOp function) -> FailureOr<FuncSymbolGenerator> {
     auto [implementation, _, result] = pushBackTraitFunctionImpl(
         function.getFullSignature(), structDecl, /*synthetic=*/true,
         function.getSourceNameAttr(), function.getSpecialFunctionKind(),
@@ -2975,7 +2948,8 @@ void ClosureEmitter::addStorageConformanceToDevicePassable(
         pushFnDebugScope(shared, implementation);
     auto closureName = StringAttr::get(name, StringType::get(ctx));
     populateDevicePassableTypeName(implementation, structDecl, closureName);
-    return buildSymbol(implementation, structDeclOp.getInputParams());
+    return buildSymbol(shared.getEvaluationContext(), implementation,
+                       structDeclOp.getInputParams());
   };
   auto populateDeviceType = [&]() {
     deviceTypeValue = TypeParamAttr::get(

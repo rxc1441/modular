@@ -22,6 +22,8 @@ decorator instead.
 """
 
 from .decorators import *
+from .platforms import *
+from .platform_predicates import *
 from .managed_tensor_slice import *
 from .operation_traits import *
 from .stable_addr_engine import *
@@ -49,3 +51,11 @@ from .stable_tensor import (
     _StableMutableInputTensor,
     _StableMutableInputVariadicTensors,
 )
+from .tensor_arg_traits import (
+    _LegacyComputable,
+    _LegacyComputeOutput,
+)
+
+# TODO(GEX-4386): Remove once a `TensorTuple` device kernel can type a dense
+# element without rebinding to the projection.
+from .tile_tensor_adapters import _TileProjection

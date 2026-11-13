@@ -17,41 +17,64 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from collections.abc import Sequence
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
 
+import pytest
+from max import functional as F
 from max.driver import CPU, Device
 from max.dtype import DType
-from max.experimental import functional as F
-from max.experimental.nn.common_layers.functional_kernels import (
-    moe_create_indices,
-)
-from max.experimental.nn.common_layers.mesh_axis import TP
-from max.experimental.nn.common_layers.quant_moe import (
+from max.graph import DeviceRef, Graph, KernelLibrary
+from max.nn.common_layers import quant_moe, quant_ops
+from max.nn.common_layers.mesh_axis import DP, TP
+from max.nn.common_layers.quant_linear import QuantizedMLP
+from max.nn.common_layers.quant_moe import (
     ExpertParallelMoE,
     TensorParallelMoE,
 )
-from max.experimental.nn.common_layers.quant_tensor import (
+from max.nn.common_layers.quant_tensor import (
+    FP8BlockActivation,
     FP8BlockTensor,
+    MXFP8Tensor,
     NVFP4Tensor,
+    QuantAwareTensor,
 )
-from max.experimental.sharding import (
-    DeviceMapping,
-    DeviceMesh,
-    Partial,
-    Replicated,
-)
-from max.experimental.tensor import Tensor, default_device, default_dtype
-from max.graph import Graph
-from max.nn.comm.ep import EPConfig
-from max.nn.comm.ep.ep_config import NUM_GROUPS
-from max.nn.comm.ep.ep_manager import (
+from max.nn.ep_config import NUM_GROUPS, EPConfig
+from max.nn.kernels import moe_create_indices
+from max.nn.legacy.comm.ep.ep_manager import (
     EPBatchManager,
     EPCommBuffers,
     get_ep_local_sync_counters_size,
 )
 from max.nn.quant_config import QuantConfig
+from max.pipelines.architectures.deepseekV3_2_modulev3.layers.mlp import (
+    DeepseekV3_2MLP,
+)
+from max.pipelines.architectures.deepseekV3_2_modulev3.layers.moe import (
+    DeepseekV3_2TensorParallelMoE,
+)
 from max.pipelines.architectures.deepseekV3_2_modulev3.layers.moe_gate import (
     DeepseekV3_2TopKRouter,
+)
+from max.pipelines.architectures.deepseekV3_2_modulev3.layers.transformer_block import (
+    _get_mlp,
+)
+from max.pipelines.architectures.deepseekV3_2_modulev3.model_config import (
+    DeepseekV3_2Config,
+)
+from max.pipelines.architectures.deepseekV3_modulev3.layers.transformer_block import (
+    ParallelismMode,
+)
+from max.tensor import Tensor, default_device, default_dtype
+from max.tensor.sharding import (
+    DeviceMapping,
+    DeviceMesh,
+    Partial,
+    Replicated,
+    Sharded,
+    ShardingError,
 )
 
 _HIDDEN_DIM = 256
@@ -64,6 +87,21 @@ _SEQ_LEN = 4
 # divides evenly across 2 devices on every sharded axis.
 _FP8_HIDDEN_DIM = 256
 _FP8_MOE_DIM = 512
+
+_MEGA_FFN_OP = "moe.grouped.ffn.blockwise.fp8.amd"
+
+
+def _stack_blockwise_mega_ffn_b(
+    projections: list[Tensor], n_experts: int, device: DeviceRef
+) -> Tensor:
+    # The real op is registered only by the closed-source kernel library, so
+    # a source-only build cannot build it. This keeps its shape contract.
+    per_expert = len(projections) // n_experts
+    joined = [
+        F.concat(projections[e * per_expert : (e + 1) * per_expert], axis=0)
+        for e in range(n_experts)
+    ]
+    return F.stack(joined, axis=0).to(device.to_device())
 
 
 # --------------------------------------------------------------------------- #
@@ -192,6 +230,33 @@ def test_tensor_parallel_moe_bf16_shared_experts(
         assert out.mapping.placements == (Partial(),)
 
 
+def test_tensor_parallel_moe_float32_combine_is_refused(
+    mock_accelerator: MagicMock,
+) -> None:
+    """A float32 combine would round each device's partial sum before the
+    caller's all-reduce sums them, so casting the partial sum raises."""
+    with F.lazy():
+        devices = [mock_accelerator(0), mock_accelerator(1)]
+        mesh = DeviceMesh(tuple(devices), (len(devices),), (TP,))
+        replicated = DeviceMapping(mesh, (Replicated(),))
+
+        with default_dtype(DType.bfloat16):
+            with default_device(mesh):
+                layer = DeepseekV3_2TensorParallelMoE(
+                    hidden_dim=_HIDDEN_DIM,
+                    num_experts=_NUM_EXPERTS,
+                    num_experts_per_token=_NUM_EXPERTS_PER_TOKEN,
+                    moe_dim=_MOE_DIM,
+                )
+            x = Tensor.zeros(
+                [_SEQ_LEN, _HIDDEN_DIM],
+                dtype=DType.bfloat16,
+                device=replicated,
+            )
+            with pytest.raises(ShardingError):
+                layer(x)
+
+
 def test_tensor_parallel_moe_fp8_weights(
     mock_accelerator: MagicMock, fp8_quant_config: QuantConfig
 ) -> None:
@@ -214,7 +279,7 @@ def test_tensor_parallel_moe_fp8_weights(
         gate_up = layer.gate_up_proj
         assert isinstance(gate_up, list)
         assert isinstance(gate_up[0], FP8BlockTensor)
-        assert list(gate_up[0].data.shape) == [
+        assert list(gate_up[0].weight.shape) == [
             _NUM_EXPERTS,
             2 * _FP8_MOE_DIM // num_devices,
             _FP8_HIDDEN_DIM,
@@ -229,7 +294,7 @@ def test_tensor_parallel_moe_fp8_weights(
         down = layer.down_proj
         assert isinstance(down, list)
         assert isinstance(down[0], FP8BlockTensor)
-        assert list(down[0].data.shape) == [
+        assert list(down[0].weight.shape) == [
             _NUM_EXPERTS,
             _FP8_HIDDEN_DIM,
             _FP8_MOE_DIM // num_devices,
@@ -292,11 +357,22 @@ def _build_ep_batch_manager(
             for _ in range(NUM_GROUPS)
         ]
 
+    expert_load = None
+    if config.eplb_count_expert_load:
+        expert_load = {
+            i: Tensor.zeros(
+                [config.num_moe_layers, config.n_experts // n_devices],
+                dtype=DType.uint64,
+                device=devices[i],
+            )
+            for i in range(n_devices)
+        }
     comm = EPCommBuffers(
         atomic_counters=atomic_counters,
         send_buf_ptrs=_make_ptrs(),
         recv_buf_ptrs=_make_ptrs(),
         recv_count_ptrs=_make_ptrs(),
+        eplb_expert_load=expert_load,
     )
     return EPBatchManager(config), comm
 
@@ -370,6 +446,118 @@ def test_expert_parallel_moe_bf16(mock_accelerator: MagicMock) -> None:
         assert out.mapping.mesh == mesh
 
 
+def _trace_ep_moe_ir(
+    mock_accelerator: MagicMock, count_expert_load: bool, pass_layer: bool
+) -> str:
+    """Traces one ExpertParallelMoE forward and returns the graph's IR."""
+    with F.lazy():
+        devices = [mock_accelerator(0), mock_accelerator(1)]
+        mesh = DeviceMesh(tuple(devices), (len(devices),), (TP,))
+        replicated = DeviceMapping(mesh, (Replicated(),))
+        ep_batch_manager, comm_buffers = _build_ep_batch_manager(
+            _ep_config(
+                DType.bfloat16,
+                len(devices),
+                eplb_count_expert_load=count_expert_load,
+                num_moe_layers=2,
+            ),
+            devices,
+        )
+        with default_dtype(DType.bfloat16), default_device(mesh):
+            layer = ExpertParallelMoE(
+                hidden_dim=_HIDDEN_DIM,
+                num_experts=_NUM_EXPERTS,
+                num_experts_per_token=_NUM_EXPERTS_PER_TOKEN,
+                moe_dim=_MOE_DIM,
+                ep_batch_manager=ep_batch_manager,
+            )
+            x = Tensor.zeros(
+                [_SEQ_LEN, _HIDDEN_DIM], dtype=DType.bfloat16, device=replicated
+            )
+            layer_idx = (
+                Tensor.zeros([1], dtype=DType.int32, device=replicated)
+                if pass_layer
+                else None
+            )
+            layer(x, comm_buffers, layer_idx)
+            return str(Graph.current._mlir_op)
+
+
+def test_expert_parallel_moe_counts_expert_load_per_device(
+    mock_accelerator: MagicMock,
+) -> None:
+    """Counting dispatches through each device's `.expert_load` op.
+
+    The multi-device dispatch op has no expert-load form, so a counted
+    dispatch runs the per-device fused op once per device instead.
+    """
+    ir = _trace_ep_moe_ir(mock_accelerator, True, pass_layer=True)
+    assert ir.count('"ep.dispatch.expert_load"') == 2
+    assert "mo.distributed.ep.dispatch" not in ir
+
+
+def test_expert_parallel_moe_counting_needs_the_layer_index(
+    mock_accelerator: MagicMock,
+) -> None:
+    with pytest.raises(ValueError, match="layer index"):
+        _trace_ep_moe_ir(mock_accelerator, True, pass_layer=False)
+
+
+def test_expert_parallel_moe_without_counting_is_unchanged(
+    mock_accelerator: MagicMock,
+) -> None:
+    ir = _trace_ep_moe_ir(mock_accelerator, False, pass_layer=True)
+    assert ".expert_load" not in ir
+    assert "mo.distributed.ep.dispatch" in ir
+
+
+def test_expert_parallel_moe_on_a_dp_tp_mesh(
+    mock_accelerator: MagicMock,
+) -> None:
+    """EP spans every device of a ``(dp, tp)`` mesh of attention replicas.
+
+    After attention reduce-scatters each replica's tokens over its ``tp``
+    axis, every device dispatches its own rows; the output keeps that
+    placement.
+    """
+    with F.lazy():
+        devices = [mock_accelerator(i) for i in range(8)]
+        mesh = DeviceMesh(tuple(devices), (2, 4), (DP, TP))
+        num_experts = 8
+        config = EPConfig(
+            dispatch_dtype=DType.bfloat16,
+            combine_dtype=DType.bfloat16,
+            hidden_size=_HIDDEN_DIM,
+            top_k=_NUM_EXPERTS_PER_TOKEN,
+            n_experts=num_experts,
+            max_tokens_per_rank=_SEQ_LEN,
+            n_gpus_per_node=len(devices),
+            n_nodes=1,
+        )
+        ep_batch_manager, comm_buffers = _build_ep_batch_manager(
+            config, devices
+        )
+        with default_dtype(DType.bfloat16), default_device(mesh):
+            layer = ExpertParallelMoE(
+                hidden_dim=_HIDDEN_DIM,
+                num_experts=num_experts,
+                num_experts_per_token=_NUM_EXPERTS_PER_TOKEN,
+                moe_dim=_MOE_DIM,
+                ep_batch_manager=ep_batch_manager,
+            )
+            assert len(layer.gate_up_proj) == len(devices)
+            sequence_parallel = DeviceMapping(mesh, (Sharded(0), Sharded(0)))
+            x = Tensor.zeros(
+                [2 * len(devices), _HIDDEN_DIM],
+                dtype=DType.bfloat16,
+                device=sequence_parallel,
+            )
+            out = layer(x, comm_buffers)
+
+        assert out.mapping == sequence_parallel
+        assert [int(shard.shape[0]) for shard in out.local_shards] == [2] * 8
+
+
 def test_expert_parallel_moe_allreduce_shared_expert_on_side_stream(
     mock_accelerator: MagicMock,
 ) -> None:
@@ -417,6 +605,67 @@ def test_expert_parallel_moe_allreduce_shared_expert_on_side_stream(
     assert re.search(r'"mo\.sequence"\(%\w+\) <\{streamId = 1 : ui64\}>', ir)
 
 
+@pytest.mark.parametrize("overlap_env", ["0", "1"])
+def test_expert_parallel_moe_shared_expert_between_dispatch_launch_and_wait(
+    mock_accelerator: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    overlap_env: str,
+) -> None:
+    """Peer-to-peer EP runs the shared expert between dispatch launch and wait.
+
+    This matches the graph-API EP path for any ``MODULAR_OVERLAP_SHARED_EXPERT``
+    value: the blocking multi-device dispatch would serialize the shared expert
+    behind the EP communication. Only the dispatch splits; the combine is fused,
+    because nothing runs between its launch and its wait.
+    """
+    monkeypatch.setenv("MODULAR_OVERLAP_SHARED_EXPERT", overlap_env)
+    with F.lazy():
+        devices = [mock_accelerator(0), mock_accelerator(1)]
+        num_devices = len(devices)
+        mesh = DeviceMesh(tuple(devices), (num_devices,), (TP,))
+        replicated = DeviceMapping(mesh, (Replicated(),))
+
+        ep_batch_manager, comm_buffers = _build_ep_batch_manager(
+            _ep_config(DType.bfloat16, num_devices), devices
+        )
+
+        with default_device(mesh), default_dtype(DType.bfloat16):
+            layer = ExpertParallelMoE(
+                hidden_dim=_HIDDEN_DIM,
+                num_experts=_NUM_EXPERTS,
+                num_experts_per_token=_NUM_EXPERTS_PER_TOKEN,
+                moe_dim=_MOE_DIM,
+                has_shared_experts=True,
+                shared_experts_dim=_MOE_DIM,
+                ep_batch_manager=ep_batch_manager,
+            )
+
+            x = Tensor.zeros(
+                [_SEQ_LEN, _HIDDEN_DIM],
+                dtype=DType.bfloat16,
+                device=replicated,
+            )
+            out = layer(x, comm_buffers)
+            ir = str(Graph.current._mlir_op)
+
+    assert list(out.shape) == [_SEQ_LEN, _HIDDEN_DIM]
+    for op in ("dispatch_async", "dispatch_wait"):
+        assert ir.count(f'"ep.{op}') == num_devices, op
+    # One fused multi-device combine op, not a per-device launch + wait pair:
+    # nothing runs between a combine launch and its wait, so the pair is one
+    # extra launch per device per layer.
+    assert '"ep.combine_async' not in ir
+    assert '"ep.combine_wait' not in ir
+    assert ir.count('"mo.distributed.ep.combine"') == 1
+    last_launch = ir.rindex('"ep.dispatch_async')
+    first_wait = ir.index('"ep.dispatch_wait')
+    # The shared expert's gate/up matmul is the only matmul in between: the
+    # router runs before the launch and the routed experts after the wait.
+    between = ir[last_launch:first_wait]
+    assert "matmul" in between
+    assert ('"mo.sequence"' in between) == (overlap_env == "1")
+
+
 def test_expert_parallel_moe_fp8_weights(
     mock_accelerator: MagicMock, fp8_quant_config: QuantConfig
 ) -> None:
@@ -450,22 +699,203 @@ def test_expert_parallel_moe_fp8_weights(
         assert len(gate_up) == num_devices
         for i, shard in enumerate(gate_up):
             assert isinstance(shard, FP8BlockTensor)
-            assert list(shard.data.shape) == [
+            assert list(shard.weight.shape) == [
                 num_local_experts,
                 2 * _MOE_DIM,
                 _HIDDEN_DIM,
             ]
-            assert shard.data.device == devices[i]
+            assert shard.weight.device == devices[i]
 
         down = layer.down_proj
         assert len(down) == num_devices
         for shard in down:
             assert isinstance(shard, FP8BlockTensor)
-            assert list(shard.data.shape) == [
+            assert list(shard.weight.shape) == [
                 num_local_experts,
                 _HIDDEN_DIM,
                 _MOE_DIM,
             ]
+
+
+def test_expert_parallel_moe_runs_blockwise_mega_ffn(
+    mock_accelerator: MagicMock,
+    fp8_quant_config: QuantConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An eligible layer hands each device's experts to the MegaFFN op, with
+    the decode band of its slot count and the row bound of that band."""
+    calls: list[tuple[int, tuple[object, ...], dict[str, object]]] = []
+
+    def fake_mega_ffn(
+        tokens: FP8BlockActivation,
+        gate_up: FP8BlockTensor,
+        down: FP8BlockTensor,
+        *args: object,
+        **kwargs: object,
+    ) -> Tensor:
+        calls.append((int(gate_up.weight.shape[0]), args, kwargs))
+        return Tensor.zeros(
+            [tokens.data.shape[0], _HIDDEN_DIM],
+            dtype=DType.bfloat16,
+            device=tokens.data.device,
+        )
+
+    monkeypatch.setattr(
+        quant_ops, "grouped_ffn_blockwise_fp8_amd_ep", fake_mega_ffn
+    )
+    monkeypatch.setattr(
+        ExpertParallelMoE, "_blockwise_mega_ffn_amd_eligible", lambda _: True
+    )
+    monkeypatch.setattr(
+        quant_ops, "stack_blockwise_mega_ffn_b", _stack_blockwise_mega_ffn_b
+    )
+    with F.lazy():
+        devices = [mock_accelerator(0), mock_accelerator(1)]
+        mesh = DeviceMesh(tuple(devices), (len(devices),), (TP,))
+        replicated = DeviceMapping(mesh, (Replicated(),))
+        ep_batch_manager, comm_buffers = _build_ep_batch_manager(
+            _ep_config(
+                DType.float8_e4m3fn,
+                len(devices),
+                dispatch_quant_config=fp8_quant_config,
+            ),
+            devices,
+        )
+        with default_device(mesh), default_dtype(DType.bfloat16):
+            layer = ExpertParallelMoE(
+                hidden_dim=_HIDDEN_DIM,
+                num_experts=_NUM_EXPERTS,
+                num_experts_per_token=_NUM_EXPERTS_PER_TOKEN,
+                moe_dim=_MOE_DIM,
+                quant_config=fp8_quant_config,
+                ep_batch_manager=ep_batch_manager,
+            )
+            layer(
+                Tensor.zeros(
+                    [_SEQ_LEN, _HIDDEN_DIM],
+                    dtype=DType.bfloat16,
+                    device=replicated,
+                ),
+                comm_buffers,
+            )
+
+    assert len(calls) == len(devices)
+    for slots, args, kwargs in calls:
+        band = quant_ops.amd_blockwise_mega_band_m(slots)
+        assert args[-2:] == (
+            band,
+            quant_ops.amd_blockwise_mega_max_rows(
+                band, len(devices), _NUM_EXPERTS_PER_TOKEN
+            ),
+        )
+        assert kwargs["activation_fp32"] is False
+        assert kwargs["swiglu_limit"] == 0.0
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_expert_parallel_moe_blockwise_mega_ffn_needs_registered_op(
+    mock_accelerator: MagicMock,
+    fp8_quant_config: QuantConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    registered: bool,
+) -> None:
+    """The MegaFFN runs only where the kernel library registers its op.
+
+    Elsewhere an otherwise eligible layer stacks its experts row-major and
+    runs the grouped-matmul chain, as a source-only build must.
+    """
+    calls: list[int] = []
+    stacked: list[int] = []
+    stack_blockwise_mega_ffn = quant_ops.stack_blockwise_mega_ffn
+
+    def spy_stack(
+        experts: Sequence[Sequence[QuantAwareTensor]], device: Device
+    ) -> FP8BlockTensor:
+        stacked.append(len(experts))
+        return stack_blockwise_mega_ffn(experts, device)
+
+    def fake_mega_ffn(
+        tokens: FP8BlockActivation,
+        gate_up: FP8BlockTensor,
+        down: FP8BlockTensor,
+        *args: object,
+        **kwargs: object,
+    ) -> Tensor:
+        calls.append(int(gate_up.weight.shape[0]))
+        return Tensor.zeros(
+            [tokens.data.shape[0], _HIDDEN_DIM],
+            dtype=DType.bfloat16,
+            device=tokens.data.device,
+        )
+
+    contains = KernelLibrary.__contains__
+
+    def library_contains(library: KernelLibrary, kernel: str) -> bool:
+        if kernel == _MEGA_FFN_OP:
+            return registered
+        return contains(library, kernel)
+
+    monkeypatch.setattr(KernelLibrary, "__contains__", library_contains)
+    monkeypatch.setattr(
+        quant_ops, "grouped_ffn_blockwise_fp8_amd_ep", fake_mega_ffn
+    )
+    monkeypatch.setattr(
+        quant_ops, "stack_blockwise_mega_ffn_b", _stack_blockwise_mega_ffn_b
+    )
+    monkeypatch.setattr(quant_ops, "stack_blockwise_mega_ffn", spy_stack)
+    monkeypatch.setattr(quant_moe, "accelerator_api", lambda: "hip")
+    monkeypatch.setattr(
+        quant_moe, "accelerator_architecture_name", lambda: "gfx950"
+    )
+    monkeypatch.setattr(
+        quant_moe,
+        "_AMD_BLOCKWISE_MEGA_FFN_SHAPES",
+        frozenset({(_HIDDEN_DIM, _MOE_DIM)}),
+    )
+    with F.lazy():
+        devices = [mock_accelerator(0), mock_accelerator(1)]
+        mesh = DeviceMesh(tuple(devices), (len(devices),), (TP,))
+        replicated = DeviceMapping(mesh, (Replicated(),))
+        ep_batch_manager, comm_buffers = _build_ep_batch_manager(
+            _ep_config(
+                DType.float8_e4m3fn,
+                len(devices),
+                dispatch_quant_config=fp8_quant_config,
+            ),
+            devices,
+        )
+        with default_device(mesh), default_dtype(DType.bfloat16):
+            layer = ExpertParallelMoE(
+                hidden_dim=_HIDDEN_DIM,
+                num_experts=_NUM_EXPERTS,
+                num_experts_per_token=_NUM_EXPERTS_PER_TOKEN,
+                moe_dim=_MOE_DIM,
+                quant_config=fp8_quant_config,
+                ep_batch_manager=ep_batch_manager,
+            )
+            layer(
+                Tensor.zeros(
+                    [_SEQ_LEN, _HIDDEN_DIM],
+                    dtype=DType.bfloat16,
+                    device=replicated,
+                ),
+                comm_buffers,
+            )
+            ir = str(Graph.current._mlir_op)
+
+    local_experts = _NUM_EXPERTS // len(devices)
+    assert f'"{_MEGA_FFN_OP}"' not in ir
+    if registered:
+        # One preshuffled gate/up stack and one down stack per device.
+        assert stacked == [local_experts] * 2 * len(devices)
+        assert calls == [local_experts] * len(devices)
+        assert "matmul.grouped" not in ir
+    else:
+        assert stacked == []
+        assert calls == []
+        assert ir.count('"matmul.grouped.dynamic.scaled.fp8"') == (
+            2 * len(devices)
+        )
 
 
 def test_tensor_parallel_moe_nvfp4_weights(
@@ -489,7 +919,7 @@ def test_tensor_parallel_moe_nvfp4_weights(
         gate_up = layer.gate_up_proj
         assert len(gate_up) == num_devices
         assert isinstance(gate_up[0], NVFP4Tensor)
-        assert list(gate_up[0].data.shape) == [
+        assert list(gate_up[0].weight.shape) == [
             _NUM_EXPERTS,
             2 * _MOE_DIM // num_devices,
             _HIDDEN_DIM // 2,
@@ -507,7 +937,7 @@ def test_tensor_parallel_moe_nvfp4_weights(
         down = layer.down_proj
         assert len(down) == num_devices
         assert isinstance(down[0], NVFP4Tensor)
-        assert list(down[0].data.shape) == [
+        assert list(down[0].weight.shape) == [
             _NUM_EXPERTS,
             _HIDDEN_DIM,
             _MOE_DIM // 2 // num_devices,
@@ -587,7 +1017,7 @@ def test_expert_parallel_moe_nvfp4_weights(
         assert len(gate_up) == num_devices
         for i, shard in enumerate(gate_up):
             assert isinstance(shard, NVFP4Tensor)
-            assert list(shard.data.shape) == [
+            assert list(shard.weight.shape) == [
                 num_local_experts,
                 2 * _MOE_DIM,
                 _HIDDEN_DIM // 2,
@@ -599,13 +1029,13 @@ def test_expert_parallel_moe_nvfp4_weights(
             ]
             # gate and up share one global scale per expert.
             assert list(shard.weight_scale_2.shape) == [num_local_experts]
-            assert shard.data.device == devices[i]
+            assert shard.weight.device == devices[i]
 
         down = layer.down_proj
         assert len(down) == num_devices
         for shard in down:
             assert isinstance(shard, NVFP4Tensor)
-            assert list(shard.data.shape) == [
+            assert list(shard.weight.shape) == [
                 num_local_experts,
                 _HIDDEN_DIM,
                 _MOE_DIM // 2,
@@ -629,7 +1059,9 @@ def test_expert_parallel_moe_nvfp4_fused_swiglu_permutes_gate_up(
         num_local_experts = _NUM_EXPERTS // num_devices
         mesh = DeviceMesh(tuple(devices), (num_devices,), (TP,))
 
-        def _build(quant_config: QuantConfig) -> ExpertParallelMoE:
+        def _build(
+            quant_config: QuantConfig, swiglu_limit: float = 0.0
+        ) -> ExpertParallelMoE:
             ep_batch_manager, _ = _build_ep_batch_manager(
                 _ep_config(
                     DType.uint8,
@@ -646,10 +1078,16 @@ def test_expert_parallel_moe_nvfp4_fused_swiglu_permutes_gate_up(
                     moe_dim=_MOE_DIM,
                     quant_config=quant_config,
                     ep_batch_manager=ep_batch_manager,
+                    swiglu_limit=swiglu_limit,
                 )
 
         chained = _build(nvfp4_quant_config)
         assert not chained._uses_fused_swiglu
+
+        # The fused kernel has no clamp, so a SwiGLU limit keeps the chained
+        # path and its unpermuted weights.
+        clamped = _build(fused, swiglu_limit=10.0)
+        assert not clamped._uses_fused_swiglu
 
         layer = _build(fused)
         assert layer._uses_fused_swiglu
@@ -657,7 +1095,7 @@ def test_expert_parallel_moe_nvfp4_fused_swiglu_permutes_gate_up(
         gate_up = layer.gate_up_proj
         for shard in gate_up:
             assert isinstance(shard, NVFP4Tensor)
-            assert list(shard.data.shape) == [
+            assert list(shard.weight.shape) == [
                 num_local_experts,
                 2 * _MOE_DIM,
                 _HIDDEN_DIM // 2,
@@ -710,3 +1148,201 @@ def test_glm_router_outputs_keep_input_placement(
 
         assert topk_idx.mapping == replicated
         assert topk_weight.mapping == replicated
+
+
+def _glm_moe_layer(
+    mock_accelerator: MagicMock, quant_config: QuantConfig, dispatch: DType
+) -> ExpertParallelMoE:
+    """Builds the GLM-5.x expert-parallel MoE layer for ``quant_config``."""
+    devices = [mock_accelerator(0), mock_accelerator(1)]
+    mesh = DeviceMesh(tuple(devices), (len(devices),), (TP,))
+    ep_batch_manager, _ = _build_ep_batch_manager(
+        _ep_config(dispatch, len(devices), dispatch_quant_config=quant_config),
+        devices,
+    )
+    config = SimpleNamespace(
+        quant_config=quant_config,
+        n_routed_experts=_NUM_EXPERTS,
+        first_k_dense_replace=0,
+        moe_layer_freq=1,
+        routed_scaling_factor=1.0,
+        scoring_func="sigmoid",
+        topk_method="noaux_tc",
+        n_group=2,
+        topk_group=1,
+        norm_topk_prob=True,
+        correction_bias_dtype=DType.float32,
+        hidden_size=_HIDDEN_DIM,
+        num_experts_per_tok=_NUM_EXPERTS_PER_TOKEN,
+        moe_intermediate_size=_MOE_DIM,
+        n_shared_experts=1,
+        mesh=mesh,
+    )
+    with default_dtype(DType.bfloat16), default_device(mesh):
+        layer = _get_mlp(
+            cast(DeepseekV3_2Config, config),
+            ParallelismMode.TP_EP,
+            0,
+            ep_batch_manager,
+        )
+    assert isinstance(layer, ExpertParallelMoE)
+    return layer
+
+
+def test_glm_nvfp4_ep_router_and_shared_expert_in_bfloat16(
+    mock_accelerator: MagicMock, nvfp4_quant_config: QuantConfig
+) -> None:
+    """NVFP4 EP matches the graph-API model's sharded router and shared expert.
+
+    Those run the gate GEMM and the shared-expert SwiGLU in bfloat16; other
+    quantizations keep the float32 variants.
+    """
+    with F.lazy():
+        layer = _glm_moe_layer(
+            mock_accelerator, nvfp4_quant_config, DType.uint8
+        )
+    assert not isinstance(layer.gate, DeepseekV3_2TopKRouter)
+    assert type(layer.shared_experts) is QuantizedMLP
+
+
+def test_glm_fp8_ep_router_and_shared_expert_in_float32(
+    mock_accelerator: MagicMock, fp8_quant_config: QuantConfig
+) -> None:
+    with F.lazy():
+        layer = _glm_moe_layer(
+            mock_accelerator, fp8_quant_config, DType.float8_e4m3fn
+        )
+    assert isinstance(layer.gate, DeepseekV3_2TopKRouter)
+    assert isinstance(layer.shared_experts, DeepseekV3_2MLP)
+
+
+# --------------------------------------------------------------------------- #
+# MXFP8
+# --------------------------------------------------------------------------- #
+
+
+def _mxfp8_tp_moe(
+    devices: list[Device], quant_config: QuantConfig
+) -> TensorParallelMoE:
+    mesh = DeviceMesh(tuple(devices), (len(devices),), (TP,))
+    with default_device(mesh):
+        return TensorParallelMoE(
+            hidden_dim=_HIDDEN_DIM,
+            num_experts=_NUM_EXPERTS,
+            num_experts_per_token=_NUM_EXPERTS_PER_TOKEN,
+            moe_dim=_MOE_DIM,
+            quant_config=quant_config,
+        )
+
+
+def test_tensor_parallel_moe_mxfp8_weights(
+    mock_accelerator: MagicMock, mxfp8_quant_config: QuantConfig
+) -> None:
+    """MXFP8 TP co-shards the data and the 32-element block scales."""
+    with F.lazy():
+        devices = [mock_accelerator(0), mock_accelerator(1)]
+        n = len(devices)
+        layer = _mxfp8_tp_moe(devices, mxfp8_quant_config)
+
+        gate_up = layer.gate_up_proj
+        assert len(gate_up) == n
+        assert isinstance(gate_up[0], MXFP8Tensor)
+        assert list(gate_up[0].weight.shape) == [
+            _NUM_EXPERTS,
+            2 * _MOE_DIM // n,
+            _HIDDEN_DIM,
+        ]
+        assert list(gate_up[0].weight_scale.shape) == [
+            _NUM_EXPERTS,
+            2 * _MOE_DIM // n,
+            _HIDDEN_DIM // 32,
+        ]
+
+        down = layer.down_proj
+        assert len(down) == n
+        assert isinstance(down[0], MXFP8Tensor)
+        assert list(down[0].weight.shape) == [
+            _NUM_EXPERTS,
+            _HIDDEN_DIM,
+            _MOE_DIM // n,
+        ]
+        assert list(down[0].weight_scale.shape) == [
+            _NUM_EXPERTS,
+            _HIDDEN_DIM,
+            _MOE_DIM // 32 // n,
+        ]
+
+
+def test_tensor_parallel_moe_mxfp8_forward(
+    mock_accelerator: MagicMock,
+    mxfp8_quant_config: QuantConfig,
+    sm100_arch: None,
+) -> None:
+    """MXFP8 TP forward returns a Partial sum for the caller to all-reduce."""
+    with F.lazy():
+        devices = [mock_accelerator(0), mock_accelerator(1)]
+        layer = _mxfp8_tp_moe(devices, mxfp8_quant_config)
+        mesh = layer.mesh
+        x = Tensor.zeros(
+            [_SEQ_LEN, _HIDDEN_DIM],
+            dtype=DType.bfloat16,
+            device=DeviceMapping(mesh, (Replicated(),)),
+        )
+        out = layer(x)
+
+    assert list(out.shape) == [_SEQ_LEN, _HIDDEN_DIM]
+    assert out.mapping.placements == (Partial(),)
+
+
+@pytest.mark.parametrize(
+    ("quant_config_name", "moe_dim"),
+    [
+        # 176 columns per device: 5.5 MXFP8 blocks of 32.
+        ("mxfp8_quant_config", 1408),
+        # 24 columns per device: 1.5 NVFP4 blocks of 16.
+        ("nvfp4_quant_config", 192),
+    ],
+)
+def test_tensor_parallel_moe_rejects_split_scale_block(
+    mock_accelerator: MagicMock,
+    request: pytest.FixtureRequest,
+    quant_config_name: str,
+    moe_dim: int,
+) -> None:
+    """A TP slice of moe_dim that cuts a scale block would misalign the scales."""
+    quant_config = request.getfixturevalue(quant_config_name)
+    with F.lazy():
+        devices = [mock_accelerator(i) for i in range(8)]
+        mesh = DeviceMesh(tuple(devices), (len(devices),), (TP,))
+        with (
+            default_device(mesh),
+            pytest.raises(ValueError, match="multiple of the weight scale"),
+        ):
+            TensorParallelMoE(
+                hidden_dim=_HIDDEN_DIM,
+                num_experts=_NUM_EXPERTS,
+                num_experts_per_token=_NUM_EXPERTS_PER_TOKEN,
+                moe_dim=moe_dim,
+                quant_config=quant_config,
+            )
+
+
+def test_expert_parallel_moe_rejects_mxfp8(
+    mock_accelerator: MagicMock, mxfp8_quant_config: QuantConfig
+) -> None:
+    """The EP dispatch has no MXFP8 path, so construction says so."""
+    with F.lazy():
+        devices = [mock_accelerator(0), mock_accelerator(1)]
+        mesh = DeviceMesh(tuple(devices), (len(devices),), (TP,))
+        ep_batch_manager, _ = _build_ep_batch_manager(
+            _ep_config(DType.bfloat16, len(devices)), devices
+        )
+        with default_device(mesh), pytest.raises(ValueError, match="MXFP8"):
+            ExpertParallelMoE(
+                hidden_dim=_HIDDEN_DIM,
+                num_experts=_NUM_EXPERTS,
+                num_experts_per_token=_NUM_EXPERTS_PER_TOKEN,
+                moe_dim=_MOE_DIM,
+                quant_config=mxfp8_quant_config,
+                ep_batch_manager=ep_batch_manager,
+            )

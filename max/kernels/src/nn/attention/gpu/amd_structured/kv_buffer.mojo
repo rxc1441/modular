@@ -44,7 +44,7 @@ from layout import (
     TensorLayout,
     TileTensor,
 )
-from layout.tile_layout import row_major
+from layout.layout import row_major
 from layout.tile_tensor import stack_allocation
 from layout.tensor_core import TiledTensorCore
 from layout.swizzle import Swizzle
@@ -75,7 +75,7 @@ struct KVCacheIterator[
     """TileTensor-based DRAM tile iterator.
 
     Returns a TileTensor with Scalar for the row dimension (valid-row
-    count) and ComptimeInt for depth and strides. No RuntimeLayout storage.
+    count) and ComptimeInt for depth and strides.
 
     When cache_depth != depth, the DRAM stride uses cache_depth (e.g., MLA
     K_rope reads 64 columns from a 576-wide cache row). head_dim_offset
@@ -356,6 +356,23 @@ struct KVBuffer[
         Self._tiles_per_warp * 2 if Self._total_tiles % Self._num_warps == 0
         and not Self.kv_t.rows_indexed else 0
     )
+    # Issued depth-column-major (column group outer, key group inner) instead
+    # of key-major, so a consumer that waits on a prefix of the DMA has the
+    # shallow depth strips of the whole BN tile in LDS and can start QK on
+    # them while the rest of the tile is still in flight. Only the FP8
+    # 16x16x128 decode layout qualifies; every other config keeps the
+    # key-major order and full drains.
+    comptime dma_col_major = (
+        Self.transpose
+        and Self.full_kv
+        and Self.kv_t.dtype.is_float8()
+        and Self.mma_shape[0] == 16
+        and Self.BK == 2 * Self.bk_smem
+        and not Self.kv_t.rows_indexed
+        and not Self.kv_t.rows_predicated
+        and Self.vm_instrs_per_load > 0
+        and Self._total_tiles % (Self._num_warps * 2) == 0
+    )
 
     comptime _mma_total_rows = Self.num_mmas * Self.num_k_mmas2 * Self._reg_num_k_tiles
     comptime mma_layout = row_major[
@@ -404,18 +421,20 @@ struct KVBuffer[
 
     var warp_id: UInt32
 
-    # Indexed (`kv_t.rows_indexed`) loads: the source addresses of the next
-    # tile, resolved one load ahead so their index reads overlap a tile of
-    # compute instead of stalling the copies. A single unused slot otherwise.
+    # Resolve index addresses ahead of DMA to overlap their loads with compute.
     comptime _IndexedLanes = _IndexedSubTileLayout[
         Self.kv_t.dtype, Self.warp_tile_rows, Self.bk_smem, Self.swizzle
     ]
+    comptime _indexed_row_groups = Self.BN // Self.warp_tile_rows
+    comptime _indexed_groups_per_warp = ceildiv(
+        Self._indexed_row_groups, Self._num_warps
+    )
     comptime _indexed_num_srcs = (
-        Self._tiles_per_warp
+        Self._indexed_groups_per_warp
         * Self._IndexedLanes.num_strips if Self.kv_t.rows_indexed else 1
     )
     var _next_srcs: StaticTuple[
-        UnsafePointer[Scalar[Self.kv_t.dtype], ImmUntrackedOrigin],
+        ImmPointer[Scalar[Self.kv_t.dtype], ImmUntrackedOrigin],
         Self._indexed_num_srcs,
     ]
     var _next_srcs_ready: Bool
@@ -479,53 +498,41 @@ struct KVBuffer[
     def _resolve_indexed_srcs(
         self, tile_start_row: Int
     ) -> type_of(self._next_srcs):
-        """Returns this lane's source address for every strip it copies.
-
-        Branch-free, so all of a tile's index reads issue before any result
-        is used. A warp's surplus slot is clamped to an in-range sub-tile and
-        never copied; a tile past the last key reads in-range indices too.
+        """Resolves the next tile's row sources, clamping surplus warp groups.
         """
         var cache = self.kv_cache_iter.cache
         var batch_idx = UInt32(self.kv_cache_iter.batch_idx)
         var srcs = type_of(self._next_srcs)()
-        comptime for t in range(Self._tiles_per_warp):
-            var warp_tile = min(
-                Int(t) * Self._num_warps + Int(self.warp_id),
-                Self._total_tiles - 1,
+        comptime for g in range(Self._indexed_groups_per_warp):
+            var row_group = min(
+                g * Self._num_warps + Int(self.warp_id),
+                Self._indexed_row_groups - 1,
             )
-            var warp_row, warp_col = divmod(warp_tile, Self._dma_col_groups)
             comptime for strip in range(Self._IndexedLanes.num_strips):
-                var row, col = Self._IndexedLanes.lane_row_col(strip)
-                srcs[t * Self._IndexedLanes.num_strips + strip] = (
+                var row, _ = Self._IndexedLanes.lane_row_col(strip)
+                srcs[g * Self._IndexedLanes.num_strips + strip] = (
                     cache.indexed_row_ptr(
                         batch_idx,
                         UInt32(
                             tile_start_row
-                            + warp_row * Self.warp_tile_rows
+                            + row_group * Self.warp_tile_rows
                             + row
                         ),
                     )
-                    + (warp_col * Self.bk_smem + Self.head_dim_offset + col)
                 ).unsafe_origin_cast[ImmUntrackedOrigin]()
         return srcs
 
     @inline(.always)
     def _load_indexed_from_dram[buffer_idx: Int](mut self):
-        """Loads the next tile's rows from per-key addresses.
-
-        Same sub-tile split and LDS image as the full-depth `load_from_dram`
-        path below, so the consumer reads are unchanged; only the source of
-        each row differs (`kv_t.indexed_row_ptr`). The addresses were resolved
-        by the previous call, and this call resolves the following tile's, so
-        each tile's index reads overlap the compute of the tile before it.
-        """
+        """Copies indexed rows into the same LDS layout as full-depth loads."""
         comptime assert Self.full_kv, "indexed K rows need a full-depth stage"
-        # `indexed_row_ptr` names a key's row at head 0, which is the whole
-        # row only for a single (absorbed-latent) KV head.
         comptime assert (
             Self.kv_num_heads == 1
         ), "indexed K rows need a single KV head"
         comptime _stage_block_base = buffer_idx * Self._blocks_per_stage
+        comptime full_warp_groups = (
+            Self._indexed_row_groups % Self._num_warps == 0
+        )
 
         var tile_start_row = self.kv_cache_iter.tile_start_row
         var srcs = self._next_srcs
@@ -533,19 +540,25 @@ struct KVBuffer[
             srcs = self._resolve_indexed_srcs(tile_start_row)
         self.kv_cache_iter.increment()
 
-        comptime for t in range(Self._tiles_per_warp):
-            var warp_tile = Int(t) * Self._num_warps + Int(self.warp_id)
-            if warp_tile < Self._total_tiles:
-                var warp_row, warp_col = divmod(warp_tile, Self._dma_col_groups)
-                var smem_warp = self.smem_block_tile[Self.warp_tile_rows](
-                    warp_row, _stage_block_base + warp_col
-                )
+        comptime for g in range(Self._indexed_groups_per_warp):
+            var row_group = g * Self._num_warps + Int(self.warp_id)
+            if full_warp_groups or row_group < Self._indexed_row_groups:
                 comptime for strip in range(Self._IndexedLanes.num_strips):
-                    Self._IndexedLanes.load_strip(
-                        smem_warp,
-                        strip,
-                        srcs[t * Self._IndexedLanes.num_strips + strip],
-                    )
+                    var row, col = Self._IndexedLanes.lane_row_col(strip)
+                    comptime for warp_col in range(Self._dma_col_groups):
+                        Self._IndexedLanes.load_strip(
+                            self.smem_block_tile[Self.warp_tile_rows](
+                                row_group, _stage_block_base + warp_col
+                            ),
+                            strip,
+                            srcs[
+                                g * Self._IndexedLanes.num_strips + strip
+                            ].unsafe_offset(
+                                warp_col * Self.bk_smem
+                                + Self.head_dim_offset
+                                + col
+                            ),
+                        )
 
         self._next_srcs = self._resolve_indexed_srcs(
             self.kv_cache_iter.tile_start_row
@@ -553,7 +566,104 @@ struct KVBuffer[
         self._next_srcs_ready = True
 
     @inline(.always)
-    def load_from_dram[buffer_idx: Int](mut self):
+    def _load_predicated_from_dram[buffer_idx: Int](mut self):
+        """Loads the next tile's valid rows; zeros the LDS of the rest.
+
+        For `kv_t.rows_predicated` operands, whose split-K partitions are a
+        few dozen keys, so a tile is usually a partition's only one. Each
+        wave owns whole `warp_tile_rows` row groups and copies all of their
+        column blocks, so a lane resolves each of its keys once per tile
+        instead of once per sub-tile, and there is no next-tile lookahead to
+        waste. A key at or past `kv_cache_iter.end` (the partition end) or
+        the operand's `indexed_valid_length`, or naming no row (`-1`), is
+        not read; its lane writes zeros to the LDS slot instead, so no stale
+        or uninitialized bytes reach the MMAs. The LDS image is the same one
+        `_load_indexed_from_dram` produces.
+        """
+        comptime assert Self.full_kv, "indexed K rows need a full-depth stage"
+        comptime assert (
+            Self.kv_num_heads == 1
+        ), "indexed K rows need a single KV head"
+        comptime _stage_block_base = buffer_idx * Self._blocks_per_stage
+        comptime num_strips = Self._IndexedLanes.num_strips
+        comptime num_row_groups = Self.BN // Self.warp_tile_rows
+        comptime groups_per_warp = ceildiv(num_row_groups, Self._num_warps)
+
+        var tile_start_row = self.kv_cache_iter.tile_start_row
+        self.kv_cache_iter.increment()
+        var cache = self.kv_cache_iter.cache
+        var batch_idx = UInt32(self.kv_cache_iter.batch_idx)
+        var end = min(
+            self.kv_cache_iter.end, cache.indexed_valid_length(batch_idx)
+        )
+
+        comptime for g in range(groups_per_warp):
+            var row_group = g * Self._num_warps + Int(self.warp_id)
+            if row_group < num_row_groups:
+                var group_start = (
+                    tile_start_row + row_group * Self.warp_tile_rows
+                )
+                var srcs = StaticTuple[
+                    ImmPointer[Scalar[Self.kv_t.dtype], ImmUntrackedOrigin],
+                    num_strips,
+                ]()
+                var valid = StaticTuple[Bool, num_strips]()
+                comptime for strip in range(num_strips):
+                    var row, col = Self._IndexedLanes.lane_row_col(strip)
+                    var key = group_start + row
+                    var row_ptr, named = cache.indexed_row(
+                        batch_idx, UInt32(key)
+                    )
+                    srcs[strip] = row_ptr.unsafe_offset(
+                        Self.head_dim_offset + col
+                    ).unsafe_origin_cast[ImmUntrackedOrigin]()
+                    valid[strip] = named & (key < end)
+
+                @inline(.always)
+                def copy_strip[strip: Int]() {imm}:
+                    comptime for warp_col in range(Self._dma_col_groups):
+                        Self._IndexedLanes.load_strip(
+                            self.smem_block_tile[Self.warp_tile_rows](
+                                row_group, _stage_block_base + warp_col
+                            ),
+                            strip,
+                            srcs[strip].unsafe_offset(warp_col * Self.bk_smem),
+                        )
+
+                @inline(.always)
+                def zero_strip[strip: Int]() {imm}:
+                    comptime for warp_col in range(Self._dma_col_groups):
+                        Self._IndexedLanes.zero_strip(
+                            self.smem_block_tile[Self.warp_tile_rows](
+                                row_group, _stage_block_base + warp_col
+                            ),
+                            strip,
+                        )
+
+                # One divergent branch per lane, testing every strip's
+                # validity at once: the index loads all issue before it, and
+                # in the common case (every key valid) the wave runs one
+                # straight run of copies.
+                var all_valid = valid[0]
+                comptime for strip in range(1, num_strips):
+                    all_valid = all_valid & valid[strip]
+                if all_valid:
+                    comptime for strip in range(num_strips):
+                        copy_strip[strip]()
+                else:
+                    comptime for strip in range(num_strips):
+                        if valid[strip]:
+                            copy_strip[strip]()
+                        else:
+                            zero_strip[strip]()
+
+    @inline(.always)
+    def load_from_dram[
+        buffer_idx: Int, desc_in_registers: Bool = False
+    ](mut self):
+        comptime if Self.kv_t.rows_predicated:
+            self._load_predicated_from_dram[buffer_idx]()
+            return
         comptime if Self.kv_t.rows_indexed:
             self._load_indexed_from_dram[buffer_idx]()
             return
@@ -580,7 +690,9 @@ struct KVBuffer[
                 ](warp_row, 0)
                 # Default `hoist_scalar_offset=False` keeps the legacy
                 # per-iter `Int(src_partitions.ptr) - dram_base` codegen.
-                loader.load(smem_warp, gmem_warp_tile)
+                loader.load[desc_in_registers=desc_in_registers](
+                    smem_warp, gmem_warp_tile
+                )
         elif (
             Self.smem_depth == 64
             and Self.BN <= Self.warp_tile_rows * 2
@@ -593,7 +705,9 @@ struct KVBuffer[
             var gmem_warp_tile = gmem_tile.tile[
                 Self.warp_tile_rows, Self.bk_smem
             ](warp_r, warp_c)
-            loader.load(smem_warp, gmem_warp_tile)
+            loader.load[desc_in_registers=desc_in_registers](
+                smem_warp, gmem_warp_tile
+            )
         else:
             comptime num_warps = Self.num_threads // WARP_SIZE
             comptime num_row_groups = Self.BN // Self.warp_tile_rows
@@ -625,13 +739,25 @@ struct KVBuffer[
                         var gmem_warp_tile = gmem_tile.tile[
                             Self.warp_tile_rows, Self.bk_smem
                         ](Int(warp_row), Int(warp_col))
-                        loader.load(smem_warp, gmem_warp_tile)
+                        loader.load[desc_in_registers=desc_in_registers](
+                            smem_warp, gmem_warp_tile
+                        )
             else:
                 comptime for t in range(tiles_per_warp):
                     comptime tile_idx = Int(t) * num_warps
                     var warp_tile = UInt32(tile_idx) + self.warp_id
-                    var warp_row, warp_col = divmod(
-                        warp_tile, UInt32(num_col_groups)
+                    var warp_major, warp_minor = divmod(
+                        warp_tile,
+                        UInt32(
+                            Self.BN
+                            // Self.warp_tile_rows if Self.dma_col_major else num_col_groups
+                        ),
+                    )
+                    var warp_row = (
+                        warp_minor if Self.dma_col_major else warp_major
+                    )
+                    var warp_col = (
+                        warp_major if Self.dma_col_major else warp_minor
                     )
                     var smem_warp = self.smem_block_tile[Self.warp_tile_rows](
                         Int(warp_row), _stage_block_base + Int(warp_col)
@@ -639,7 +765,9 @@ struct KVBuffer[
                     var gmem_warp_tile = gmem_tile.tile[
                         Self.warp_tile_rows, Self.bk_smem
                     ](Int(warp_row), Int(warp_col))
-                    loader.load(smem_warp, gmem_warp_tile)
+                    loader.load[desc_in_registers=desc_in_registers](
+                        smem_warp, gmem_warp_tile
+                    )
 
         # K-tail padding is handled register-side in `zero_partial_tile_pad`
         # (as the reference does — see that method for the rationale). The
@@ -687,61 +815,65 @@ struct KVBuffer[
 
     @inline(.always)
     def zero_partial_tile_pad(self):
-        """Register-side zero for the OOB tail of the partial K-tile.
+        """Sets the pad columns of the partial K-tile to zero.
 
-        When `depth % BK != 0`, the last K-tile (i = depth // BK) spans
-        `BK` K-positions but only `valid_cols = depth - i*BK` are valid;
-        the trailing `BK - valid_cols` are pad and must read as zero.
+        When `depth % BK != 0`, the last K-tile (`i = depth // BK`) has `BK`
+        K-positions, but only `valid_cols = depth - i*BK` are valid. The
+        other `BK - valid_cols` positions are pad. The load fills them with
+        data from other rows, and the QK MMA must read zero there.
 
-        Per-lane K-fragment layout: the `input_frag_size` elements per
-        lane interleave across MFMA-K such that the LOWER
-        `valid_per_lane = input_frag_size * valid_cols / BK` elements
-        correspond to the valid K-range and the UPPER
-        `input_frag_size - valid_per_lane` elements correspond to the
-        pad. Zero the upper portion per lane.
+        The pad layout depends on the fragment shape:
 
-        The reference pre-zeros half of the partial-tile K-fragment dwords
-        once and reuses; we re-zero each K LDS load because the LDS loader
-        fills the whole reg tile.
+        - Single-pack fragment (BF16): lane l holds the contiguous K-run
+          `[k_mma*MMA_K + (l // MMA_N) * input_frag_size, +input_frag_size)`.
+          The pad is whole fragments. Each lane sets to zero the fragments
+          that start at or after `valid_cols`.
+        - Two-pack fragment (`input_frag_size` is not one load width, as
+          in the FP8 `lo.join(hi)`): the fragment splits by element. Each
+          lane sets its upper
+          `input_frag_size - input_frag_size * valid_cols / BK` elements to
+          zero.
 
-        A no-op when `depth % BK == 0`.
-
-        NOTE: keep in sync with `QRegisterBuffer.__init__`'s partial-tile
-        zero in `buffers.mojo`. Both sites share the upper-half-is-pad
-        assumption (asserted below); a future config that violates it
-        (`valid_cols > BK/2`) needs a different zero pattern in both.
+        Each K load from LDS writes the full register tile. Call this
+        function after each load.
         """
         comptime if Self.depth % Self.BK != 0:
             comptime partial_bk_tile = Self.depth // Self.BK
             comptime valid_cols_in_partial = (
                 Self.depth - partial_bk_tile * Self.BK
             )
-            # Upper-half-is-pad invariant: today (depth=576, BK=128)
-            # `valid_cols` is exactly BK/2, so the lo half of each
-            # lane's per-tile fragment covers the valid K-range and the
-            # hi half is pad. A future config with `valid_cols > BK/2`
-            # would split the valid range across both halves and need a
-            # different zero pattern.
-            comptime assert valid_cols_in_partial <= Self.BK // 2, (
-                "zero_partial_tile_pad assumes valid cols fit in the"
-                " lower-K half of the per-lane fragment"
-            )
-            comptime valid_per_lane = (
-                Self.input_frag_size * valid_cols_in_partial // Self.BK
-            )
-            comptime zero_per_lane = Self.input_frag_size - valid_per_lane
-            comptime assert (
-                zero_per_lane > 0
-            ), "zero_partial_tile_pad: zero_per_lane must be positive"
-            comptime for k_mma in range(Self.num_k_mmas2):
-                # Zero cols [valid_per_lane .. input_frag_size) of each
-                # lane's partial-bk-tile fragment — the K-pad portion
-                # produced by `load_b`'s `lo.join(hi)` upper half.
-                _ = (
-                    self.mma_subtile[k_mma, partial_bk_tile]()
-                    .tile[Self._rows_per_k_mma, zero_per_lane](0, 1)
-                    .fill(0)
+            comptime if (
+                Self.input_frag_size != simd_width_of[Self.kv_t.dtype]()
+            ):
+                # The valid columns must fit in the lower half of each
+                # lane's fragment. Then the upper half holds only pad.
+                comptime assert valid_cols_in_partial <= Self.BK // 2, (
+                    "zero_partial_tile_pad assumes valid cols fit in the"
+                    " lower-K half of the per-lane fragment"
                 )
+                comptime valid_per_lane = (
+                    Self.input_frag_size * valid_cols_in_partial // Self.BK
+                )
+                comptime zero_per_lane = (Self.input_frag_size - valid_per_lane)
+                comptime assert (
+                    zero_per_lane > 0
+                ), "zero_partial_tile_pad: zero_per_lane must be positive"
+                comptime for k_mma in range(Self.num_k_mmas2):
+                    # Set elements [valid_per_lane, input_frag_size) of
+                    # each lane's fragment to zero.
+                    _ = (
+                        self.mma_subtile[k_mma, partial_bk_tile]()
+                        .tile[Self._rows_per_k_mma, zero_per_lane](0, 1)
+                        .fill(0)
+                    )
+            else:
+                comptime assert (
+                    valid_cols_in_partial % Self.input_frag_size == 0
+                ), "K partial-tile tail must cover whole lane fragments"
+                var lane_k = lane_id() // Self.MMA_N * Self.input_frag_size
+                comptime for k_mma in range(Self.num_k_mmas2):
+                    if k_mma * Self.MMA_K + lane_k >= valid_cols_in_partial:
+                        _ = self.mma_subtile[k_mma, partial_bk_tile]().fill(0)
 
     @inline(.always)
     def load_from_shared(self, buffer: Int):
@@ -1038,7 +1170,7 @@ struct DecodeStreamingKVBuffer[
     var kv_mma_op: Self.KVMmaOpType
 
     @__allow_legacy_any_origin_fields
-    var smem_ptr: UnsafePointer[
+    var smem_ptr: MutPointer[
         Scalar[Self.kv_t.dtype], MutAnyOrigin, address_space=.SHARED
     ]
     var warp_id: UInt32
@@ -1049,7 +1181,7 @@ struct DecodeStreamingKVBuffer[
         cache: Self.kv_t,
         batch_idx: Int,
         head_idx: Int,
-        smem_ptr: UnsafePointer[
+        smem_ptr: MutPointer[
             Scalar[Self.kv_t.dtype], MutAnyOrigin, address_space=.SHARED
         ],
         num_keys: Int,
@@ -1367,7 +1499,7 @@ trait KVBufferConfig:
 
     @staticmethod
     @inline(.always)
-    def get_wtile_coord() -> IndexList[2]:
+    def get_wtile_coord() -> Tuple[Int, Int]:
         ...
 
 
@@ -1396,9 +1528,9 @@ struct KBufferConfig[BN: Int, BK: Int, WN: Int](KVBufferConfig):
 
     @staticmethod
     @inline(.always)
-    def get_wtile_coord() -> IndexList[2]:
+    def get_wtile_coord() -> Tuple[Int, Int]:
         var warp_col = get_warp_coords[Self.BN, Self.WN]()[1]
-        return IndexList[2](warp_col, 0)
+        return (warp_col, 0)
 
 
 @fieldwise_init
@@ -1427,9 +1559,9 @@ struct VBufferConfig[BN: Int, BK: Int, WN: Int, depth: Int](KVBufferConfig):
 
     @staticmethod
     @inline(.always)
-    def get_wtile_coord() -> IndexList[2]:
+    def get_wtile_coord() -> Tuple[Int, Int]:
         var warp_col = get_warp_coords[Self.BN, Self.WN]()[1]
-        return IndexList[2](0, warp_col)
+        return (0, warp_col)
 
 
 struct DecodeKVBuffer[
@@ -1482,8 +1614,8 @@ struct DecodeKVBuffer[
 
     comptime _dtype = Self.dtype
     comptime _num_stages = Self.num_stages
-    comptime MMA_N = Self.tensor_core_mma.shape[1]
-    comptime MMA_K = Self.tensor_core_mma.shape[2]
+    comptime MMA_N = Int(Self.tensor_core_mma.shape[1])
+    comptime MMA_K = Int(Self.tensor_core_mma.shape[2])
     comptime num_warps_n = Self.BN // Self.WN
     comptime num_mmas = ceildiv(Self.config.wsize, Self.MMA_N)
 
@@ -1540,7 +1672,11 @@ struct DecodeKVBuffer[
     comptime _TiledMma = TiledMmaOp[
         out_type=Self.tensor_core_mma.out_type,
         in_type=Self.dtype,
-        shape=Self.tensor_core_mma.shape,
+        shape=(
+            Int(Self.tensor_core_mma.shape[0]),
+            Int(Self.tensor_core_mma.shape[1]),
+            Int(Self.tensor_core_mma.shape[2]),
+        ),
         transpose_b=Self.tensor_core_mma.transpose_b,
     ]
 

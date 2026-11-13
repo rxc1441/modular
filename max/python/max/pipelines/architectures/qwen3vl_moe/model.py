@@ -10,6 +10,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
+"""The Qwen3-VL-MoE pipeline model."""
 
 from __future__ import annotations
 
@@ -29,8 +30,8 @@ from max.graph.weights import (
     WeightsAdapter,
 )
 from max.nn.kv_cache import KVCacheInputs
-from max.nn.layer import Module
-from max.nn.transformer import ReturnLogits
+from max.nn.legacy.layer import Module
+from max.nn.outputs import ReturnLogits
 from max.pipelines.lib import (
     AlwaysSignalBuffersMixin,
     KVCacheConfig,
@@ -40,7 +41,7 @@ from max.pipelines.lib import (
     PipelineModelWithKVCache,
 )
 from max.pipelines.lib.graph_specs import GraphRole, GraphSpec
-from max.pipelines.lib.memory_estimation import MemoryPlan
+from max.pipelines.lib.memory_plan import MemoryPlan
 
 from .batch_processor import Qwen3VLMoeBatchProcessor
 from .context import Qwen3VLTextAndVisionContext
@@ -251,14 +252,14 @@ class Qwen3VLModel(
             GraphRole.VISION: GraphSpec(
                 vision_encoder,
                 "qwen3vl_vision",
-                tuple(tree.leaves(vision_encoder.input_tree())),
+                vision_encoder.input_tree(),
                 weights=self._vision_weights_dict,
                 group=_COMPILE_GROUP,
             ),
             GraphRole.DECODER: GraphSpec(
                 language_model,
                 "qwen3vl_moe_language",
-                tuple(tree.leaves(language_model.input_tree(self.kv_params))),
+                language_model.input_tree(self.kv_params),
                 weights=self._language_weights_dict,
                 group=_COMPILE_GROUP,
             ),

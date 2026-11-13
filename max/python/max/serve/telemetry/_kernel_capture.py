@@ -37,17 +37,16 @@ from max.pipelines.context import TextContext
 from max.pipelines.lib import ProfilingConfig
 from max.pipelines.request import RequestID
 from max.serve.config import KernelTraceLevel, Settings
-from max.serve.telemetry import common as telemetry
 from max.serve.telemetry._trace_context import (
     TRACE_LEVEL_HEADER,
     RequestTraceLevel,
 )
-from max.serve.telemetry.common import (
-    _CountingSpanProcessor,
-    _ReportingSpanExporter,
-    _span_exporter,
-    logs_resource,
+from max.serve.telemetry._tracing import (
+    CountingSpanProcessor,
+    ReportingSpanExporter,
+    span_exporter,
 )
+from max.serve.telemetry.common import logs_resource
 from opentelemetry.context import Context as OtelContext
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ParentBased
@@ -60,20 +59,21 @@ from opentelemetry.trace import (
     set_span_in_context,
 )
 
-_kernel_capture_permitted = False
 
+def configure_kernel_capture(settings: Settings) -> bool:
+    """Loads the profiler plugin for per-request captures, or refuses them.
 
-def kernel_capture_permitted() -> bool:
-    """Returns whether a request's ``x-max-trace-level`` header may arm a
-    kernel capture in this model worker, as decided by
-    :func:`configure_kernel_capture`."""
-    return _kernel_capture_permitted
+    Call it only where trace levels are honored, and before any device is
+    created: on AMD, a plugin loaded later can't record.
 
+    Args:
+        settings: Server settings carrying ``kernel_trace_level``.
 
-def _permit_kernel_capture(level: KernelTraceLevel) -> bool:
-    """Loads the profiler plugin for per-request captures, or refuses them."""
+    Returns:
+        Whether requests may arm kernel captures.
+    """
     logger = logging.getLogger("max.serve")
-    if level == KernelTraceLevel.KERNEL:
+    if settings.kernel_trace_level == KernelTraceLevel.KERNEL:
         # The session-wide capture holds the profiler for the whole run, so
         # no per-request capture could start.
         logger.warning(
@@ -89,27 +89,9 @@ def _permit_kernel_capture(level: KernelTraceLevel) -> bool:
     return True
 
 
-def configure_kernel_capture(settings: Settings) -> None:
-    """Decides :func:`kernel_capture_permitted`, loading the profiler plugin
-    when it is permitted.
-
-    Must be called in the model worker after ``configure_tracing``, and
-    before any device is created: on AMD, a plugin loaded later can't record.
-
-    Args:
-        settings: Server settings carrying ``kernel_trace_level``.
-    """
-    global _kernel_capture_permitted
-    _kernel_capture_permitted = (
-        telemetry._trace_level_header_enabled
-        and _permit_kernel_capture(settings.kernel_trace_level)
-    )
-
-
 @dataclasses.dataclass(frozen=True)
 class TracedPass:
-    """A forward pass that ran under an armed kernel capture with at least one
-    traced request."""
+    """A forward pass with at least one traced request during a capture."""
 
     batch_id: int
     level: RequestTraceLevel
@@ -130,9 +112,11 @@ _capture_dir: str | None = None
 
 
 def kernel_capture_path() -> str:
-    """Returns where this worker saves a per-request kernel capture: a fixed
-    name in a private directory made on first use. Each capture overwrites
-    the last, so the latest stays on disk for inspection."""
+    """Returns where this worker saves a per-request kernel capture.
+
+    The name is fixed in a private directory made on first use. Each capture
+    overwrites the last, so the latest stays on disk for inspection.
+    """
     global _capture_dir
     if _capture_dir is None:
         # The plugin's write follows symlinks, so a predictable name in a
@@ -201,9 +185,11 @@ class KernelCapture:
 
     @property
     def may_record(self) -> bool:
-        """Whether a capture may be recording, so every pass needs a
-        ``max.batch`` range for the replay to tell traced passes' GPU work
-        from untraced ones'."""
+        """Whether a capture may be recording.
+
+        When it may, every pass needs a ``max.batch`` range so the replay can
+        tell traced passes' GPU work from untraced ones'.
+        """
         return self._armed or (self._thread is not None and self._thread.busy)
 
     def begin_pass(
@@ -254,8 +240,9 @@ class KernelCapture:
         batch_span: Span,
         host_start_ns: int,
     ) -> list[RequestID]:
-        """Records a pass that ran while the capture was armed, stopping the
-        capture at the pass cap.
+        """Records a pass that ran while the capture was armed.
+
+        Stops the capture when the pass cap is reached.
 
         Args:
             batch_id: The pass's batch ID.
@@ -310,8 +297,10 @@ class KernelCapture:
         return []
 
     def untrace(self, request_id: RequestID) -> None:
-        """Untraces a request that has left, stopping the capture if it was
-        the last traced one."""
+        """Untraces a request that has left.
+
+        The capture stops when the request was the last traced one.
+        """
         if (
             self._traced.pop(request_id, None) is None
             or self._traced
@@ -355,8 +344,10 @@ class KernelCaptureThread:
 
     @property
     def busy(self) -> bool:
-        """Whether a submitted capture is still being stopped, saved or
-        replayed."""
+        """Whether a submitted capture is still running.
+
+        A capture that is stopping, saving, or replaying counts as running.
+        """
         return not self._idle.is_set()
 
     def submit(self, output_path: str, passes: list[TracedPass]) -> None:
@@ -446,9 +437,9 @@ def _replay_tracer(max_spans: int) -> Tracer:
             resource=logs_resource, sampler=ParentBased(ALWAYS_OFF)
         )
         _replay_provider.add_span_processor(
-            _CountingSpanProcessor(
-                _ReportingSpanExporter(
-                    _span_exporter(),
+            CountingSpanProcessor(
+                ReportingSpanExporter(
+                    span_exporter(),
                     "kernel replay spans",
                     max(max_spans, _SDK_EXPORT_BATCH_SIZE),
                     "kernel_trace_max_spans",
@@ -481,8 +472,10 @@ def _kineto_clock_offset_ns(
 
 
 def _covered_ns(intervals: Sequence[tuple[int, int]]) -> int:
-    """Returns how long at least one of ``intervals`` covers, overlaps
-    counted once."""
+    """Returns how long at least one of ``intervals`` covers.
+
+    Overlapping intervals count once.
+    """
     covered = 0
     covered_until = -1
     for start_ns, end_ns in sorted(intervals):
@@ -523,8 +516,8 @@ def _child_spans(
                     min(a.start_us for a in same),
                     max(a.end_us for a in same),
                     {
-                        "max.batch_id": batch_id,
-                        "max.kernel.name": name,
+                        "max.batch.id": batch_id,
+                        "max.kernel.op": name,
                         "max.kernel.count": len(same),
                         "max.kernel.total_us": total,
                         "max.kernel.mean_us": round(total / len(same), 3),
@@ -538,7 +531,7 @@ def _child_spans(
     kernels: list[_ChildSpan] = []
     for a in group:
         attrs: dict[str, str | int | float] = {
-            "max.batch_id": batch_id,
+            "max.batch.id": batch_id,
             "max.kernel.name": a.name,
             "max.kernel.kind": a.kind,
         }
@@ -662,9 +655,12 @@ def replay_kernel_capture(
     cut_off = len(ranges)
 
     def pass_at(launched_us: float) -> int:
-        """Returns the index of the last range to start at or before a
-        launch, -1 if none did, or ``cut_off`` for a launch after the last
-        range's end, which belongs to a pass whose range the stop cut off."""
+        """Returns the index of the last range to start at or before a launch.
+
+        Returns -1 when no range did, or ``cut_off`` for a launch after the
+        last range's end, which belongs to a pass whose range the stop cut
+        off.
+        """
         i = bisect_right(range_starts, launched_us) - 1
         if i >= 0 and i + 1 == cut_off and launched_us > ranges[i][1]:
             return cut_off
@@ -727,7 +723,7 @@ def replay_kernel_capture(
             context=set_span_in_context(NonRecordingSpan(p.batch_span_context)),
             start_time=gpu_start_ns,
             attributes={
-                "max.batch_id": p.batch_id,
+                "max.batch.id": p.batch_id,
                 # In whole ns from the same rounding as the span's bounds, so
                 # busy time never exceeds the span's duration.
                 "max.batch.busy_ns": _covered_ns(

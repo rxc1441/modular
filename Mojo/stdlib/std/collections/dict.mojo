@@ -14,7 +14,7 @@
 
 Dict provides an efficient, O(1) amortized
 average-time complexity for insert, lookup, and removal of dictionary elements.
-It uses a Swiss Table implementation with SIMD group probing for fast lookups:
+It uses a SwissTable implementation with SIMD group probing for fast lookups:
 
 - Performance and size are heavily optimized for small dictionaries, but can
   scale to large dictionaries.
@@ -463,10 +463,6 @@ struct _DictValueIter[
 # ===-----------------------------------------------------------------------===#
 
 
-@explicit_destroy(
-    "Use `deinit_with()` to explicitly destroy a `Dict` with"
-    " non-`Deinitable` keys or values"
-)
 struct Dict[
     K: KeyElement,
     V: Movable,
@@ -475,7 +471,12 @@ struct Dict[
     Boolable,
     Copyable where conforms_to(K, Copyable) and conforms_to(V, Copyable),
     Defaultable,
-    Deinitable where conforms_to(K, Deinitable) and conforms_to(V, Deinitable),
+    Deinitable where (
+        conforms_to(K, Deinitable) and conforms_to(V, Deinitable)
+    ) else (
+        "Use `deinit_with()` to explicitly destroy a `Dict` with"
+        " non-`Deinitable` keys or values"
+    ),
     Equatable where conforms_to(K, Copyable) and conforms_to(V, Equatable),
     Hashable where conforms_to(K, Copyable) and conforms_to(V, Hashable),
     Iterable,
@@ -664,8 +665,8 @@ struct Dict[
 
     # Implementation:
     #
-    # This Dict uses a Swiss Table design with flat layout + insertion-order
-    # side array. The core Swiss Table logic (control bytes, SIMD probing,
+    # This Dict uses a SwissTable design with flat layout + insertion-order
+    # side array. The core SwissTable logic (control bytes, SIMD probing,
     # slot management) lives in _swisstable.SwissTable. Dict adds:
     #
     # - Insertion-order array: A separate List[Int32] tracks the order of
@@ -707,7 +708,7 @@ struct Dict[
     # ===-------------------------------------------------------------------===#
 
     var _table: SwissTable[Self.K, Self.V, Self.H]
-    """The underlying Swiss Table managing ctrl bytes, slots, and probing."""
+    """The underlying SwissTable managing ctrl bytes, slots, and probing."""
 
     var _order: List[Int32]
     """Insertion-order array of slot indices. Stale entries (from deleted slots)
@@ -1214,16 +1215,6 @@ struct Dict[
     # ===-------------------------------------------------------------------===#
     # Methods
     # ===-------------------------------------------------------------------===#
-
-    def _minimum_size_of_string_representation(self) -> Int:
-        # we do a rough estimation of the minimum number of chars that we'll see
-        # in the string representation, we assume that String(key) and String(value)
-        # will be both at least one char.
-        return (
-            2  # '{' and '}'
-            + len(self) * 6  # String(key), String(value) ": " and ", "
-            - 2  # remove the last ", "
-        )
 
     def find(
         self, key: Self.K
@@ -1953,9 +1944,9 @@ struct Dict[
         # Build old_slot -> new_slot mapping and a set of relocated old slots
         # so we can filter stale _order entries (DELETED slots won't appear
         # in relocations since resize only moves occupied entries).
-        var slot_map_alloc = alloc(Layout[Int32](count=old_capacity))
+        var slot_map_alloc = alloc(Layout[Int32](length=old_capacity))
         var slot_map = slot_map_alloc.unsafe_ptr()
-        var relocated_set_alloc = alloc(Layout[UInt8](count=old_capacity))
+        var relocated_set_alloc = alloc(Layout[UInt8](length=old_capacity))
         var relocated_set = relocated_set_alloc.unsafe_ptr()
         unsafe_memset(relocated_set, 0, old_capacity)
         for i in range(len(relocations)):

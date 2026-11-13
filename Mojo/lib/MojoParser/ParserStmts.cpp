@@ -225,10 +225,6 @@ struct LoopResult {
     assert(!loopOp && "`LIT::ForOp` was successfully parsed");
     return error == ErrorKind::inLoopBody;
   }
-  bool hasErrorInLoopStmt() const {
-    assert(!loopOp && "`LIT::ForOp` was successfully parsed");
-    return error == ErrorKind::inLoopStmt;
-  }
 
   LIT::LoopOp getLoopOp() const {
     assert(loopOp && "expected non-nullptr `LIT:ForOp`");
@@ -249,17 +245,23 @@ struct FromImportDecorators {
   bool docInline = false;
 };
 
+static OpBuilder getScopeEndBuilder(ASTDecl &decl) {
+  if (auto *functionDecl = dyn_cast<DefASTDecl>(&decl))
+    return OpBuilder::atBlockEnd(functionDecl->getOp().getBody());
+  return cast<OpASTDecl>(decl).getDeclEndBuilder();
+}
+
 struct StmtParser : public ParserBase {
   StmtParser(Lexer &lexer, ASTDecl &curDeclScope)
       : ParserBase(curDeclScope.getShared(), lexer), parentDecl(curDeclScope),
-        curDeclScope(&curDeclScope), builder(curDeclScope.getDeclEndBuilder()) {
+        curDeclScope(&curDeclScope), builder(getScopeEndBuilder(curDeclScope)) {
     initializeBuilderForFunctions(curDeclScope, builder);
   }
   StmtParser(Lexer &lexer, IREmitter &emitter)
       : ParserBase(emitter.shared, lexer), parentDecl(emitter.getDeclScope()),
         curDeclScope(&emitter.getDeclScope()),
         builder(emitter.builder ? emitter.builder.value()
-                                : curDeclScope->getDeclEndBuilder()) {
+                                : getScopeEndBuilder(*curDeclScope)) {
     if (!emitter.builder)
       initializeBuilderForFunctions(emitter.getDeclScope(), builder);
   }
@@ -305,6 +307,13 @@ struct StmtParser : public ParserBase {
   void emitCases(ArrayRef<MatchCaseEntry> caseEntries,
                  PatternMatchBuilder &matchBuilder,
                  PatternEmitState &emissionState, bool inMatchCase);
+
+  /// Materialize a pattern binding, reusing an existing declaration for
+  /// Or-patterns and otherwise leaving a name binding unresolved for
+  /// IREmitter::emitResult to install directly.
+  LogicalResult emitPatternBinding(IREmitter &emitter,
+                                   const PatternBoundName &binding,
+                                   CValue value);
 
   /// Emit a cluster of cases that share a leading pattern test. When
   /// `inMatchCase` is true, emission is already inside an `hlcf.match` case
@@ -442,6 +451,27 @@ void StmtParser::emitControlFlowNotInFunctionError(SMLoc loc,
   emitError(loc) << "'" << stmtName << "' must be contained in a function";
 }
 
+LogicalResult StmtParser::emitPatternBinding(IREmitter &emitter,
+                                             const PatternBoundName &binding,
+                                             CValue value) {
+  DeclRefNode nameNode(binding.name);
+  ExprDest dest(EC_VarInitMatchBinding);
+  if (binding.declaration) {
+    ExprDest declDest(LValueInitializerType{value.getRValueType()},
+                      EC_VarInitMatchBinding);
+    declDest.setPatternDeclKind(binding.bindingKind);
+    LValue bindingLV = emitter.emitExprLValue(&nameNode, declDest);
+    if (!bindingLV)
+      return failure();
+    dest = ExprDest(bindingLV, EC_VarInitMatchBinding);
+  } else {
+    dest = ExprDest(&nameNode, EC_VarInitMatchBinding);
+    dest.setPatternDeclKind(binding.bindingKind);
+  }
+  return success(
+      static_cast<bool>(emitter.emitCResult(value, &nameNode, dest)));
+}
+
 /// Parse a suite, which is either a series of comma separated simple_stmt's on
 /// one line, or an indented block of statements. curIndent is the containing
 /// statement's indentation level.
@@ -535,6 +565,45 @@ void StmtParser::pushChildScope(DebugInfo::DIBuilder::ScopeGuard &scopeGuard,
   (void)getLocation(loc);
   curDeclScope = &getDeclResolver().addFullyResolvedDecl(nullptr, StringAttr(),
                                                          loc, curDeclScope);
+}
+
+/// Shadow each type parameter that a `conforms_to(T, Trait)` component of
+/// `assumptions` refines with its downcasted type value in `scope`.
+static void shadowRefinedTypeParams(ArrayRef<ConstraintAttr> assumptions,
+                                    ASTDecl &scope) {
+  SmallVector<ParamDeclRefAttr, 2> paramRefs;
+  for (ConstraintAttr assumption : assumptions) {
+    LIT::forEachConformsToInProposition(
+        assumption.getProposition(), [&](TypeConformsToTraitAttr conformsTo) {
+          TypedAttr typeValue = getCanonicalAttr(conformsTo.getTypeValue());
+          if (ParamDeclRefAttr paramRef = LIT::extractParamDeclRef(typeValue);
+              paramRef && !llvm::is_contained(paramRefs, paramRef))
+            paramRefs.push_back(paramRef);
+        });
+  }
+
+  for (ParamDeclRefAttr paramRef : paramRefs) {
+    auto name = StringAttr::get(
+        scope.getContext(),
+        demangleParameterName(paramRef.getName(), /*forUser=*/true));
+    ArrayRef<ASTDecl *> found = scope.lookup(name);
+    if (found.size() != 1)
+      continue;
+    auto *irDecl = dyn_cast<IRASTDecl>(found.front());
+    if (!irDecl)
+      continue;
+    TypedAttr typeValue = irDecl->getIfIRValue().getIfPValue().get();
+    // Ensure the decl is not an unrelated declaration that shares the same
+    // name.
+    if (LIT::extractParamDeclRef(typeValue) != paramRef)
+      continue;
+    TypedAttr refined = maybeRefineTypeValueWithAssumptions(typeValue, scope);
+    if (refined == typeValue)
+      continue;
+    // Keep the parameter's own location so tooling still points at it.
+    scope.getShared().getDeclResolver().addFullyResolvedDecl(
+        PValue(refined), name, irDecl->getLoc(), &scope);
+  }
 }
 
 /// Parse a "suite" body pushed under a local scope so any vardecls inside of
@@ -662,6 +731,74 @@ static FromImportDecorators parseFromImportDecorators(SharedState &shared,
                                                       LexerCursor startCursor,
                                                       size_t stmtIndent);
 
+static constexpr StringLiteral kAddressSpaceDecorator = "__address_space";
+
+/// Attach an `@__address_space` operand to the 'var' pattern of a statement
+/// declaring a single name: `var x = e`, `var x: T = e` or `var x: T`.
+/// Diagnoses any other statement shape.
+static void attachVarAddressSpace(SharedState &shared, ExprNode *stmt,
+                                  ExprNode *addressSpace) {
+  ExprNode *pattern = stmt;
+  if (auto *assign = dyn_cast<BinOpNode>(pattern);
+      assign && assign->kind == ExprNode::kAssign)
+    pattern = assign->lhs;
+  // A statement-level `var x: T` parses as `(var x): T`.
+  if (auto *typed = dyn_cast<BinOpNode>(pattern);
+      typed && typed->kind == ExprNode::kTypePattern)
+    pattern = typed->lhs;
+
+  auto *varPattern = dyn_cast<UnaryOpNode>(pattern);
+  if (varPattern && varPattern->kind == ExprNode::kVarPat &&
+      isa<DeclRefNode>(varPattern->subExpr)) {
+    varPattern->addressSpace = addressSpace;
+    return;
+  }
+
+  shared.emitError(stmt->getLoc(),
+                   "@__address_space only applies to a 'var' that declares a "
+                   "single name")
+      << stmt->getRange();
+}
+
+/// Re-lex the decorators before a 'var' statement in a function body
+static void parseVarStmtDecorators(SharedState &shared, LexerCursor startCursor,
+                                   size_t stmtIndent, ExprNode *stmt,
+                                   function_ref<void()> rejectUnsupported) {
+  Lexer decorLexer(shared.diags, startCursor);
+  ParserBase decorParser(shared, decorLexer);
+  auto decorators = decorParser.parseDecorators((ssize_t)stmtIndent);
+  ExprNode *addressSpace = nullptr;
+  bool allSupported = true;
+  // Walk in source order so a duplicate is reported where it is written.
+  for (auto [expr, cursor] : llvm::reverse(decorators)) {
+    auto *call = dyn_cast<CallNode>(expr);
+    auto *declRef = dyn_cast<DeclRefNode>(call ? call->callee : expr);
+    if (!declRef || declRef->spelling != kAddressSpaceDecorator) {
+      allSupported = false;
+      continue;
+    }
+    if (!call || call->operands.size() != 1 ||
+        !call->operands.front().isPositional()) {
+      shared.emitError(expr->getLoc(),
+                       "@__address_space takes a single positional "
+                       "'AddressSpace' argument")
+          << expr->getRange();
+      continue;
+    }
+    if (addressSpace) {
+      shared.emitError(expr->getLoc(), "@__address_space is specified more "
+                                       "than once; remove the duplicate")
+          << expr->getRange();
+      continue;
+    }
+    addressSpace = call->operands.front().expr;
+  }
+  if (!allSupported)
+    rejectUnsupported();
+  if (addressSpace)
+    attachVarAddressSpace(shared, stmt, addressSpace);
+}
+
 ParseResult StmtParser::parseStmt(bool onlySimpleStmt, bool &parsedCompound,
                                   size_t stmtIndent) {
   // Generate pretty stack traces if a crash happens in this scope.
@@ -732,13 +869,13 @@ ParseResult StmtParser::parseStmt(bool onlySimpleStmt, bool &parsedCompound,
   // This emits an error message if we parsed a decorator, because this
   // statement doesn't support them.
   bool hadDecorators = (startCursor != getLexer().getCursor());
-  auto rejectDecorator = [&](bool inFunctionBody = false,
-                             bool printToken = true) {
+  auto rejectDecorator = [&, stmtTok = getToken()](bool inFunctionBody = false,
+                                                   bool printToken = true) {
     if (!hadDecorators)
       return;
-    auto diag = emitTokenError();
+    auto diag = emitError(stmtTok.getLoc());
     if (printToken)
-      diag << "'" << getToken().getSpelling() << "' ";
+      diag << "'" << stmtTok.getSpelling() << "' ";
     diag << "statement " << (inFunctionBody ? "in function body " : "")
          << "does not support decorators; remove the decorator";
   };
@@ -868,10 +1005,14 @@ ParseResult StmtParser::parseStmt(bool onlySimpleStmt, bool &parsedCompound,
   // statement.
   ExprNode *expr = nullptr;
   bool isVarStatement = getToken().is(Token::kw_var);
-  rejectDecorator(/*inFunctionBody=*/isVarStatement,
-                  /*printToken=*/isVarStatement);
   if (parseSimpleStmtExprs(expr, stmtIndent))
     return failure();
+  if (isVarStatement && hadDecorators) {
+    parseVarStmtDecorators(shared, startCursor, stmtIndent, expr,
+                           [&] { rejectDecorator(/*inFunctionBody=*/true); });
+  } else {
+    rejectDecorator(/*inFunctionBody=*/false, /*printToken=*/false);
+  }
 
   // We cannot emit general statements unless we're in a function body.
   auto *otherParent = dyn_cast<OtherOpASTDecl>(&getParentDecl());
@@ -1140,8 +1281,10 @@ ParseResult StmtParser::parseComptimeAssertStmtBody(LexerCursor startCursor,
   // not a checked constraint, so it carries no failure message: an assumption
   // is never the subject of a violation diagnostic. The assert's own message
   // lives on the `ParamAssertOp` above and surfaces if the assert fails.
-  curDeclScope->insertKnownAssumptions(
-      {ConstraintAttr::get(deShortCircuitCond, loc, /*message=*/StringAttr())});
+  ConstraintAttr assumption =
+      ConstraintAttr::get(deShortCircuitCond, loc, /*message=*/StringAttr());
+  curDeclScope->insertKnownAssumptions(assumption);
+  shadowRefinedTypeParams(assumption, *curDeclScope);
   return success();
 }
 
@@ -1601,16 +1744,7 @@ ParseResult StmtParser::parseWhileStmt(size_t curIndent) {
 
       IREmitter emitter = getEmitter();
       for (const PatternBoundName &binding : bindings) {
-        DeclRefNode nameNode(binding.name);
-        ExprDest declDest(LValueInitializerType{binding.value.getRValueType()},
-                          EC_VarInit);
-        declDest.setPatternDeclKind(binding.bindingKind);
-        LValue bindingLV = emitter.emitExprLValue(&nameNode, declDest);
-        if (!bindingLV)
-          return success();
-
-        ExprDest storeDest(bindingLV, EC_VarInit);
-        if (!emitter.emitCResult(binding.value, &nameNode, storeDest))
+        if (failed(emitPatternBinding(emitter, binding, binding.value)))
           return success();
       }
 
@@ -1745,16 +1879,20 @@ ParseResult StmtParser::parseMatchStmt(size_t curIndent, bool isComptime) {
     return success();
   }
 
-  // Resolve lazy subjects once before branching into cases. Also borrow
-  // RValues because no individual pattern may consume the shared subject.
-  // Existing LValues already provide stable storage and retain mutability.
-  if (!isComptime && (subject.getIfRValue() || subject.getIfDLValue())) {
-    // TODO: maintain RValueness for as long as we can.
-    BValue subjectBVal =
-        getEmitter().emitBValue({subject, subjectExpr}, EC_MatchSubject);
-    if (!subjectBVal)
+  // Resolve lazy subjects once before branching into cases. We don't want to
+  // call the getter multiple times for each subpattern.
+  if (subject.getIfDLValue()) {
+    subject = getEmitter().emitBValue({subject, subjectExpr}, EC_MatchSubject);
+    if (!subject)
       return failure();
-    subject = subjectBVal;
+  }
+
+  // If the subject is an SRValue, dump it into an MRValue so projections for
+  // borrowed references don't move it away from the original value.
+  if (subject.getIfSRValue()) {
+    subject = getEmitter().emitMRValue({subject, subjectExpr}, EC_MatchSubject);
+    if (!subject)
+      return failure();
   }
 
   // Shared path uniquing across all cases. Command lists are built while
@@ -2095,6 +2233,19 @@ void StmtParser::emitComptimeCases(ArrayRef<MatchCaseEntry> caseEntries,
   }
 }
 
+/// Return whether clustering should be skipped for a leading command.
+static bool shouldSkipClustering(const PatternCommand *command) {
+  if (command->kind != PatternCommand::Kind::Equal)
+    return command->kind != PatternCommand::Kind::EnumTag;
+
+  // Non-literal value patterns (`.float16`, `Self.HOST`, `{}`) are equality
+  // tests with no literal spelling.
+  // Clustering requires a stable sort key, so emit each as its own case.
+  // Preserve case order: -0 and 0 compare equal.
+  const ExprNode *exp = command->expr;
+  return exp->getLiteralSpelling().empty() || exp->kind == ExprNode::kNeg;
+}
+
 /// Determine if some number of the specified cases can be emitted as a cluster
 /// - this is possible when they share a common leading test, and that test can
 /// be expressed as a logical "switch" statement.  This includes tests against
@@ -2106,17 +2257,8 @@ static size_t findClusterSize(ArrayRef<MatchCaseEntry> caseEntries) {
   if (firstCaseCommands.empty())
     return 1;
 
-  // Only support literal equality and enum tag checks in clusters.
   const PatternCommand *firstCommand = firstCaseCommands.front();
-  if (firstCommand->kind != PatternCommand::Kind::Equal &&
-      firstCommand->kind != PatternCommand::Kind::EnumTag)
-    return 1;
-
-  // Non-literal value patterns (`.float16`, `Self.HOST`, `{}`) are equality
-  // tests with no literal spelling. Clustering requires a stable sort key, so
-  // emit each one as its own case instead.
-  if (firstCommand->kind == PatternCommand::Kind::Equal &&
-      firstCommand->expr->getLiteralSpelling().empty())
+  if (shouldSkipClustering(firstCommand))
     return 1;
 
   // Great, now we check to see how big of a cluster we can make.  Absorb as
@@ -2145,7 +2287,8 @@ static size_t findClusterSize(ArrayRef<MatchCaseEntry> caseEntries) {
       break;
     const PatternCommand *nextCommand = currentCase.commandList.front();
     if (nextCommand->kind != firstCommand->kind ||
-        nextCommand->path != firstCommand->path)
+        nextCommand->path != firstCommand->path ||
+        shouldSkipClustering(nextCommand))
       break;
 
     // The cases we find are only exclusive if subsequent matches don't exist.
@@ -2512,22 +2655,69 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
     }
   };
 
-  auto materializeBindings =
-      [&](ArrayRef<PatternBoundName> bindings) -> LogicalResult {
+  // Materialize bindings for a case into VarDecls. If `borrowVarBindings` is
+  // true, borrow the value of "var" bindings before copying them.
+  auto materializeBindings = [&](PatternEmitState &emissionState,
+                                 ArrayRef<PatternBoundName> bindings,
+                                 bool borrowVarBindings) -> LogicalResult {
     IREmitter emitter = getEmitter();
-    for (const PatternBoundName &binding : bindings) {
+    SmallVector<CValue, 4> bindingValues;
+    if (!borrowVarBindings && failed(emissionState.getConsumedBindingValues(
+                                  emitter, bindings, bindingValues)))
+      return failure();
+    for (auto [bindingIndex, binding] : llvm::enumerate(bindings)) {
       DeclRefNode nameNode(binding.name);
-      ExprDest declDest(LValueInitializerType{binding.value.getRValueType()},
-                        EC_VarInit);
-      declDest.setPatternDeclKind(binding.bindingKind);
-      LValue bindingLV = emitter.emitExprLValue(&nameNode, declDest);
-      if (!bindingLV)
-        return failure();
-
-      ExprDest storeDest(bindingLV, EC_VarInit);
-      if (!emitter.emitCResult(binding.value, &nameNode, storeDest))
+      CValue bindingValue =
+          bindingValues.empty() ? binding.value : bindingValues[bindingIndex];
+      if (!borrowVarBindings && binding.bindingKind == PatternDeclKind::kVar &&
+          emissionState.rootSubject.getIfRValue() && binding.path &&
+          bindingValues.empty()) {
+        bindingValue = emissionState.getPathValue(
+            emitter, binding.path, binding.expr, /*consume=*/true);
+        if (!bindingValue)
+          return failure();
+      }
+      // If this is a 'var' binding, but we aren't allowed to consume the
+      // subject value, make sure to promote to a BValue.
+      if (borrowVarBindings && binding.bindingKind == PatternDeclKind::kVar &&
+          bindingValue.getIfRValue()) {
+        BValue bindingBVal = emitter.emitBValue({bindingValue, &nameNode},
+                                                EC_VarInitMatchBinding);
+        if (!bindingBVal)
+          return failure();
+        bindingValue = bindingBVal;
+      }
+      if (failed(emitPatternBinding(emitter, binding, bindingValue)))
         return failure();
     }
+    return success();
+  };
+
+  // Or-patterns materialize aggregate bindings while emitting commands, before
+  // the guarded binding can borrow its value.
+  auto borrowSubjectForGuard =
+      [&](PatternEmitState &caseEmissionState,
+          const MatchCaseEntry &caseEntry) -> LogicalResult {
+    // Nothing to do if there is no guard or the subject is already not an
+    // RValue.
+    if (!caseEntry.guardExpr || !caseEmissionState.rootSubject.getIfRValue())
+      return success();
+    // Or-patterns materialize their shared bindings while emitting commands,
+    // before normal binding materialization has a chance to borrow them.
+    if (!llvm::any_of(caseEntry.commandList, [](const PatternCommand *command) {
+          return command->kind == PatternCommand::Or &&
+                 command->hasVarBinding();
+        }))
+      return success();
+
+    // Otherwise, we need to borrow the subject for the guard.
+    BValue subjectBVal = getEmitter().emitBValue(
+        {caseEmissionState.rootSubject, caseEntry.patternExpr},
+        EC_MatchSubject);
+    if (!subjectBVal)
+      return failure();
+    caseEmissionState.rootSubject = subjectBVal;
+    caseEmissionState.pathValues.clear();
     return success();
   };
 
@@ -2547,7 +2737,9 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
     DebugInfo::DIBuilder::ScopeGuard scopeGuard;
     llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
     pushChildScope(scopeGuard, keepDecl);
-    if (failed(materializeBindings(bindings)))
+    // No need to borrow var bindings, because this will be the only case.
+    if (failed(materializeBindings(emissionState, bindings,
+                                   /*borrowVarBindings=*/false)))
       return;
 
     emitCaseBody(caseEntry, inMatchCase, /*needsScope=*/false);
@@ -2606,6 +2798,8 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
 
     auto &caseEntry = thisCluster.front();
     SmallVector<PatternBoundName> bindings;
+    if (failed(borrowSubjectForGuard(caseEmissionState, caseEntry)))
+      continue;
     if (failed(caseEmissionState.emitCommands(builder, caseEntry.commandList,
                                               bindings)))
       continue;
@@ -2615,11 +2809,12 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
     pushChildScope(scopeGuard, keepDecl);
 
     // Materialize pattern bindings before the guard so guards can refer to
-    // them. Match subjects are borrowed (BValues), so `var` bindings copy and
-    // `ref` bindings borrow — same machinery as `var x = ...` / `ref x = ...`.
+    // them. A guarded `var` binding borrows its value before copying it, so a
+    // failed guard leaves the match subject available to later cases.
     // On failure, treat like a pattern emission error so later cases/statements
     // still parse (recovery), rather than aborting the whole match.
-    if (failed(materializeBindings(bindings)))
+    if (failed(materializeBindings(caseEmissionState, bindings,
+                                   /*borrowVarBindings=*/caseEntry.guardExpr)))
       continue;
 
     // Emit the pattern guard and body of the case. Scope already opened above
@@ -2627,23 +2822,20 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
     emitCaseBody(caseEntry, /*inMatchCase*/ true, /*needsScope=*/false);
   }
 
-  // The match else is fallthrough when the cases are incomplete; when a
-  // concluding case covers every subject value, nothing can reach the else.
+  // Failure advances the enclosing match or falls through at top level.
+  // Exhaustive matches cannot reach the else region.
   builder.setInsertionPointToStart(&matchOp.getElseRegion().front());
   if (matchIsConcluding)
     HLCF::UnreachableOp::create(builder, emissionState.matchLocation);
+  else if (inMatchCase)
+    HLCF::MatchNextOp::create(builder, emissionState.matchLocation);
   else
     HLCF::YieldOp::create(builder, emissionState.matchLocation);
   builder.setInsertionPointAfter(matchOp);
 
-  // If in a nested hlcf.match.case, failure to match is a failure of the case
-  // that encloses us — unless this nested match already concluded.
-  if (inMatchCase) {
-    if (matchIsConcluding)
-      HLCF::UnreachableOp::create(builder, emissionState.matchLocation);
-    else
-      HLCF::MatchNextOp::create(builder, emissionState.matchLocation);
-  }
+  // A successful nested match completes the enclosing case.
+  if (inMatchCase)
+    HLCF::MatchCompleteOp::create(builder, emissionState.matchLocation);
 }
 
 /// for_stmt ::=  "for" target_list "in" starred_list ":" suite
@@ -2958,7 +3150,7 @@ ParseResult StmtParser::parseComptimeFor(size_t curIndent, SMLoc forLoc,
                                           emitter.deferredTypingContext);
     // Must resolved to a function literal. Extract the literal target.
     return sugarCast<FnLiteralTypeGeneratorType>(literal.getType())
-        .getSymbolConstantAttr();
+        .getFuncSymbolAttr();
   };
 
   PValue hasNext = getMutFnWrapper("paramfor_has_next");
@@ -3226,7 +3418,7 @@ ParseResult StmtParser::parseTryStmt(size_t curIndent) {
           // Add an ASTDecl for the error name. TODO: Generalize to an
           // arbitrary pattern.
           auto &vd = cast<VarASTDecl>(getDeclResolver().addFullyResolvedDecl(
-              DeclIRValue(errDecl), errDecl.getNameAttr(), errExpr->getLoc(),
+              errDecl.getOperation(), errDecl.getNameAttr(), errExpr->getLoc(),
               curDeclScope));
           getEmitter().shared.notifyListenerOnVariableDecl(vd,
                                                            errExpr->getLoc());
@@ -3327,19 +3519,20 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
   //     with EXPRESSION as TARGET:
   //       SUITE
   // Into:
-  //     contextMgr = EXPRESSION
+  //     ref/var contextMgr = EXPRESSION
   //     TARGET = contextMgr.__enter__()
+  //     exc = False
   //     try {
   //       SUITE
   //     } except(errorVal : Error) {
-  //       hlcf.if (contextMgr.__exit__(errorVal)) {
-  //         hlcf.yield
+  //       exc = True
+  //       excValue = errorVal^
+  //     } finally {
+  //       if exc {
+  //         if not contextMgr.__exit__(excValue) { raise excValue^ }
   //       } else {
-  //         raise errorVal
+  //         contextMgr.__exit__()
   //       }
-  //       try.yield
-  //     } else {
-  //       contextMgr.__exit__()
   //     }
   // We elide the try and except logic when in a context that doesn't support
   // raising an error (like a non-raising fn).
@@ -3349,13 +3542,36 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
   if (parseExpression(contextExp))
     return failure();
 
-  // Emit the context manager expression into a var with an inferred type.
-  VarDeclOp contextMgrDecl = getEmitter().emitVarDecl(
-      "$CONTEXTMGR", UnresolvedType::get(getContext()),
-      shared.translateLocation(contextExp->getLoc()), VarDeclKind::Synthesized);
-  ExprDest contextMgrDest(contextMgrDecl, EC_WithContextMgr);
-  if (!getEmitter().emitExpr(contextExp, contextMgrDest))
+  // For an RValue we want to create a new variable, otherwise we want to
+  // reuse the original borrowed variable instead of creating new bindings.
+  CValue contextCVal =
+      getEmitter().emitExprCValue(contextExp, EC_WithContextMgr);
+  if (!contextCVal)
     return failure();
+
+  ASTType contextRVType = contextCVal.getRValueType();
+
+  VarDeclOp contextMgrDecl;
+  if (!contextCVal.isMValue() || contextCVal.getIfRValue()) {
+    MRValue owned =
+        getEmitter().emitMRValue({contextCVal, contextExp}, EC_WithContextMgr);
+    if (!owned)
+      return failure();
+
+    contextMgrDecl = owned.getDefiningOp<VarDeclOp>();
+    if (!contextMgrDecl || !contextMgrDecl.isSynthetic()) {
+      contextMgrDecl = getEmitter().emitVarDecl(
+          "$CONTEXTMGR", contextRVType,
+          shared.translateLocation(contextExp->getLoc()),
+          VarDeclKind::Synthesized);
+      ExprDest contextMgrDest(MLValue(contextMgrDecl), EC_WithContextMgr);
+      if (!getEmitter().emitRValue({owned, contextExp}, contextMgrDest))
+        return failure();
+    }
+  }
+
+  AnyValue contextVal = contextMgrDecl ? AnyValue(MLValue(contextMgrDecl))
+                                       : AnyValue(contextCVal);
 
   // Determine if the context manager has an __exit__ method.  If not, that is
   // fine, we silently just don't call it.  This mode of supporting context
@@ -3373,7 +3589,6 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
   // The latter works because of Mojo's strong early-destruction guarantees and
   // lack of frame-objects-capturing-variables problems, but the former is more
   // familiar to Pythonistas.
-  ASTType contextRVType = MLValue(contextMgrDecl).getRValueType();
   bool hasExitMethod =
       shared.typeHasMember(contextRVType, "__exit__", contextExp->getLoc());
 
@@ -3389,12 +3604,6 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
     if (parseExpression(targetExpr, curIndent, Precedence::kVarRefPat))
       return failure();
   }
-
-  // We are about to generate the call to __enter__ but need to decide how to
-  // pass the context expression, either as an LValue referring to the bound
-  // variable, or as a transferred RValue if it takes it owned (enabling some
-  // advanced use cases with unique context managers).
-  AnyValue contextVal = MLValue(contextMgrDecl);
 
   // If there is an explicit target specified, use it.
   ExprDest enterDest(EC_WithContextMgr);
@@ -3414,22 +3623,21 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
   auto enterEmitter = getEmitter();
   if (PValue enterMethod = OverloadSet::lookupAndResolve(
           contextRVType, "__enter__", enterOperands, enterEmitter)) {
-    // If there is no exit method, we can pass the argument as an RValue so the
-    // enter method can consume the value... unless __enter__ takes self 'mut'.
+    // If the with statement owns the context manager and there is no exit
+    // method, we can pass the argument as an RValue so the enter method can
+    // consume the value... unless __enter__ takes self 'mut'.
     auto sig = FnOrFnLiteralTypeGeneratorType::tryGet(enterMethod.getType());
     if (sig.has_value() && !sig->getArgConventions().empty()) {
       auto firstArgConvention = sig->getArgConventions()[0];
-      if (firstArgConvention != ArgConvention::Mut && !hasExitMethod)
-        contextVal = MRValue(contextMgrDecl);
+      assert(firstArgConvention != ArgConvention::OwnedReg &&
+             "not used by the mojo parser");
+      bool ownedSelf = firstArgConvention == ArgConvention::OwnedMem ||
+                       firstArgConvention == ArgConvention::DeinitMem;
 
       // One error that people hit is defining a context manager with both an
       // owned enter method and an exit method.  This will generate a terrible
       // error message in CheckLifetimes, so cut that off here.
-      assert(firstArgConvention != ArgConvention::OwnedReg &&
-             "not used by the mojo parser");
-      if ((firstArgConvention == ArgConvention::OwnedMem ||
-           firstArgConvention == ArgConvention::DeinitMem) &&
-          hasExitMethod) {
+      if (ownedSelf && hasExitMethod) {
         auto diag =
             emitError(contextExp->getLoc(), "context manager of type ")
             << contextRVType
@@ -3440,11 +3648,12 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
         if (ASTDecl *contextDecl = contextRVType.getDecl(shared))
           diag.attachNote(contextDecl->getLoc())
               << contextRVType << " declared here";
-
-        // Make the emission work even if the type isn't copyable.
-        contextVal = MRValue(contextMgrDecl);
       }
-      enterOperands[0].ir = contextVal;
+
+      if (contextMgrDecl &&
+          (ownedSelf ||
+           (firstArgConvention != ArgConvention::Mut && !hasExitMethod)))
+        enterOperands[0].ir = MRValue(contextMgrDecl);
     }
   }
 
@@ -3477,27 +3686,33 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
   builder.createBlock(&tryOp.getTryRegion());
 
   // Check to see if we have to emit a conditional finally because there is an
-  // __exit__ method that accepts an error.  PEP343 states that the general
-  // 'with' statement corresponds to:
+  // __exit__ method that accepts an error.  We emit:
   //
-  //   contextMgr = EXPRESSION
+  //   ref/var contextMgr = EXPRESSION
   //   TARGET = contextMgr.__enter__()
-  //   exc = True
+  //   exc = False
+  //   var excValue: ErrorType
   //   try:
   //     try:
   //       SUITE
   //     except e:
-  //       exc = False
-  //       if not contextMgr.__exit__(e):
-  //         raise e
+  //       exc = True
+  //       excValue = e^
   //   finally:
   //     if exc:
+  //       if not contextMgr.__exit__(excValue):
+  //         raise excValue^
+  //     else:
   //       contextMgr.__exit__()
-  // If the context manager has no __exit__ taking an error, then we know the
-  // exit is unconditional.
+  //
+  // Unlike PEP343, both __exit__ calls are in the finally region so that
+  // __exit__ may take 'var self'.  If the context manager has no __exit__
+  // taking an error, then we know the exit is unconditional.
   Value excVar;
+  VarDeclOp excValueDecl;
   TryOp nestedTryOp;
   VarDeclOp nestedErrDecl;
+  PValue conditionalExit;
   if (inExceptRegion && hasExitMethod) {
     CallOperands exitCallOperands(CallSyntax::kMethodCall, contextExp,
                                   EC_WithExitResult);
@@ -3511,25 +3726,10 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
     exitCallOperands.add({PValue(UnknownAttr::get(wildcardType)), contextExp});
 
     IREmitter exitEmitter = getEmitter();
-    PValue conditionalExit = OverloadSet::lookupAndResolve(
+    conditionalExit = OverloadSet::lookupAndResolve(
         contextRVType, "__exit__", exitCallOperands, exitEmitter);
 
     if (conditionalExit) {
-      // Insert the flag ahead of our try and initialize it to 'True'.
-      OpBuilder::InsertPoint ip = builder.saveInsertionPoint();
-      builder.setInsertionPoint(tryOp);
-
-      auto boolType = SIMDType::getScalarBoolType(builder.getContext());
-      excVar = getEmitter().emitVarDecl("__with_exc__", boolType, loc,
-                                        VarDeclKind::Synthesized);
-      RefStoreOp::create(
-          builder, loc,
-          ParamConstantOp::create(
-              builder, loc,
-              SIMDAttr::getScalarBool(builder.getContext(), true)),
-          excVar);
-      builder.restoreInsertionPoint(ip);
-
       // If the __exit__ method accepts a concrete error type, impose that on
       // the error VarDecl so that throws within the region will conform to it.
       // If it is something generic, then allow the try to resolve it, and the
@@ -3545,6 +3745,26 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
       // to the wildcard type.  Just leave it as Unresolved if so.
       if (!sugarIsa<NameLookupArgWildcardType>(argType))
         errorType = argType;
+
+      // Insert the flag and the caught error stash ahead of our try.
+      OpBuilder::InsertPoint ip = builder.saveInsertionPoint();
+      builder.setInsertionPoint(tryOp);
+
+      auto boolType = SIMDType::getScalarBoolType(builder.getContext());
+      excVar = getEmitter().emitVarDecl("__with_exc__", boolType, loc,
+                                        VarDeclKind::Synthesized);
+
+      auto falseValue = SIMDAttr::getScalarBool(builder.getContext(), false);
+      auto falseParam = ParamConstantOp::create(builder, loc, falseValue);
+      RefStoreOp::create(builder, loc, falseParam, excVar);
+
+      // The finally region is cloned onto every exit of the try, so we must
+      // manually mark the error value initialized/consumed for CheckLifetimes
+      // not to error.
+      excValueDecl = getEmitter().emitVarDecl("__with_exc_value__", errorType,
+                                              loc, VarDeclKind::Synthesized);
+      OwnershipMarkInitializedOp::create(builder, loc, excValueDecl);
+      builder.restoreInsertionPoint(ip);
 
       // Generate the nested try. Stub the 'else' and 'finally' regions.
       nestedErrDecl = getEmitter().emitVarDecl("__inner_error__", errorType,
@@ -3596,6 +3816,9 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
             shared.lookupBuiltinType("Error", getParentDecl(), smLoc))
       errorVarDecl.changeElementType(errorType);
   }
+  if (excValueDecl &&
+      isa<UnresolvedType>(excValueDecl.getType().getElementType()))
+    excValueDecl.changeElementType(nestedErrDecl.getType().getElementType());
 
   // This emits the call to the 'contextMgr.__exit__()' methods on the
   // context managers in the normal path.  If the type has no __exit__ method,
@@ -3606,6 +3829,21 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
   //     SUITE
   //   finally:
   //     lit.ownership.use(TARGET)
+  //
+  // Each __exit__ call is the last use of the context manager on its path.  The
+  // exit method may take any of "ref", "mut", or "var".  If it is "var", we
+  // pass in an RValue for it so it can consume the context manager.
+  auto getExitSelf = [&](PValue exitMethod) -> AnyValue {
+    if (!contextMgrDecl || !exitMethod)
+      return contextVal;
+    auto signature =
+        FnOrFnLiteralTypeGeneratorType::tryGet(exitMethod.getType());
+    if (signature.has_value() && !signature->getArgConventions().empty() &&
+        signature->getArgConventions()[0] != ArgConvention::Mut)
+      return MRValue(contextMgrDecl);
+    return contextVal;
+  };
+
   auto emitNormalExitLogic = [&]() {
     // If the target value has no __exit__ method, we need it to be
     // live all the way across the suite, so add an extra use so it isn't
@@ -3620,31 +3858,17 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
       return;
     }
 
-    // The normal exit logic could be the last use of the context manager.  The
-    // exit method may take any of "ref", "mut", or "var".  If it is "var", we
-    // pass in an RValue for it so it can consume the context manager.
-    AnyValue contextVal = MLValue(contextMgrDecl);
     auto exitEmitter = getEmitter();
     CallOperands operands(CallSyntax::kMethodCall, contextExp,
                           EC_WithExitResult);
     operands.addSelf({contextVal, contextExp});
-    if (PValue exitMethod = OverloadSet::lookupAndResolve(
-            contextRVType, "__exit__", operands, exitEmitter)) {
-      // Pass the argument as an RValue so the exit method can consume the
-      // value... unless it takes self 'mut'.
-      auto signature =
-          FnOrFnLiteralTypeGeneratorType::tryGet(exitMethod.getType());
-      if (signature.has_value() && !signature->getArgConventions().empty())
-        if (signature->getArgConventions()[0] != ArgConvention::Mut) {
-          contextVal = MRValue(contextMgrDecl);
-        }
-    }
+    AnyValue exitSelf = getExitSelf(OverloadSet::lookupAndResolve(
+        contextRVType, "__exit__", operands, exitEmitter));
 
     // Ok, emit the call the __exit__.
     (void)getEmitter().emitNamedMethodCall(
-        "__exit__",
-        CallOperands(CallSyntax::kMethodCall, contextExp, EC_WithExitResult,
-                     {{contextVal, contextExp}}));
+        "__exit__", CallOperands(CallSyntax::kMethodCall, contextExp,
+                                 EC_WithExitResult, {{exitSelf, contextExp}}));
   };
 
   // If the body of this try can throw, then the "except" block in it needs to
@@ -3681,7 +3905,7 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
 
   // If we're in a non-raising region (or have no __exit__ method), then we have
   // a simple pattern to emit:
-  //   contextMgr = EXPRESSION
+  //   ref/var contextMgr = EXPRESSION
   //   TARGET = contextMgr.__enter__()
   //   try:
   //     SUITE
@@ -3696,33 +3920,42 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
   }
 
   // Handle the case when we have a nested try due to an __exit__ method that
-  // takes an error.
+  // takes an error.  Its except region only records the error, the __exit__
+  // calls happen in the finally region:
+  //  except(%__inner_error__ : Error) {
+  //    __with_exc__ = True
+  //    __with_exc_value__ = %__inner_error__^
+  //  }
   if (nestedTryOp) {
-    // Set up the except region for the nested try.  Pseudo code:
-    //  except(%__inner_error__ : Error) {
-    //    %stop_rethrow = contextMgr.__exit__(%__inner_error__);
-    //    hlcf.if %stop_rethrow {
-    //      hlcf.yield
-    //    } else {
-    //      raise %inner_error
-    //    }
     builder.createBlock(&nestedTryOp.getExceptRegion());
 
-    // Set the flag to 'False'.
     RefStoreOp::create(
         builder, loc,
         ParamConstantOp::create(
-            builder, loc, SIMDAttr::getScalarBool(builder.getContext(), false)),
+            builder, loc, SIMDAttr::getScalarBool(builder.getContext(), true)),
         excVar);
 
-    // Pass the error value to the __exit__ method.
+    // Drop the placeholder initialization before moving the real error in.
+    OwnershipMarkConsumedOp::create(builder, loc, excValueDecl);
+    ExprDest stashDest(MLValue(excValueDecl), EC_RaiseValue);
+    getEmitter().emitResult(MRValue(nestedErrDecl), contextExp, stashDest);
+    TryYieldOp::create(builder, loc);
+  }
+
+  // Now that we have seen the body of the try, we can have inferred the thrown
+  // type, so we can emit the rethrow logic in except {}
+  emitExceptBody();
+
+  // Emit the call to __exit__ that takes the stashed error, re-raising the
+  // error if it returns false.
+  auto emitErrorExitLogic = [&]() {
     // TODO: this isn't using the same convention that Python does.  We support
     // overloading though and this is going to be way better for anything real
     // that wants to implement this. We can support both styles when we need to.
     CallOperands exitOperandList(CallSyntax::kMethodCall, contextExp,
                                  EC_WithExitResult,
-                                 {{MLValue(contextMgrDecl), contextExp},
-                                  {MBValue(nestedErrDecl), contextExp}});
+                                 {{getExitSelf(conditionalExit), contextExp},
+                                  {MBValue(excValueDecl), contextExp}});
     auto emitter = getEmitter();
     CValue exitResult =
         emitter.emitNamedMethodCall("__exit__", std::move(exitOperandList));
@@ -3730,10 +3963,10 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
         emitter.emitScalarBool({exitResult, contextExp}, EC_WithExitResult);
     SRValue exitI1Val =
         emitter.emitSRValue({exitI1RVal, contextExp}, EC_WithExitResult);
+    // On failure a diagnostic was emitted; keep the IR well formed.
     if (!exitI1Val)
-      // Fail, but non-fatal so return success to keep parsing.
-      return success();
-    // If __exit__ returns false, then re-raise the error.
+      return;
+
     HLCF::IfOp stopRethrowIf = HLCF::IfOp::create(
         *emitter.builder, loc, TypeRange{}, exitI1Val,
         [&]() -> LogicalResult {
@@ -3745,25 +3978,21 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
           // On false, we re-raise the error. Sync the statement builder so
           // getEmitter() emits into this else region.
           builder = *emitter.builder;
-          ExprDest dest(MLValue(errDecl), EC_RaiseValue);
+          MLValue raiseSlot = getEmitter().findNearestErrorSlot();
+          ExprDest dest(raiseSlot, EC_RaiseValue);
           // If the error type is unresolved, resolve it to whatever we
           // propagate.
-          if (isa<UnresolvedType>(errDecl.getType().getElementType()))
-            dest = ExprDest(errDecl, EC_RaiseValue);
-          getEmitter().emitResult(MRValue(nestedErrDecl), contextExp, dest);
+          if (isa<UnresolvedType>(raiseSlot.getRValueType()))
+            dest = ExprDest(cast<VarDeclOp>(raiseSlot.getDefiningOp()),
+                            EC_RaiseValue);
+          getEmitter().emitResult(MRValue(excValueDecl), contextExp, dest);
           LIT::RaiseOp::create(builder, loc);
           HLCF::YieldOp::create(builder, loc);
           return success();
         });
-    if (!stopRethrowIf)
-      return success();
-    builder.setInsertionPointAfter(stopRethrowIf);
-    TryYieldOp::create(builder, loc);
-  }
-
-  // Now that we have seen the body of the try, we can have inferred the thrown
-  // type, so we can emit the rethrow logic in except {}
-  emitExceptBody();
+    if (stopRethrowIf)
+      builder.setInsertionPointAfter(stopRethrowIf);
+  };
 
   // Emit the conditional call to __exit__.
   builder.createBlock(&tryOp.getFinallyRegion());
@@ -3773,20 +4002,22 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
       return success();
     }
 
-    // Only call the no-error __exit__ when the suite completed without an
-    // exception (exc flag still true).
     Value excFlag = RefLoadOp::create(builder, loc, excVar);
     auto emitter = getEmitter();
     HLCF::IfOp excIf = HLCF::IfOp::create(
         *emitter.builder, loc, TypeRange{}, excFlag,
         [&]() -> LogicalResult {
           builder = *emitter.builder;
-          emitNormalExitLogic();
+          emitErrorExitLogic();
           HLCF::YieldOp::create(builder, loc);
           return success();
         },
         [&]() -> LogicalResult {
-          HLCF::YieldOp::create(*emitter.builder, loc);
+          builder = *emitter.builder;
+          // No error was stashed on this path, drop the placeholder.
+          OwnershipMarkConsumedOp::create(builder, loc, excValueDecl);
+          emitNormalExitLogic();
+          HLCF::YieldOp::create(builder, loc);
           return success();
         });
     if (!excIf)
@@ -3930,6 +4161,7 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
           return failure();
       }
       curDeclScope->insertKnownAssumptions(assumptions);
+      shadowRefinedTypeParams(assumptions, *curDeclScope);
       return parseSuite(curIndent);
     };
 
@@ -3976,19 +4208,25 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
       arms, [](const ArmEntry &arm) { return arm.patternExpr != nullptr; });
   if (hasPatternCondition) {
     auto materializeBindings =
-        [&](ArrayRef<PatternBoundName> bindings) -> LogicalResult {
+        [&](PatternEmitState &emissionState,
+            ArrayRef<PatternBoundName> bindings) -> LogicalResult {
       IREmitter emitter = getEmitter();
-      for (const PatternBoundName &binding : bindings) {
-        DeclRefNode nameNode(binding.name);
-        ExprDest declDest(LValueInitializerType{binding.value.getRValueType()},
-                          EC_VarInit);
-        declDest.setPatternDeclKind(binding.bindingKind);
-        LValue bindingLV = emitter.emitExprLValue(&nameNode, declDest);
-        if (!bindingLV)
-          return failure();
-
-        ExprDest storeDest(bindingLV, EC_VarInit);
-        if (!emitter.emitCResult(binding.value, &nameNode, storeDest))
+      SmallVector<CValue, 4> bindingValues;
+      if (failed(emissionState.getConsumedBindingValues(emitter, bindings,
+                                                        bindingValues)))
+        return failure();
+      for (auto [bindingIndex, binding] : llvm::enumerate(bindings)) {
+        CValue bindingValue =
+            bindingValues.empty() ? binding.value : bindingValues[bindingIndex];
+        if (binding.bindingKind == PatternDeclKind::kVar &&
+            emissionState.rootSubject.getIfRValue() && binding.path &&
+            bindingValues.empty()) {
+          bindingValue = emissionState.getPathValue(
+              emitter, binding.path, binding.expr, /*consume=*/true);
+          if (!bindingValue)
+            return failure();
+        }
+        if (failed(emitPatternBinding(emitter, binding, bindingValue)))
           return failure();
       }
       return success();
@@ -4050,12 +4288,19 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
           getEmitter().emitExprCValue(arm.condExpr, EC_MatchSubject);
       if (!subject)
         return failure();
-      if (subject.getIfRValue() || subject.getIfDLValue()) {
+      if (subject.getIfDLValue()) {
         BValue subjectBValue =
             getEmitter().emitBValue({subject, arm.condExpr}, EC_MatchSubject);
         if (!subjectBValue)
           return failure();
         subject = subjectBValue;
+      }
+      if (subject.getIfSRValue()) {
+        MRValue subjectMRValue =
+            getEmitter().emitMRValue({subject, arm.condExpr}, EC_MatchSubject);
+        if (!subjectMRValue)
+          return failure();
+        subject = subjectMRValue;
       }
 
       PatternMatchBuilder matchBuilder(*curDeclScope, EC_Type);
@@ -4083,7 +4328,8 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
         DebugInfo::DIBuilder::ScopeGuard scopeGuard;
         llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
         pushChildScope(scopeGuard, keepDecl);
-        if (failed(materializeBindings(bindings)) || failed(emitBody(arm)))
+        if (failed(materializeBindings(emissionState, bindings)) ||
+            failed(emitBody(arm)))
           return failure();
       }
       HLCF::MatchCompleteOp::create(builder, arm.keywordLoc);
@@ -4246,8 +4492,7 @@ ParseResult StmtParser::checkImportScope(SMLoc kwLoc) {
   // HLCF::ComptimeForOp) are transparent — we continue walking through them.
   // Any other op in between (HLCF::IfOp, LIT::LoopOp, etc.) is runtime control
   // flow and the import is rejected.
-  if (auto *defDecl = dyn_cast<DefASTDecl>(&getParentDecl());
-      defDecl && defDecl->getOp()) {
+  if (isa<DefASTDecl>(getParentDecl())) {
     Block *block = builder.getInsertionBlock();
     while (block) {
       Operation *op = block->getParentOp();
@@ -4528,7 +4773,7 @@ static void buildImportChain(ParserBase &p, ASTDecl &dest, OpBuilder builder,
 
     // Descend so the next segment is gated as a child of this node.
     scope = node;
-    builder = scope->getDeclEndBuilder();
+    builder = cast<ImportASTDecl>(scope)->getDeclEndBuilder();
   }
 
   p.shared.notifyListenerOnModuleImport(*scope, modulePath,
@@ -4580,7 +4825,7 @@ ParseResult StmtParser::parseImportStmt() {
     // missing module is reported eagerly (this locates the module file; it does
     // not parse its body). This one call records the dep edges for both
     // binding forms below.
-    ASTDecl &module = shared.importModule(
+    ModuleASTDecl &module = shared.importModule(
         modulePath, /*currentPackage=*/nullptr, importLoc, curDeclScope);
 
     if (!boundModuleName.has_value()) {
@@ -4628,7 +4873,8 @@ StmtParser::parseImportModuleName(SharedState::ImportPath &parsedName,
 
     // Otherwise, this is importing from within a package.
     shared.notifyListenerOnImport(loc, [&]() -> ASTDecl & {
-      auto curOp = curDeclScope->getIfOperation()->getParentOfType<PackageOp>();
+      auto *packageDecl = curDeclScope->getNearestDeclOfType<PackageASTDecl>();
+      PackageOp curOp = packageDecl ? packageDecl->getOp() : nullptr;
       return shared.importModule(parsedName, curOp, loc);
     });
   };
@@ -4814,7 +5060,7 @@ ParseResult StmtParser::parseDefFnStmt(LexerCursor startCursor,
 
   // If this is a nested function, parse its body right now so captures can be
   // resolved correctly.
-  if (curDeclScope->getNearestDeclOfType<FnOp>())
+  if (curDeclScope->getNearestDeclOfType<DefASTDecl>())
     (void)getDeclResolver().resolveBody(funcDecl, loc);
   return success();
 }
@@ -4953,10 +5199,9 @@ ParseResult StmtParser::parseVarStmt(LexerCursor startCursor,
   // If the declaration is in a function body, we delay adding it until after
   // resolving the RHS, so that the RHS can reference any identifiers that the
   // decl is shadowing.
-  ASTDecl &decl = getDeclResolver().createUnlistedDecl(
-      declOp, smLoc, curDeclScope, startCursor, getLexer().getCursor(),
-      stmtIndent);
-  getDeclResolver().attachDeclToParentNameTable(&decl, name);
+  ASTDecl &decl =
+      getDeclResolver().addDecl(declOp, smLoc, name, curDeclScope, startCursor,
+                                getLexer().getCursor(), stmtIndent);
 
   auto *varDecl = dyn_cast<VarASTDecl>(&decl);
   if (!varDecl) {
@@ -4982,7 +5227,7 @@ ParseResult StmtParser::parseVarStmt(LexerCursor startCursor,
     ExprNode *typeExpr = nullptr;
     if (parseExpression(typeExpr, stmtIndent))
       return declParseError();
-    parsedType = emitter.emitExprType(typeExpr);
+    parsedType = emitter.emitExprType(typeExpr, TypeStrictness::kConcrete);
     if (!parsedType)
       return declParseError();
   }
@@ -5239,9 +5484,9 @@ ParseResult StmtParser::parseEnumCaseStmt(size_t stmtIndent) {
   // The decl is unlisted: a case is not itself a member but is used to
   // generate the member of its name (a `comptime` value or a static
   // constructor), which is the one that name lookup finds.
-  (void)getDeclResolver().createUnlistedDecl(
-      caseOp.getOperation(), nameLoc, curDeclScope, caseCursor,
-      getLexer().getCursor(), stmtIndent);
+  (void)getDeclResolver().addDecl(caseOp.getOperation(), nameLoc, StringAttr(),
+                                  curDeclScope, caseCursor,
+                                  getLexer().getCursor(), stmtIndent);
   // A case op is not an `ASTDeclInterface`, so set its doc string here.
   StringRef docString;
   parseDocString(docString);
@@ -5397,7 +5642,8 @@ ParseResult StmtParser::parseMLIRRegionStmt(LexerCursor startCursor,
           parseToken(Token::colon, "expected ':' after region argument") ||
           parseExpression(typeExpr))
         return failure();
-      ASTType type = getEmitter().emitExprType(typeExpr);
+      ASTType type =
+          getEmitter().emitExprType(typeExpr, TypeStrictness::kConcrete);
       if (!type)
         return failure();
       argTypes.push_back(type);
@@ -5564,7 +5810,7 @@ static AnyValue emitComprehension(const ComprehensionNode *node, ExprDest &dest,
                                 : ArrayRef<Operand>(subscriptOperand[0]),
                             loc);
     return stmtEmitter.getParamEmitter(EC_CollectionCompElt)
-        .emitExprType(&subscript);
+        .emitExprType(&subscript, TypeStrictness::kConcrete);
   };
 
   // Dummy node with the correct location.

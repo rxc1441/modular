@@ -59,6 +59,12 @@ def _remainder_tiny[
     return remainder(x, SIMD[dtype, width](_subnormal_input[dtype](2)))
 
 
+def _pow_self[
+    dtype: DType, width: SIMDLength, //
+](x: SIMD[dtype, width]) -> SIMD[dtype, width] where dtype.is_floating_point():
+    return x**x
+
+
 def _scalb_double[
     dtype: DType, width: SIMDLength, //
 ](x: SIMD[dtype, width]) -> SIMD[dtype, width] where dtype.is_floating_point():
@@ -66,9 +72,9 @@ def _scalb_double[
 
 
 def _kernel[
-    func: _UnaryFn, input: _InputFn, dtype: DType
+    func: _UnaryFn, input: _InputFn, dtype: DType, output_origin: MutOrigin
 ](
-    output: MutPointer[Scalar[dtype], MutAnyOrigin]
+    output: MutPointer[Scalar[dtype], output_origin]
 ) where dtype.is_floating_point():
     output[thread_idx.x] = func(input[dtype](thread_idx.x))
 
@@ -77,7 +83,7 @@ def _check[
     func: _UnaryFn, name: StaticString, dtype: DType, input: _InputFn
 ](ctx: DeviceContext) raises where dtype.is_floating_point():
     var out_device = ctx.enqueue_create_buffer[dtype](_N)
-    ctx.enqueue_function[_kernel[func, input, dtype]](
+    ctx.enqueue_function[_kernel[func, input, dtype, origin_of(out_device)]](
         out_device, grid_dim=1, block_dim=_N
     )
     with out_device.map_to_host() as out_host:
@@ -100,9 +106,9 @@ def _check_all[
 
 
 def _comptime_kernel[
-    func: _UnaryFn, dtype: DType
+    func: _UnaryFn, dtype: DType, output_origin: MutOrigin
 ](
-    output: MutPointer[Scalar[dtype], MutAnyOrigin]
+    output: MutPointer[Scalar[dtype], output_origin]
 ) where dtype.is_floating_point():
     # The compile-time interpreter evaluates `func`, and it cannot run the
     # `air.*` intrinsics that the Metal hooks lower to.
@@ -114,7 +120,7 @@ def _check_comptime[
     func: _UnaryFn, name: StaticString, dtype: DType
 ](ctx: DeviceContext) raises where dtype.is_floating_point():
     var out_device = ctx.enqueue_create_buffer[dtype](1)
-    ctx.enqueue_function[_comptime_kernel[func, dtype]](
+    ctx.enqueue_function[_comptime_kernel[func, dtype, origin_of(out_device)]](
         out_device, grid_dim=1, block_dim=1
     )
     with out_device.map_to_host() as out_host:
@@ -137,18 +143,18 @@ def _check_comptime_all[
 
 def main() raises:
     with DeviceContext() as ctx:
-        # TODO(MSTDL-3288): Use `_check_comptime_all` for `sqrt` and `rsqrt`
-        # once the interpreter can evaluate them for 16-bit floats.
-        _check_comptime[sqrt, "sqrt", .float32](ctx)
-        _check_comptime[rsqrt, "rsqrt", .float32](ctx)
+        _check_comptime_all[sqrt, "sqrt"](ctx)
+        _check_comptime_all[rsqrt, "rsqrt"](ctx)
         _check_comptime_all[exp2, "exp2"](ctx)
         _check_comptime_all[sin, "sin"](ctx)
         _check_comptime_all[cos, "cos"](ctx)
+        _check_comptime_all[_pow_self, "pow"](ctx)
         _check_all[sqrt, "sqrt"](ctx)
         _check_all[rsqrt, "rsqrt"](ctx)
         _check_all[exp2, "exp2"](ctx)
         _check_all[sin, "sin"](ctx)
         _check_all[cos, "cos"](ctx)
+        _check_all[_pow_self, "pow"](ctx)
         _check_all[log, "log", _subnormal_input](ctx)
         _check_all[j1, "j1", _subnormal_input](ctx)
         _check_all[_hypot_self, "hypot", _subnormal_input](ctx)

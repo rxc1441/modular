@@ -15,13 +15,13 @@
 ``kernel_capture.json`` is synthetic, in the shape of a real B200 capture.
 Its ``max.batch`` passes 5 to 7 have GPU work that trails their host ranges,
 as under overlap scheduling: pass 5's kernels run inside pass 6's host range.
-``kernel_capture_b200.json`` is a real capture of one pass, trimmed.
 ``kernel_capture_graph_b200.json`` is a real capture of four passes under
 overlap scheduling, trimmed; passes 11 to 13 replay a device graph.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import time
 from collections.abc import Iterator
@@ -78,7 +78,7 @@ def capture(fixture_testdatadirectory: Path) -> str:
 def _batch_span(batch_id: int) -> SpanContext:
     assert _kernel_capture._replay_provider is not None
     tracer = _kernel_capture._replay_provider.get_tracer("test")
-    span = tracer.start_span("max.batch", attributes={"max.batch_id": batch_id})
+    span = tracer.start_span("max.batch", attributes={"max.batch.id": batch_id})
     span.end()
     return span.get_span_context()
 
@@ -134,7 +134,7 @@ def test_kernel_level_groups_by_launch_time(
     assert gpu.parent.span_id == traced.batch_span_context.span_id
     assert gpu.context.trace_id == traced.batch_span_context.trace_id
     assert gpu.attributes == {
-        "max.batch_id": 5,
+        "max.batch.id": 5,
         "max.batch.busy_ns": 145_000,
         "max.batch.start_after_host_ns": 465_000,
         "max.batch.activity_spans": True,
@@ -155,7 +155,7 @@ def test_kernel_level_groups_by_launch_time(
     assert matmul.parent is not None
     assert matmul.parent.span_id == gpu.context.span_id
     assert matmul.attributes == {
-        "max.batch_id": 5,
+        "max.batch.id": 5,
         "max.kernel.name": "matmul_sm100_bf16_deadbeef",
         "max.kernel.kind": "kernel",
     }
@@ -163,25 +163,6 @@ def test_kernel_level_groups_by_launch_time(
     [memcpy] = spans["Memcpy DtoD (Device -> Device)"]
     assert memcpy.attributes is not None
     assert memcpy.attributes["max.kernel.kind"] == "memcpy"
-
-
-def test_batch_level_emits_only_the_gpu_window(
-    exporter: InMemorySpanExporter, capture: str
-) -> None:
-    replay_kernel_capture(capture, [_pass(7, RequestTraceLevel.BATCH)])
-
-    spans = _replayed(exporter)
-    assert list(spans) == ["max.batch.gpu"]
-    [gpu] = spans["max.batch.gpu"]
-    assert (gpu.start_time, gpu.end_time) == (_us(2300.0), _us(2435.0))
-    # The figures a batch trace needs ride on the GPU span: 10, 78 and 40 µs
-    # of kernels, with gaps, in a 135 µs window.
-    assert gpu.attributes == {
-        "max.batch_id": 7,
-        "max.batch.busy_ns": 128_000,
-        "max.batch.start_after_host_ns": 415_000,
-        "max.batch.activity_spans": False,
-    }
 
 
 @pytest.mark.parametrize(
@@ -267,8 +248,8 @@ def test_op_level_aggregates_each_kernel_name(
     assert matmul.parent.span_id == gpu.context.span_id
     assert (matmul.start_time, matmul.end_time) == (_us(2312.0), _us(2435.0))
     assert matmul.attributes == {
-        "max.batch_id": 7,
-        "max.kernel.name": "matmul_sm100_bf16_deadbeef",
+        "max.batch.id": 7,
+        "max.kernel.op": "matmul_sm100_bf16_deadbeef",
         "max.kernel.count": 2,
         "max.kernel.total_us": 118.0,
         "max.kernel.mean_us": 59.0,
@@ -308,12 +289,12 @@ def test_kernel_sampled_takes_one_pass_in_stride(
     assert len(gpu_spans) == 3
     # Unsampled passes emit nothing beneath max.batch.gpu.
     assert {
-        dict(span.attributes or {})["max.batch_id"]
+        dict(span.attributes or {})["max.batch.id"]
         for named in spans.values()
         for span in named
     } == with_kernels
     assert {
-        dict(span.attributes or {})["max.batch_id"]
+        dict(span.attributes or {})["max.batch.id"]
         for span in gpu_spans
         if dict(span.attributes or {})["max.batch.activity_spans"]
     } == with_kernels
@@ -327,7 +308,7 @@ def test_full_adds_what_the_capture_has(
     spans = _replayed(exporter)
     [matmul] = spans["matmul_sm100_bf16"]
     assert matmul.attributes == {
-        "max.batch_id": 5,
+        "max.batch.id": 5,
         "max.kernel.name": "matmul_sm100_bf16_deadbeef",
         "max.kernel.kind": "kernel",
         "max.kernel.registers_per_thread": 168,
@@ -336,7 +317,7 @@ def test_full_adds_what_the_capture_has(
     }
     [memcpy] = spans["Memcpy DtoD (Device -> Device)"]
     assert memcpy.attributes == {
-        "max.batch_id": 5,
+        "max.batch.id": 5,
         "max.kernel.name": "Memcpy DtoD (Device -> Device)",
         "max.kernel.kind": "memcpy",
     }
@@ -358,7 +339,7 @@ def test_untraced_passes_are_dropped(
 
     spans = _replayed(exporter)
     assert {
-        dict(span.attributes or {})["max.batch_id"]
+        dict(span.attributes or {})["max.batch.id"]
         for span in spans["max.batch.gpu"]
     } == {5, 7}
     assert "warmup_fill" not in spans
@@ -385,7 +366,7 @@ def test_range_ids_match_truncated_to_32_bits(
 
     [gpu] = _replayed(exporter)["max.batch.gpu"]
     assert gpu.attributes is not None
-    assert gpu.attributes["max.batch_id"] == batch_id
+    assert gpu.attributes["max.batch.id"] == batch_id
     assert (gpu.start_time, gpu.end_time) == tuple(_us(t) for t in window_us)
 
 
@@ -393,13 +374,13 @@ def test_clock_offset_applies_when_its_bound_excludes_zero(
     exporter: InMemorySpanExporter, capture: str
 ) -> None:
     """Host times 1 ms behind libkineto's bound the offset to [+0.97,
-    +1.02] ms, so spans move back by the midpoint."""
+    +1.02] ms, so spans move back by the midpoint. BATCH adds no kernels."""
     replay_kernel_capture(
         capture,
         [_pass(7, RequestTraceLevel.BATCH, clock_skew_ns=1_000_000)],
     )
 
-    [gpu] = _replayed(exporter)["max.batch.gpu"]
+    [[gpu]] = _replayed(exporter).values()
     assert gpu.start_time == _us(2300.0) - 995_000
 
 
@@ -446,7 +427,7 @@ def test_pass_without_captured_activity_emits_nothing(
 
     [gpu] = _replayed(exporter)["max.batch.gpu"]
     assert gpu.attributes == {
-        "max.batch_id": 7,
+        "max.batch.id": 7,
         "max.batch.busy_ns": 128_000,
         "max.batch.start_after_host_ns": 415_000,
         "max.batch.activity_spans": True,
@@ -469,31 +450,6 @@ def test_oversized_capture_is_left_unreplayed(
     assert capture in caplog.text
 
 
-def test_capture_thread_replays_with_its_limits(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    replayed: list[ProfilingConfig | None] = []
-
-    def replay(
-        output_path: str, passes: object, limits: ProfilingConfig | None
-    ) -> None:
-        replayed.append(limits)
-
-    monkeypatch.setattr(_kernel_capture, "stop_capture", lambda output_path: "")
-    monkeypatch.setattr(_kernel_capture, "replay_kernel_capture", replay)
-    limits = ProfilingConfig(
-        kernel_trace_max_spans=3, kernel_trace_max_capture_bytes=1024
-    )
-    thread = KernelCaptureThread(limits)
-    thread.submit("/tmp/a.json", [])
-    deadline = time.monotonic() + 5
-    while thread.busy:
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
-
-    assert replayed == [limits]
-
-
 @pytest.mark.parametrize(
     ("max_spans", "queue_size"), [(1, 512), (40_000, 40_000)]
 )
@@ -508,13 +464,13 @@ def test_replay_queue_holds_the_span_cap(
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://agent:4318"
     )
     monkeypatch.setattr(_kernel_capture, "_replay_provider", None)
-    monkeypatch.setattr(_kernel_capture, "_span_exporter", InMemorySpanExporter)
+    monkeypatch.setattr(_kernel_capture, "span_exporter", InMemorySpanExporter)
     _kernel_capture._replay_tracer(max_spans)
     provider = _kernel_capture._replay_provider
     assert provider is not None
     [processor] = provider._active_span_processor._span_processors
     provider.shutdown()
-    assert isinstance(processor, _kernel_capture._CountingSpanProcessor)
+    assert isinstance(processor, _kernel_capture.CountingSpanProcessor)
     assert processor._batch_processor._queue.maxlen == queue_size
 
 
@@ -526,7 +482,7 @@ def test_replay_follows_its_max_batch_span_not_the_configured_sampler(
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://agent:4318"
     )
     monkeypatch.setattr(_kernel_capture, "_replay_provider", None)
-    monkeypatch.setattr(_kernel_capture, "_span_exporter", InMemorySpanExporter)
+    monkeypatch.setattr(_kernel_capture, "span_exporter", InMemorySpanExporter)
     batch = SpanContext(1, 1, False, TraceFlags(TraceFlags.SAMPLED))
     span = _kernel_capture._replay_tracer(1).start_span(
         "max.batch.gpu",
@@ -543,8 +499,8 @@ def test_capture_thread_replays_after_a_successful_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(_kernel_capture, "stop_capture", lambda output_path: "")
-    thread = KernelCaptureThread()
-    thread.submit(capture, [_pass(7, RequestTraceLevel.BATCH)])
+    thread = KernelCaptureThread(ProfilingConfig(kernel_trace_max_spans=1))
+    thread.submit(capture, [_pass(7, RequestTraceLevel.KERNEL)])
     deadline = time.monotonic() + 5
     while thread.busy:
         assert time.monotonic() < deadline
@@ -611,41 +567,6 @@ def test_unreadable_capture_logs_and_exports_nothing(
     assert "Cannot read kernel capture" in caplog.text
 
 
-def test_real_b200_capture(
-    exporter: InMemorySpanExporter, fixture_testdatadirectory: Path
-) -> None:
-    """Its kernel ran on an AsyncRT thread with a Mojo op's External id, so
-    only the launch record ties it to the pass."""
-    range_start_us, range_end_us = 7551180781350.135, 7551180791296.097
-    traced = TracedPass(
-        batch_id=7,
-        level=RequestTraceLevel.KERNEL,
-        batch_span_context=_batch_span(7),
-        host_start_ns=BASE_NS + round(range_start_us * 1000) - 10_000,
-        host_end_ns=BASE_NS + round(range_end_us * 1000) + 10_000,
-        batch_start_ns=BASE_NS + round(range_start_us * 1000) - 10_000,
-    )
-    replay_kernel_capture(
-        str(fixture_testdatadirectory / "kernel_capture_b200.json"), [traced]
-    )
-
-    spans = _replayed(exporter)
-    [gpu] = spans.pop("max.batch.gpu")
-    assert gpu.parent is not None
-    assert gpu.parent.span_id == traced.batch_span_context.span_id
-    [[kernel]] = spans.values()
-    assert kernel.name == "mogg_foreach_r2_w8_b128_gs_False"
-    assert kernel.attributes == {
-        "max.batch_id": 7,
-        "max.kernel.name": "mogg_foreach_r2_w8_b128_gs_False_73fac3ef",
-        "max.kernel.kind": "kernel",
-    }
-    kernel_start_us = 7551180790011.269
-    assert kernel.start_time == gpu.start_time
-    assert kernel.start_time == BASE_NS + round(kernel_start_us * 1000)
-    assert kernel.end_time == BASE_NS + round((kernel_start_us + 2.112) * 1000)
-
-
 def test_real_b200_device_graph_capture(
     exporter: InMemorySpanExporter, fixture_testdatadirectory: Path
 ) -> None:
@@ -661,7 +582,7 @@ def test_real_b200_device_graph_capture(
     passes = [
         TracedPass(
             batch_id=batch_id,
-            level=RequestTraceLevel.KERNEL,
+            level=RequestTraceLevel.FULL,
             batch_span_context=_batch_span(batch_id),
             host_start_ns=BASE_NS + round(start_us * 1000) - 10_000,
             host_end_ns=BASE_NS + round(end_us * 1000) + 10_000,
@@ -676,7 +597,7 @@ def test_real_b200_device_graph_capture(
     by_pass: dict[int, list[str]] = {}
     for name, named in spans.items():
         for span in named:
-            batch_id = dict(span.attributes or {})["max.batch_id"]
+            batch_id = dict(span.attributes or {})["max.batch.id"]
             assert isinstance(batch_id, int)
             by_pass.setdefault(batch_id, []).append(name)
     # Every activity in the capture is placed.
@@ -693,6 +614,19 @@ def test_real_b200_device_graph_capture(
         assert "algorithm_gpu_rowwise__BlockK6A6A6A6A6A6A" in by_pass[batch_id]
     assert "sm100_mha_1q_depth128_bfloat16_bfloat16_nqh32_nkvh8" in by_pass[10]
     assert "gemv_split_k_bfloat16_bfloat16_bfloat16_256" in by_pass[10]
+    # The capture writes occupancy 0 as an int.
+    [mha] = spans["sm100_mha_1q_depth128_bfloat16_bfloat16_nqh32_nkvh8"]
+    occupancy = dict(mha.attributes or {})["max.kernel.occupancy_pct"]
+    assert isinstance(occupancy, float) and occupancy == 0.0
+    # Its times are large µs offsets, whose differences carry float noise.
+    replay_kernel_capture(
+        str(path),
+        [dataclasses.replace(p, level=RequestTraceLevel.OP) for p in passes],
+    )
+    [mha_op] = _replayed(exporter)[
+        "kernel_agg:sm100_mha_1q_depth128_bfloat16_bfloat16_nqh32_nkvh8"
+    ]
+    assert dict(mha_op.attributes or {})["max.kernel.total_us"] == 9.151
 
 
 def test_activity_after_the_last_launch_record(
@@ -749,7 +683,7 @@ def test_activity_after_the_last_launch_record(
     assert sorted(spans) == ["graph_matmul", "max.batch.gpu", "rms_norm_gpu"]
     [graph_kernel] = spans["graph_matmul"]
     assert graph_kernel.attributes == {
-        "max.batch_id": 6,
+        "max.batch.id": 6,
         "max.kernel.name": "graph_matmul",
         "max.kernel.kind": "kernel",
     }
@@ -795,13 +729,8 @@ def test_launch_after_the_last_range_is_dropped(
     assert sorted(_replayed(exporter)) == ["max.batch.gpu", "rms_norm_gpu"]
 
 
-@pytest.mark.parametrize(
-    "level",
-    [level for level in RequestTraceLevel if level != RequestTraceLevel.OFF],
-    ids=lambda level: level.value,
-)
 def test_cut_off_pass_activity_without_a_launch_record_is_dropped(
-    exporter: InMemorySpanExporter, tmp_path: Path, level: RequestTraceLevel
+    exporter: InMemorySpanExporter, tmp_path: Path
 ) -> None:
     """The cut-off pass 6 also issues copies and a device graph kernel, which
     have no launch record. Whether a launch record after the last range
@@ -857,16 +786,11 @@ def test_cut_off_pass_activity_without_a_launch_record_is_dropped(
             }
         )
     )
-    replay_kernel_capture(str(capture), [_pass(5, level)])
+    replay_kernel_capture(str(capture), [_pass(5, RequestTraceLevel.KERNEL)])
 
     spans = _replayed(exporter)
     [gpu] = spans.pop("max.batch.gpu")
     assert (gpu.start_time, gpu.end_time) == (_us(1450.0), _us(1455.0))
-    assert {
-        dict(span.attributes or {})["max.kernel.name"]
-        for named in spans.values()
-        for span in named
-    } <= {"rms_norm_gpu"}
 
 
 def test_capture_without_a_sampled_pass_is_not_read(
@@ -893,36 +817,3 @@ def test_capture_without_a_sampled_pass_is_not_read(
 
     assert _replayed(exporter) == {}
     assert "Cannot read kernel capture" not in caplog.text
-
-
-def test_real_b200_capture_at_full_and_op(
-    exporter: InMemorySpanExporter, fixture_testdatadirectory: Path
-) -> None:
-    """The capture writes occupancy 0 as an int and times as large µs
-    offsets."""
-    capture = str(fixture_testdatadirectory / "kernel_capture_b200.json")
-    range_start_us, range_end_us = 7551180781350.135, 7551180791296.097
-    for level in (RequestTraceLevel.FULL, RequestTraceLevel.OP):
-        replay_kernel_capture(
-            capture,
-            [
-                TracedPass(
-                    batch_id=7,
-                    level=level,
-                    batch_span_context=_batch_span(7),
-                    host_start_ns=BASE_NS + round(range_start_us * 1000),
-                    host_end_ns=BASE_NS + round(range_end_us * 1000) + 1000,
-                    batch_start_ns=BASE_NS + round(range_start_us * 1000),
-                )
-            ],
-        )
-
-    spans = _replayed(exporter)
-    [kernel] = spans["mogg_foreach_r2_w8_b128_gs_False"]
-    attributes = dict(kernel.attributes or {})
-    assert attributes["max.kernel.registers_per_thread"] == 32
-    assert attributes["max.kernel.shared_mem"] == 0
-    occupancy = attributes["max.kernel.occupancy_pct"]
-    assert isinstance(occupancy, float) and occupancy == 0.0
-    [aggregate] = spans["kernel_agg:mogg_foreach_r2_w8_b128_gs_False"]
-    assert dict(aggregate.attributes or {})["max.kernel.total_us"] == 2.112

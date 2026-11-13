@@ -17,6 +17,7 @@
 #include "DLValues.h"
 #include "ExprNodes.h"
 #include "IREmitter.h"
+#include "ModuleStore.h"
 #include "Mojo/MojoParser/ASTDecl.h"
 #include "Mojo/MojoParser/Constraints.h"
 #include "Mojo/MojoParser/ModuleLoader.h"
@@ -77,31 +78,45 @@ static StructASTDecl *getStructOrTargetStruct(ASTDecl &decl,
 /// failure on parse error.
 static ParseResult parseType(ParserBase &p, ASTType &result, ASTDecl &declScope,
                              std::optional<size_t> stmtIndent,
-                             bool allowUnbound) {
+                             TypeStrictness strictness) {
   ExprNode *expr = nullptr;
   if (p.parseExpression(expr, stmtIndent))
     return failure();
 
   IREmitter emitter(declScope, EC_Type);
-  result = emitter.emitExprType(expr, allowUnbound);
+  result = emitter.emitExprType(expr, strictness);
   if (!result)
     return failure();
 
   return success();
 }
 
+/// The witness name of a trait requirement: a method's mangled symbol (methods
+/// overload) or an alias's declared name.
+static StringAttr getWitnessName(Operation *traitMemberOp) {
+  if (auto fnOp = dyn_cast<FnOp>(traitMemberOp))
+    return fnOp.getSymNameAttr();
+  return cast<AliasDeclOp>(traitMemberOp).getDeclName();
+}
+
+/// Resolve the witness of `structDecl`'s conformance that the trait's
+/// `defaultedOp` stands in for.
 static LogicalResult resolveDefaultedOpFromTrait(DeclResolver &resolver,
                                                  Operation *defaultedOp,
                                                  StructASTDecl &structDecl) {
-  auto traitFnDecl = defaultedOp->getParentOfType<TraitDeclOp>();
-
+  auto traitDeclOp = defaultedOp->getParentOfType<TraitDeclOp>();
   auto traitSymbol =
-      TraitSymbolAttr::get(getFullyResolvedSymbolRef(traitFnDecl));
-  auto conformanceDecl =
-      structDecl.lookupInCurrentScope(traitSymbol.getFlattenedName());
+      TraitSymbolAttr::get(getFullyResolvedSymbolRef(traitDeclOp));
+  ConformanceASTDecl *conformanceDecl =
+      structDecl.lookupConformance(traitSymbol);
+  assert(conformanceDecl && "expected a conformance for the trait");
 
-  return resolver.resolveBody(*conformanceDecl.front(),
-                              conformanceDecl.front()->getLoc());
+  // Body resolving the conformance resolves the trait's members, which gives
+  // the default its symbol and so its witness name.
+  if (failed(resolver.resolveBody(*conformanceDecl, structDecl.getLoc())))
+    return failure();
+  return resolveConformanceMember(*conformanceDecl,
+                                  getWitnessName(defaultedOp));
 }
 //===----------------------------------------------------------------------===//
 // Decorator Support
@@ -572,6 +587,18 @@ private:
 
 static constexpr StringLiteral kAnnotationDecorator = "__annotation";
 
+/// Return true if `decorator` is `@__address_space`, in either the bare or the
+/// called form. It only applies to a `var` statement in a function body, which
+/// the statement parser handles, so declarations diagnose it themselves rather
+/// than letting it reach the emitter as an unknown name.
+static bool isAddressSpaceDecorator(ExprNode *decorator) {
+  const ExprNode *callee = decorator;
+  if (auto callNode = dyn_cast<CallNode>(decorator))
+    callee = callNode->callee;
+  auto declRef = dyn_cast<DeclRefNode>(callee);
+  return declRef && declRef->spelling == "__address_space";
+}
+
 bool StructDecorators::isAnnotationDecorator(ExprNode *decorator) {
   const ExprNode *callee = decorator;
   if (auto callNode = dyn_cast<CallNode>(decorator))
@@ -664,17 +691,18 @@ static std::optional<StringRef> extractDecoratorName(TypedAttr attr) {
     return name.substr(0, name.find_first_of("(["));
   };
 
-  if (auto cst = dyn_cast<SymbolConstantAttr>(attr))
+  if (auto cst = FuncSymbolGenerator::dynCast(attr))
     return extractFromSymbolRef(cst.getSymbol());
   if (auto fnLiteral = dyn_cast<FnLiteralTypeGeneratorType>(attr.getType()))
-    return extractDecoratorName(fnLiteral.getSymbolConstantAttr());
+    return extractFromSymbolRef(
+        fnLiteral.getBody().getTargetLiteral().getSymbol());
 
   if (auto call = dyn_cast<ParamOperatorAttr>(attr)) {
     // Only process if it's an Apply operator with at least one operand
     if (call.getOpcode() != POC::Apply || call.getOperands().empty())
       return std::nullopt;
 
-    if (auto firstOp = dyn_cast<SymbolConstantAttr>(call.getOperands().front()))
+    if (auto firstOp = FuncSymbolGenerator::dynCast(call.getOperands().front()))
       return extractFromSymbolRef(firstOp.getSymbol());
   }
 
@@ -729,9 +757,16 @@ void Decorators::applyBodyDecorators(
     return;
 
   SmallVector<ExprNode *> exprDecorators;
-  for (auto decorator : decl.getBodyDecorators())
+  for (auto decorator : decl.getBodyDecorators()) {
+    if (isAddressSpaceDecorator(decorator)) {
+      emitError(decorator->getLoc(),
+                "@__address_space only applies to a 'var' in a function body")
+          << decorator->getRange();
+      continue;
+    }
     if (failed(process(decorator)))
       exprDecorators.push_back(decorator);
+  }
 
   // Emit the expressions and persist the resulting PValue into the IR.
   // TODO: Emit an attempt to call the decorator value.
@@ -742,7 +777,7 @@ void Decorators::applyBodyDecorators(
     if (PValue decoVal = emitter.emitExprPValue(decorator, EC_Decorator)) {
       // DecoVal wants the symbol constant attr.
       if (auto fnLit = dyn_cast<FnLiteralTypeGeneratorType>(decoVal.getType()))
-        decoVal = PValue(fnLit.getSymbolConstantAttr());
+        decoVal = PValue(fnLit.getFuncSymbolAttr());
 
       if (failed(validateCompilerDecorator(decoVal))) {
         emitError(decorator->getLoc(), "unsupported compiler decorator")
@@ -798,8 +833,6 @@ struct FnSigDecorators : public SharedStateUser {
 
 private:
   void applyImplicitDecorator(SMLoc decoratorLoc, const CallNode *callNode);
-  void applyCopyOrMoveCapture(SMLoc decoratorLoc, const CallNode *callNode,
-                              bool isMove, StringRef decorator);
   void applyExtern(SMLoc decoratorLoc, const CallNode *node);
   void applyExportLike(SMLoc loc, bool isExport, const CallNode *node,
                        IREmitter &emitter);
@@ -933,16 +966,10 @@ LogicalResult FnSigDecorators::applyOne(ExprNode *decorator) {
           getInlineLevelAttr(funcOp.getContext(), InlineLevel::Never));
     });
   } else if (spelling == "__parameter" || spelling == "parameter") {
-    // Temporarily accept the legacy `@parameter` spelling with a deprecation
-    // warning so the rename to `@__parameter` can land without breaking
-    // out-of-tree and late-landing code in the same change.
-    if (spelling == "parameter") {
-      emitWarning(declRef->getLoc(),
-                  "'@parameter' is deprecated; use '@__parameter'")
-          << FixIt::replaceToken(declRef->getLoc(), "__parameter");
-    }
-    applyArgumentless(spelling, callNode,
-                      [&]() { tcSignature.argList.effects.setCapturing(); });
+    emitError(declRef->getLoc(), "'@")
+        << spelling
+        << "' closures are no longer supported; remove the decorator and "
+           "declare the captures in a capture list like '{var}' or '{mut x}'";
   } else if (spelling == "__unsafe_nested_origins_read_only") {
     applyArgumentless(spelling, callNode,
                       [&]() { tcSignature.isNestedOriginsReadOnly = true; });
@@ -953,12 +980,11 @@ LogicalResult FnSigDecorators::applyOne(ExprNode *decorator) {
     applyImplicitDecorator(decorator->getLoc(), callNode);
   } else if (spelling == "extern") {
     applyExtern(decorator->getLoc(), callNode);
-  } else if (spelling == "__move_capture") {
-    applyCopyOrMoveCapture(decorator->getLoc(), callNode, /*isMove=*/true,
-                           spelling);
-  } else if (spelling == "__copy_capture") {
-    applyCopyOrMoveCapture(decorator->getLoc(), callNode, /*isMove=*/false,
-                           spelling);
+  } else if (spelling == "__move_capture" || spelling == "__copy_capture") {
+    emitError(declRef->getLoc(), "'@")
+        << spelling
+        << "' is no longer supported; list the captures in a capture list "
+           "like '{var x}' instead";
   } else if (spelling == "__llvm_metadata") {
     applyLLVMMetadata(decorator->getLoc(), callNode);
   } else if (spelling == "__llvm_arg_metadata") {
@@ -1034,112 +1060,6 @@ void FnSigDecorators::applyImplicitDecorator(SMLoc decoratorLoc,
     return;
   }
   funcOp.setImplicitConversion(conversionKind);
-}
-
-void FnSigDecorators::applyCopyOrMoveCapture(SMLoc decoratorLoc,
-                                             const CallNode *callNode,
-                                             bool isMove,
-                                             StringRef decoratorSpelling) {
-  if (!callNode || callNode->operands.empty()) {
-    emitError(decoratorLoc, "'@")
-        << decoratorSpelling << "' must have arguments";
-    return;
-  }
-
-  const CallNode &node = *callNode;
-  // HACK(#16110): Need to implement proper capture list syntax rather than rely
-  // on a special decorator.
-  for (const Operand &operand : node.operands) {
-    auto *declRef = dyn_cast<DeclRefNode>(operand.expr);
-    if (!declRef) {
-      emitError(operand.getLoc(), "'@")
-          << decoratorSpelling << "' expected a declaration";
-      continue;
-    }
-    LookupResult lookup = shared.lookupAndResolveDecl(
-        declRef->spelling, declRef->getLoc(), *decl.getParentDecl(),
-        /*searchParentScopes=*/true);
-    if (lookup.isErroneous())
-      continue;
-
-    ArrayRef<ASTDecl *> decls = lookup.getIfSuccess();
-    if (decls.empty()) {
-      emitError(declRef->getLoc(), "cannot capture unknown value '")
-          << declRef->spelling << "'";
-      continue;
-    }
-    if (decls.size() != 1) {
-      emitError(declRef->getLoc(), "cannot capture overloaded value '")
-          << declRef->spelling << "'";
-      continue;
-    }
-
-    // Emit an immutable copy of the captured declaration.
-    FnOp parentOp = funcOp->getParentOfType<FnOp>();
-    if (!parentOp) {
-      emitError(declRef->getLoc(), "'@")
-          << decoratorSpelling
-          << "' decorator only applies to nested functions";
-      return;
-    }
-
-    IREmitter emitter(*decl.getParentDecl(), OpBuilder(funcOp));
-    RValue captureRVal;
-    if (!isMove) {
-      // For a copy capture, just emit the value reference as an RValue, which
-      // will make sure to copy it.
-      captureRVal = emitter.emitExprRValue(declRef, EC_Capture);
-      if (!captureRVal)
-        return;
-      // HACK: This only has the intended effect of "immortalizing" a
-      // register-passable value by creating an SRValue.
-      if (!captureRVal.getType().isTrivial(node.getLoc(), shared)) {
-        emitError(node.getLoc(), "TODO: @__copy_capture only works as intended "
-                                 "with trivial register-passable types");
-      }
-    } else {
-      // For a move capture, we emit this with an implicit transfer.
-      // HACK(#16110): This transfers ownership without an explicit `^` from
-      // the user, because we don't have capture list syntax.
-      UnaryOpNode transfer(ExprNode::kTransfer, declRef->getLoc(), declRef);
-      captureRVal = emitter.emitExprRValue(&transfer, EC_Capture);
-    }
-
-    // We can only capture dynamic values so materialize param expressions.
-    if (auto pval = captureRVal.getIfPValue()) {
-      if (pval.getType().isRegisterPassable(decl.getLoc(), shared))
-        captureRVal = emitter.emitSRValue({captureRVal, declRef}, EC_Capture);
-      else
-        captureRVal = emitter.emitMRValue({captureRVal, declRef}, EC_Capture);
-    }
-    if (!captureRVal)
-      return;
-
-    // How is this transferring the RValue into the closure?
-    DeclIRValue resultVal;
-    if (auto srVal = captureRVal.getIfSRValue())
-      resultVal = srVal;
-    else {
-      assert(captureRVal.getIfMRValue() && "Unknown RValue kind");
-      resultVal = captureRVal.getIfMRValue();
-    }
-
-    // Bind the name in the scope so further references don't look like
-    // reference captures.
-    // FIXME: It would be cleaner to have an explicit representation of this,
-    // e.g. an op that produces a ref to the value in the capture list.  Instead
-    // we are still forming references outside the closure for things that are
-    // copied and moved into the closure.
-    emitter.getDeclResolver().addFullyResolvedDecl(resultVal, declRef->spelling,
-                                                   sigDecl.getLoc(), &sigDecl);
-
-    // Both move and copy captures are the same here - a move capture just does
-    // the transfer above to generate its RValue.
-    shared.addCaptureToScope(decl, decls.front(),
-                             Capture(captureRVal,
-                                     CaptureConvention::kConventionCopy,
-                                     declRef->spelling));
-  }
 }
 
 void FnSigDecorators::applyExtern(SMLoc decoratorLoc,
@@ -1640,44 +1560,6 @@ void FnSigDecorators::finalize() {
   }
 }
 
-/// Given the lexical context of a function, return true if the default bit
-/// for the function is capturing.
-static bool
-isCapturingByDefault(SharedState &shared, FnOp funcOp, TraitType canonicalTrait,
-                     std::optional<ArrayRef<ParamDeclAttr>> parentDecls,
-                     ArrayRef<ParamDeclAttr> paramDecls) {
-  // Any function that contains a capturing closure as a parameter is itself
-  // capturing, include parent struct parameters.
-  mlir::AttrTypeWalker walker;
-  walker.addWalk([](FuncType sig) {
-    if (sig.isCapturing())
-      return WalkResult::interrupt();
-    return WalkResult::advance();
-  });
-  // Temporary solution to supporting capturing parametric closures inside
-  // nested closures: propagate the capturing effect through the closure type.
-  walker.addWalk([&](SymbolRefAttr symbol) {
-    auto traitDecl = shared.declResolver->getDeclForTypeSymbolIfExists(symbol);
-    if (!traitDecl)
-      return WalkResult::advance();
-    if (isa<TraitASTDecl>(traitDecl) &&
-        shared.isUniversalParametricClosureTrait(traitDecl))
-      return WalkResult::interrupt();
-    return WalkResult::advance();
-  });
-  bool isInterrupted = false;
-  if (canonicalTrait)
-    isInterrupted = walker.walk(canonicalTrait).wasInterrupted();
-  return isInterrupted ||
-         llvm::any_of(llvm::concat<const ParamDeclAttr>(
-                          paramDecls, parentDecls
-                                          ? parentDecls.value()
-                                          : SmallVector<ParamDeclAttr>()),
-                      [&](ParamDeclAttr decl) {
-                        return walker.walk(decl).wasInterrupted();
-                      });
-}
-
 std::pair<SmallVector<ParamDeclRefAttr>, FnTypeGeneratorType>
 DeclResolver::createSelfContainedSignature(FnTypeGeneratorType original) {
   // Collect the subset of referenced parameters. Use a set vector to keep the
@@ -1729,7 +1611,7 @@ emitClosureInstance(ArrayRef<Capture> captures, DefASTDecl &nestedFnDecl,
   assert(nestedFnDecl.getParentDecl() &&
          "closure instance must have a parent function");
 
-  ASTDecl *moduleDecl = nestedFnDecl.getNearestDeclOfType<FileModuleOp>();
+  auto *moduleDecl = nestedFnDecl.getNearestDeclOfType<FileModuleASTDecl>();
   auto [capturedRefs, _] =
       DeclResolver::createSelfContainedSignature(closureSig);
 
@@ -1807,7 +1689,7 @@ static BodyCaptures collectBodyCaptures(SharedState &shared, DefASTDecl &decl,
 
 /// Construct the runtime value for a fully-resolved non-legacy nested-`def`
 /// closure: promote a stateless closure to a top-level function, or otherwise
-/// materialize a storage-struct instance. Sets the decl's IR value on success.
+/// materialize a storage-struct instance.
 static LogicalResult constructClosure(SharedState &shared, DefASTDecl &decl,
                                       FnOp funcOp, ArrayRef<Capture> captures,
                                       ArrayRef<ParamDeclRefAttr> paramCaptures,
@@ -1833,7 +1715,7 @@ static LogicalResult constructClosure(SharedState &shared, DefASTDecl &decl,
   MLValue instance = emitClosureInstance(captures, decl, shared, paramCaptures);
   if (!instance)
     return failure();
-  decl.setIRValue(instance);
+  shared.declResolver->replaceDecl(decl, instance);
   return success();
 }
 
@@ -1876,10 +1758,10 @@ static LogicalResult createCaptureValues(ParserBase &p, ASTDecl &sigDecl,
 /// generator / mangled-symbol attributes. Returns the (implicit-origin-indexed)
 /// generator signature, or null on failure.
 static FnTypeGeneratorType
-finalizeResolvedFnOp(SharedState &shared, FnOp funcOp, ASTDecl &decl,
+finalizeResolvedFnOp(SharedState &shared, FnOp funcOp, DefASTDecl &decl,
                      TypeCheckedFnSignature &tcSignature,
                      TypeCheckedParamList &paramList, StringAttr baseName) {
-  OpBuilder builder = decl.getDeclEndBuilder();
+  OpBuilder builder = OpBuilder::atBlockEnd(funcOp.getBody());
   NamedAttrList attrs = funcOp->getAttrDictionary();
 
   FnTypeGeneratorType signature = tcSignature.getFnTypeGeneratorType();
@@ -1965,15 +1847,19 @@ AnyValue DeclResolver::resolveAnonymousClosure(const LambdaNode *node,
           node, "cannot use a capturing lambda");
       return {};
     }
-    // Anchor the synthetic def at the nearest enclosing decl op (a `def`,
-    // struct, alias, ...) -- the param-list scope isn't an op, so walk up.
-    ASTDecl *anchor = parentScope.getNearestDeclOfType<ASTDeclInterface>();
+    // Anchor the synthetic def at the nearest enclosing declaration with an
+    // operation. The param-list scope isn't an op, so walk up through it.
+    Operation *anchor = nullptr;
+    for (ASTDecl *cur = &parentScope; cur; cur = cur->getParentDecl()) {
+      if ((anchor = cur->getIfOperation()))
+        break;
+    }
     if (!anchor) {
       emitter.emitErrorForDynamicValueInParameter(
           node, "cannot use a lambda expression");
       return {};
     }
-    paramBuilder.setInsertionPoint(anchor->getIfOperation());
+    paramBuilder.setInsertionPoint(anchor);
   }
   OpBuilder &builder = insideParamContext ? paramBuilder : *emitter.builder;
   MLIRContext *ctx = builder.getContext();
@@ -2058,6 +1944,8 @@ AnyValue DeclResolver::resolveAnonymousClosure(const LambdaNode *node,
   // Move the param/arg decls from the signature scope into the closure decl so
   // the body resolves them as locals.
   decl.takeDecls(sigDecl);
+  decl.setParamDecls(paramList.paramASTDecls);
+  decl.setArgDecls(tcSignature.argASTDecls);
 
   // 5. Build the generator signature and write the signature attributes onto
   //    the FnOp (shared with resolveSignature via finalizeResolvedFnOp), then
@@ -2139,14 +2027,17 @@ AnyValue DeclResolver::resolveAnonymousClosure(const LambdaNode *node,
          return ASTType(type).isSingleton(shared);
        }))) {
     resolveAllWithin(decl);
-    shared.closureEmitter->promoteClosure(decl, bodyCaptures.paramRefs);
+    ClosureEmitter::PromotedClosure promoted =
+        shared.closureEmitter->promoteClosure(decl, bodyCaptures.paramRefs);
     // Two folds, keyed on whether enclosing parameters were baked in. With
     // parameters (comptime _values_, not runtime captures -- e.g.
     // `comptime add[N: Int] = lambda (x: Int) {} -> Int: x + N`),
-    // `promoteClosure` leaves a bound func-literal generator as the decl's IR
-    // value; fold to it.
-    if (CValue boundLiteral = decl.getIfIRValue())
+    // `promoteClosure` replaces the source binding with a bound func-literal
+    // generator when enclosing parameters were baked in.
+    if (promoted.valueDecl) {
+      CValue boundLiteral = promoted.valueDecl->getIfIRValue();
       return emitter.emitResult(AnyValue(boundLiteral), node, dest);
+    }
     // With no parameters baked in, no such value is left, so build the promoted
     // function's own func-literal here -- the value a `def` reference yields.
     PValue literal(
@@ -2220,9 +2111,12 @@ LogicalResult DefASTDecl::resolveSignature(Lexer &lexer) {
       // If we found it, it must be a parameter declaration.
       assert(paramDecls.size() == 1 &&
              "expected exactly one parameter declaration");
-      ASTDecl *paramDecl = paramDecls.front();
-      resolver.addFullyResolvedDecl(paramDecl->getIfIRValue(), paramName,
-                                    paramDecl->getLoc(), &sigDecl);
+      auto &paramDecl = cast<IRASTDecl>(*paramDecls.front());
+      auto &copiedDecl = resolver.addFullyResolvedDecl(
+          paramDecl.getIfIRValue(), StringAttr::get(getContext(), paramName),
+          paramDecl.getLoc(), &sigDecl);
+      copiedDecl.setArgOrParamNumber(paramDecl.getParamNumber(),
+                                     /*isParameter=*/true);
     }
   }
 
@@ -2294,29 +2188,8 @@ LogicalResult DefASTDecl::resolveSignature(Lexer &lexer) {
   if (fnSignature.parseArgumentListAndEffects(p, ArgListKind::kArgList))
     return failure();
 
-  auto hasParameterDecorator = [&]() {
-    return llvm::any_of(
-        decoratorExprs,
-        [](const std::pair<ExprNode *, LexerCursor> &decorator) {
-          auto isParameterSpelling = [](StringRef spelling) {
-            return spelling == "__parameter" || spelling == "parameter";
-          };
-          auto *expr = decorator.first->getWithoutParens();
-          if (auto *declRef = dyn_cast<DeclRefNode>(expr))
-            return isParameterSpelling(declRef->spelling);
-          auto *call = dyn_cast<CallNode>(expr);
-          if (!call)
-            return false;
-          auto *callee =
-              dyn_cast<DeclRefNode>(call->callee->getWithoutParens());
-          return callee && isParameterSpelling(callee->spelling);
-        });
-  };
-  if (hasParameterDecorator())
-    fnSignature.effects.setCapturing();
-  bool isNonlegacyClosure =
-      funcOp->getParentOfType<FnOp>() && !fnSignature.effects.isCapturing();
-  fnSignature.isParsingClosure = isNonlegacyClosure;
+  bool isClosure = funcOp->getParentOfType<FnOp>() != nullptr;
+  fnSignature.isParsingClosure = isClosure;
 
   // Keep the provisional FnOp signature in sync with early effect decisions so
   // signature typechecking for nested defs classifies the current function
@@ -2331,14 +2204,14 @@ LogicalResult DefASTDecl::resolveSignature(Lexer &lexer) {
   }
 
   // TODO: effects parsing must be moved after captures parsing.
-  // Non-legacy nested closures may have an optional `{...}` capture list.
+  // Nested closures may have an optional `{...}` capture list.
   ParsedCaptureList captureSignature;
-  if (isNonlegacyClosure && captureSignature.parseCaptureList(p))
+  if (isClosure && captureSignature.parseCaptureList(p))
     return failure();
 
   // Emit copies/casts for captures. Otherwise the incorrect lifetime rules will
   // be applied to the values in the closure.
-  if (isNonlegacyClosure) {
+  if (isClosure) {
     if (captureSignature.hasExplicitCaptureList &&
         failed(createCaptureValues(p, sigDecl, captureSignature, *this)))
       return failure();
@@ -2389,20 +2262,8 @@ LogicalResult DefASTDecl::resolveSignature(Lexer &lexer) {
                    [](ParsedArgument &arg) { return arg.isErroneous; }))
     setErroneous();
 
-  TraitType traitType;
-  std::optional<ArrayRef<ParamDeclAttr>> parentParams;
   StructASTDecl *structDecl =
       getStructOrTargetStruct(*getParentDecl(), resolver);
-  if (structDecl) {
-    StructDeclOp structOp = structDecl->getOp();
-    traitType = structOp.getCanonicalTrait();
-    parentParams = structOp.getParams();
-  } else if (auto *traitDecl = dyn_cast<TraitASTDecl>(getParentDecl())) {
-    traitType = traitDecl->getOp().getCanonicalTrait();
-  }
-  if (isCapturingByDefault(shared, funcOp, traitType, parentParams,
-                           paramList.paramDeclAttrs))
-    fnSignature.effects.setCapturing();
 
   // Now that we have figured out the lexical structure, allow decorators to
   // take a crack at the signature.
@@ -2414,6 +2275,8 @@ LogicalResult DefASTDecl::resolveSignature(Lexer &lexer) {
 
   // Propagate errors and the parsed decls in the signature.
   takeDecls(sigDecl);
+  setParamDecls(paramList.paramASTDecls);
+  setArgDecls(tcSignature.argASTDecls);
 
   // Now that all the structural properties are determined, perform any
   // name-binding specific checks over the declaration.  This happens after
@@ -2513,53 +2376,8 @@ LogicalResult DefASTDecl::resolveSignature(Lexer &lexer) {
   SmallVector<Capture> &captures = bodyCaptures.values;
   SmallVector<ParamDeclRefAttr> &paramCaptures = bodyCaptures.paramRefs;
 
-  // If this is a `@__parameter` closure, attach the capture origins.
-  if (signature.isCapturing()) {
-    SmallVector<Type> captureTypes;
-    for (const Capture &cap : captures)
-      captureTypes.push_back(cap.getValue().getType());
-    for (ParamDeclRefAttr param : paramCaptures)
-      captureTypes.push_back(param.getType());
-
-    SmallVector<TypedAttr> origins =
-        shared.cachedOriginFinder.findOriginsIn(captureTypes);
-    signature = signature.getWithBody(signature.getBody().getWithMetadata(
-        signature.getFnMetaOriginData().addCaptureOrigins(
-            OriginSetAttr::get(getContext(), origins)),
-        signature.getBody().getArgListAttrs()));
-    funcOp.setFuncTypeGenerator(signature);
-    funcOp.removeResolvedFullSignatureAttr();
-
-    funcOp.setParamDeclAttr(
-        ParamDeclAttr::get(funcOp.getSymNameAttr(), signature));
-    funcOp.removeSymNameAttr();
-    return success();
-  }
-
-  if (isNonlegacyClosure)
-    return constructClosure(shared, *this, funcOp, captures, paramCaptures,
-                            captureSignature, signature);
-
-  if (captures.empty() && captureSignature.parsedCaptures.empty() &&
-      !captureSignature.captureAllByConvention) {
-    funcOp.setParamDeclAttr(
-        ParamDeclAttr::get(funcOp.getSymNameAttr(), signature));
-    funcOp.removeSymNameAttr();
-    return success();
-  }
-
-  // abi("C") functions must be bare function pointers with no captured
-  // state.  C calling convention has no closure mechanism, so a capturing
-  // abi("C") function would silently pass the wrong values in argument
-  // registers.
-  if (signature.getFnEffects().isCABI() && !captures.empty())
-    return shared.emitError(funcOp.getLoc(),
-                            "a abi(\"C\") function cannot capture variables");
-
-  return shared.emitError(
-      funcOp.getLoc(),
-      "capturing nested functions cannot capture variables; omit "
-      "'capturing' to form a closure");
+  return constructClosure(shared, *this, funcOp, captures, paramCaptures,
+                          captureSignature, signature);
 }
 
 LogicalResult DefASTDecl::resolveSyntheticBody() {
@@ -2699,6 +2517,7 @@ LogicalResult DefASTDecl::resolveBody(Lexer &lexer) {
   // Set up the body of the fn/def, creating declarations for the value
   // parameters and adding them to the symbol table.
   FnTypeGeneratorType funcSignature = funcOp.getFuncTypeGenerator();
+  SmallVector<ASTDecl *, 2> argumentDecls;
   for (auto [argIdxX, bbArg, convention] :
        llvm::enumerate(funcOp.getBody()->getArguments(),
                        funcSignature.getArgConventions())) {
@@ -2715,17 +2534,15 @@ LogicalResult DefASTDecl::resolveBody(Lexer &lexer) {
 
     assert(argDeclList.size() == 1 &&
            "Argument should be added by signature resolution");
-    ASTDecl &argDecl = *argDeclList[0];
+    auto &argDecl = cast<IRASTDecl>(*argDeclList[0]);
+    argumentDecls.push_back(&argDecl);
 
     // The argDecl is already set up with a basic representation when the
-    // function signature was type checked.  We have to hack it a bit for
-    // variadics and other cases that aren't modeled right.
-    // TODO: Move variadics to be formed on the caller side not the callee side.
-
-    // This function sets the argument decl to be fully resolved with the
-    // specified IR representation.
-    auto setDecl = [&](DeclIRValue value) {
-      argDecl.setIRValue(std::move(value));
+    // function signature was type checked.  Now that we have the body, this
+    // function sets the argument decl to be fully resolved with the
+    // correct IR representation.
+    auto setDecl = [&](CValue value) {
+      argDecl.setValue(std::move(value));
       shared.notifyListenerOnArgumentDecl(argDecl, argName, argDecl.getLoc());
     };
 
@@ -2771,10 +2588,11 @@ LogicalResult DefASTDecl::resolveBody(Lexer &lexer) {
                     : VarDeclKind::Arg;
     VarDeclOp varDecl = emitter.emitVarDecl(
         resultName, funcOp.getUserResultType(), funcOp.getLoc(), kind);
-    ASTDecl &argDecl = resolver.addFullyResolvedDecl(
-        MLValue(varDecl), resultName, getLoc(), this);
+    auto &argDecl = cast<VarASTDecl>(resolver.addFullyResolvedDecl(
+        varDecl.getOperation(), resultName, getLoc(), this));
     shared.notifyListenerOnArgumentDecl(argDecl, resultName, argDecl.getLoc());
   }
+  setArgDecls(argumentDecls);
 
   // With all the argument declarations set up, we can resolve the body of the
   // function.
@@ -2857,11 +2675,11 @@ LogicalResult PackageASTDecl::resolveSyntheticBody() {
   return resolvePackage();
 }
 
-FailureOr<ASTDecl *> PackageASTDecl::resolveInitModule(SMLoc loc) {
+FailureOr<ModuleASTDecl *> PackageASTDecl::resolveInitModule(SMLoc loc) {
   PackageOp packageOp = getOp();
   if (!shared.hasNestedModule(packageOp, "__init__"))
     return nullptr;
-  ASTDecl &initDecl = shared.importModule(
+  ModuleASTDecl &initDecl = shared.importModule(
       SharedState::ImportPath({"__init__"}, /*relativeLevel=*/1), packageOp,
       loc);
   if (initDecl.isErroneous())
@@ -2891,34 +2709,52 @@ LogicalResult PackageASTDecl::resolvePackage() {
   // are, however, navigable via ModuleState::nestedModules and are present in
   // the package IR; just not in declsInScope.
 
-  // Grab the directory that this package is defined in.
-  std::optional<std::string> directoryStr = shared.getModuleSourcePath(*this);
-  if (!directoryStr)
+  ModuleLoader &loader = shared.getModuleLoader();
+  ModuleState *state = loader.lookupState(this);
+
+  // A package decl synthesized outside the loader has no state to read.
+  if (!state || !state->spec)
     return shared.emitError(op.getLoc(), "unable to locate package directory");
 
-  std::error_code ec;
-  std::filesystem::path directory(*directoryStr);
-  if (!std::filesystem::is_directory(directory, ec) || ec)
-    return shared.emitError(op.getLoc(), "unable to locate package directory");
+  assert(state->spec->isSourcePackageLike() &&
+         "source package without a source-package state");
 
-  // Resolve __init__ (the public surface) if present, inheriting its docstring.
-  if (std::filesystem::exists(directory / "__init__.mojo", ec) && !ec) {
-    ASTDecl &initModule = shared.importModule(
-        SharedState::ImportPath({"__init__"}, /*relativeLevel=*/1), op,
-        getLoc());
-    if (!initModule.isErroneous()) {
-      if (failed(resolver.resolveBody(initModule, getLoc())))
-        return failure();
-      if (auto initDeclOp =
-              dyn_cast_or_null<ASTDeclInterface>(initModule.getIfOperation()))
-        if (auto docstring = initDeclOp.getDocStringAttr())
+  // A namespace is the union of plain directories across import roots, none
+  // of which has an __init__, so its children are all it has. Its spec's path
+  // records only the first portion, which the namespace doesn't depend on.
+  if (!state->spec->isNamespace()) {
+    // Grab the directory that this package is defined in.
+    std::optional<std::string> directoryStr = state->sourcePath();
+    if (!directoryStr) {
+      return shared.emitError(op.getLoc(),
+                              "unable to locate package directory");
+    }
+
+    std::error_code ec;
+    std::filesystem::path directory(*directoryStr);
+    if (!std::filesystem::is_directory(directory, ec) || ec) {
+      return shared.emitError(op.getLoc(),
+                              "unable to locate package directory");
+    }
+
+    // Resolve __init__ (the public surface) if present, inheriting its
+    // docstring.
+    if (std::filesystem::exists(directory / "__init__.mojo", ec) && !ec) {
+      ModuleASTDecl &initModule = shared.importModule(
+          SharedState::ImportPath({"__init__"}, /*relativeLevel=*/1), op,
+          getLoc());
+      if (!initModule.isErroneous()) {
+        if (failed(resolver.resolveBody(initModule, getLoc())))
+          return failure();
+        if (auto docstring = initModule.getDocString())
           op.setDocStringAttr(docstring);
+      }
     }
   }
 
   // Register a (deferred, unlisted) child decl for every sibling module and
   // sub-package.
-  shared.getModuleLoader().registerSourcePackageChildren(*this);
+  loader.registerSourcePackageChildren(*this);
 
   return success();
 }
@@ -3001,7 +2837,7 @@ LogicalResult AliasASTDecl::resolveSignature(Lexer &lexer) {
   ASTType type;
   if (bodyTypeExpr) {
     IREmitter emitter(sigDecl, EC_Type);
-    type = emitter.emitExprType(bodyTypeExpr, /*allowUnbound=*/true);
+    type = emitter.emitExprType(bodyTypeExpr, TypeStrictness::kParametric);
     if (!type)
       return failure();
   }
@@ -3015,26 +2851,9 @@ LogicalResult AliasASTDecl::resolveSignature(Lexer &lexer) {
       return failure();
 
     IREmitter emitter(sigDecl, EC_AliasValue);
-
-    // Parametric aliases become generator types whose *body* type may still
-    // mention unbound / infer-only parameters (e.g. `Origin[mut=mut]` leaves
-    // `_mlir_origin` open). That type annotation maybe dependent on the
-    // parameters of the comptime.
-    ASTType emissionType = type;
-    if (type && type.hasUnboundParameters()) {
-      if (paramSignature.paramDeclAttrs.empty()) {
-        p.emitError(initExpr->getLoc(),
-                    "cannot construct a value with parametric type: ")
-            << type << initExpr->getRange();
-        return failure();
-      }
-      emissionType = {};
-    }
-
     // Emit the value and convert to the expected type if we know it and it is
     // concrete enough to convert into.
-    PValue rhsValue =
-        emitter.emitExprPValue(initExpr, EC_AliasValue, emissionType);
+    PValue rhsValue = emitter.emitExprPValue(initExpr, EC_AliasValue, type);
     if (!rhsValue)
       return failure();
 
@@ -3309,7 +3128,7 @@ static LogicalResult resolvePropagatedConstraints(
 /// compiler injects into every struct's parent list when the stdlib is
 /// available (e.g., `AnyType`, `Deinitable`). These are treated
 /// as unconditionally available and never require explicit listing. The set
-/// may be empty when builtins are disabled (`--mojo-disable-builtins`).
+/// may be empty when builtins are disabled (`--disable-builtins`).
 ///
 /// Returns failure if any constraint errors were found.
 static LogicalResult buildTraitConstraintsMap(
@@ -3566,7 +3385,7 @@ static ParseResult resolveConformanceList(
   for (const ParsedConformanceEntry &conformance : parsedConformances) {
     IREmitter typeEmitter(declScope, EC_Type);
     ASTType type = typeEmitter.emitExprType(conformance.typeExpr,
-                                            /*allowUnbound=*/false);
+                                            TypeStrictness::kParametric);
     if (!type)
       return failure();
 
@@ -3793,7 +3612,8 @@ static LogicalResult processStructSignatureDecorator(ExprNode *decorator,
           callNode->operands.size() == 1) {
         if (auto drn = dyn_cast<DeclRefNode>(callNode->operands[0].expr)) {
           IREmitter emitter(*parentDecl, EC_Type);
-          if (ASTType t = emitter.emitExprType(drn)) {
+          if (ASTType t =
+                  emitter.emitExprType(drn, TypeStrictness::kConcrete)) {
             structOp.setNonmaterializableTargetAttr(TypeAttr::get(t.mlirType));
             return success();
           }
@@ -3882,18 +3702,24 @@ getConformanceCondition(StructASTDecl &structDecl, StringRef traitName) {
 }
 
 /// Emits the diagnostic for a bare `@explicit_destroy` decorator, which now
-/// requires a string message argument, with a note nudging users toward the
-/// `Deinitable where ...` replacement. The caller marks the decl
-/// erroneous and returns failure. Shared by `struct` and `trait` resolution.
+/// requires a string message argument, with a note suggesting the removal
+/// path. The caller marks the decl erroneous and returns failure. Shared by
+/// `struct` and `trait` resolution.
 static void emitExplicitDestroyRequiresArgError(SharedState &shared,
                                                 SMLoc decoratorLoc,
                                                 const ASTDecl &decl) {
   auto diag = shared.emitError(decoratorLoc)
               << "@explicit_destroy requires an argument: "
                  "`@explicit_destroy(\"...\")`";
-  diag.attachNote(decl)
-      << "Use a `not Deinitable` conformance to opt out of implicit "
-         "deletion. `@explicit_destroy` is no longer required.";
+  if (isa<TraitASTDecl>(decl)) {
+    diag.attachNote(decl)
+        << "Use a `not Deinitable` conformance on struct declarations instead. "
+           "`@explicit_destroy` on traits is deprecated.";
+  } else {
+    diag.attachNote(decl)
+        << "Use a `not Deinitable` conformance to opt out of implicit "
+           "deletion. `@explicit_destroy` is deprecated.";
+  }
 }
 
 /// Validates that an `@explicit_destroy(...)` call has exactly one string
@@ -3916,6 +3742,84 @@ static LogicalResult parseExplicitDestroyMessage(SharedState &shared,
   }
   message = strExpr->getValue();
   return success();
+}
+
+/// Returns a fix-it that deletes an `@explicit_destroy(...)` decorator, which
+/// is always on its own line, along with the indentation of the line after it
+/// so that line takes over the decorator's indentation.
+static FixIt removeExplicitDestroyDecorator(const CallNode *call) {
+  const char *start = call->getRangeStart().getPointer();
+  while (*start != '@')
+    --start;
+  const char *end = call->rparenLoc.getPointer() + 1;
+  while (*end != '\n' && *end != '\0')
+    ++end;
+  if (*end == '\n')
+    ++end;
+  while (*end == ' ' || *end == '\t')
+    ++end;
+  return FixIt(SourceRange::getByteLevel(SMLoc::getFromPointer(start),
+                                         SMLoc::getFromPointer(end)),
+               "");
+}
+
+/// Returns the source text of an `@explicit_destroy(...)` message argument,
+/// parenthesized when it spans lines so it can follow an `else`.
+static std::string getExplicitDestroyMessageSource(const CallNode *call) {
+  const char *start = call->operands.front().expr->getRangeStart().getPointer();
+  StringRef text(start, call->rparenLoc.getPointer() - start);
+  text = text.rtrim().rtrim(',').rtrim();
+  if (text.contains('\n'))
+    return ("(" + text + ")").str();
+  return text.str();
+}
+
+/// Returns the conformance list entry written as `Deinitable`, if any.
+static const ParsedConformanceEntry *
+findDeinitableEntry(ArrayRef<ParsedConformanceEntry> entries) {
+  for (const ParsedConformanceEntry &entry : entries)
+    if (auto *ref = dyn_cast<DeclRefNode>(entry.typeExpr);
+        ref && ref->spelling == "Deinitable")
+      return &entry;
+  return nullptr;
+}
+
+/// Warns that `@explicit_destroy("...")` on a struct is deprecated, with a note
+/// on the struct's `Deinitable` conformance, and a fix-it that moves the
+/// message there.
+static void
+emitExplicitDestroyDeprecation(SharedState &shared, const CallNode *call,
+                               StringRef message,
+                               ConstraintAttr declaredDeinitable,
+                               const ParsedConformanceEntry *deinitableEntry) {
+  std::string shown = message.size() > 40
+                          ? (message.take_front(37) + "...").str()
+                          : message.str();
+  auto diag = shared.emitWarning(call->getLoc())
+              << "'@explicit_destroy' is deprecated; use an 'else' message on "
+                 "the 'Deinitable' conformance";
+  // Only `@explicit_destroy("")` gets here alongside a conformance message,
+  // since two non-empty messages are an error.
+  if (declaredDeinitable.getMessage()) {
+    diag.attachNote(declaredDeinitable.getLoc())
+        << "conformance already gives a message; remove '@explicit_destroy'";
+    diag.addFixIt(removeExplicitDestroyDecorator(call));
+    return;
+  }
+  diag.attachNote(declaredDeinitable.getLoc())
+      << "add 'else \"" << shown << "\"' to this conformance";
+  // A qualified spelling such as `std.Deinitable` is not matched, so it gets
+  // the note without a fix-it.
+  if (!deinitableEntry)
+    return;
+  const ExprNode *last =
+      deinitableEntry->constraint && deinitableEntry->constraint->propExpr
+          ? deinitableEntry->constraint->propExpr
+          : deinitableEntry->typeExpr;
+  diag.addFixIt(removeExplicitDestroyDecorator(call));
+  diag.addFixIt(FixIt::insertAfterToken(
+      last->getRangeEnd(), " else " + getExplicitDestroyMessageSource(call),
+      shared.diags));
 }
 
 /// structdef ::=
@@ -3946,8 +3850,13 @@ LogicalResult StructASTDecl::resolveSignature(Lexer &lexer) {
                    "internal error: checked by stmt parser") ||
       p.parseIdentifier("internal error: checked by stmt parser",
                         &identifierLoc) ||
-      parsedParams.parseParametersIfPresent(p, ArgListKind::kParamList) ||
-      parseOptionalConformanceListSyntax(
+      parsedParams.parseParametersIfPresent(p, ArgListKind::kParamList))
+    return failure();
+  // The location to insert a conformance list to a struct that has none (for
+  // generating fix-its).
+  SMLoc conformanceListLoc = p.getToken().getLoc();
+  bool hasConformanceParens = p.getToken().is(Token::l_paren);
+  if (parseOptionalConformanceListSyntax(
           p, parsedConformances, sigDecl.getIndentation(),
           /*allowConformanceConstraints=*/true) ||
       parsedParams.parseTrailingConstraintsIfPresent(
@@ -4045,7 +3954,7 @@ LogicalResult StructASTDecl::resolveSignature(Lexer &lexer) {
   }
 
   // Compute the struct's self type.
-  setSelfType(StructASTDecl::computeSelfType(structOp));
+  setSelfType(computeSelfType());
 
   // Structs are memory-only unless they opt-in to being passed in registers.
   structOp.setConvention(TypeConvention::MemoryOnly);
@@ -4059,10 +3968,12 @@ LogicalResult StructASTDecl::resolveSignature(Lexer &lexer) {
 
   // Propagate signature errors and decls.
   takeDecls(sigDecl);
+  setParamDecls(paramSignature.paramASTDecls);
 
   // Capture the location of the `@explicit_destroy` decorator for more
   // accurate diagnostics later.
   std::optional<std::tuple<std::string, SMLoc>> linearTypeErrorMsg;
+  const CallNode *explicitDestroyDecoratorNode = nullptr;
   for (auto decoratorExpr : decoratorExprs) {
     if (auto *callNode = dyn_cast<CallNode>(decoratorExpr.first)) {
       if (auto declRef = dyn_cast<DeclRefNode>(callNode->callee)) {
@@ -4072,6 +3983,7 @@ LogicalResult StructASTDecl::resolveSignature(Lexer &lexer) {
             return failure();
           linearTypeErrorMsg =
               std::make_tuple(std::move(message), callNode->getLoc());
+          explicitDestroyDecoratorNode = callNode;
         }
       }
     }
@@ -4083,27 +3995,28 @@ LogicalResult StructASTDecl::resolveSignature(Lexer &lexer) {
         std::make_optional(llvm::StringRef(std::get<0>(*linearTypeErrorMsg))));
   }
 
-  // An always-false `Deinitable` conformance makes the struct linear, so its
-  // reason, if any, is recorded here.
+  // The message on a `Deinitable` conformance explains why the struct cannot
+  // be deleted implicitly.
+  std::optional<ConstraintAttr> declaredDeinitable;
   if (implicitDelDecl) {
     auto it = traitConstraints.find(
         TraitSymbolAttr::get(implicitDelDecl->getSymbolRef()));
-    StringAttr reason =
-        it != traitConstraints.end() && isTriviallyFalseConstraint(it->second)
-            ? it->second.getMessage()
-            : StringAttr();
-    if (reason) {
-      if (hasDecoratorMessage) {
-        MojoInflightDiag diag =
-            shared.emitError(std::get<1>(*linearTypeErrorMsg));
-        diag << "@explicit_destroy and the 'Deinitable' opt-out both give a "
-                "message; keep only one";
-        diag.attachNote(it->second.getLoc()) << "opt-out message written here";
-        setErroneous();
-        return failure();
-      }
-      structOp.setLinearTypeErrorMsg(reason.getValue());
+    if (it != traitConstraints.end())
+      declaredDeinitable = it->second;
+  }
+  if (StringAttr reason = declaredDeinitable ? declaredDeinitable->getMessage()
+                                             : StringAttr()) {
+    if (hasDecoratorMessage) {
+      MojoInflightDiag diag =
+          shared.emitError(std::get<1>(*linearTypeErrorMsg));
+      diag << "@explicit_destroy and the 'Deinitable' opt-out both give a "
+              "message; remove '@explicit_destroy'";
+      diag.attachNote(declaredDeinitable->getLoc())
+          << "opt-out message written here";
+      setErroneous();
+      return failure();
     }
+    structOp.setLinearTypeErrorMsg(reason.getValue());
   }
 
   // Build canonical trait with constraints for conditional conformance.
@@ -4129,6 +4042,29 @@ LogicalResult StructASTDecl::resolveSignature(Lexer &lexer) {
                        "unconditional conformance to `Deinitable`";
         diag.attachNote(getLoc()) << "Add a `not Deinitable` conformance or "
                                      "remove `@explicit_destroy`";
+        // Teach the user to move the message onto a `not Deinitable` entry.
+        std::string optOut =
+            "not Deinitable else " +
+            getExplicitDestroyMessageSource(explicitDestroyDecoratorNode);
+        if (!findDeinitableEntry(parsedConformances)) {
+          if (!parsedConformances.empty()) {
+            diag.addFixIt(
+                removeExplicitDestroyDecorator(explicitDestroyDecoratorNode));
+            diag.addFixIt(FixIt::insertBeforeToken(
+                parsedConformances.front().loc, optOut + ", "));
+          } else if (!hasConformanceParens) {
+            // Insert right after the previous token, not before the `:` or
+            // `where` that follows, to avoid leaving a space before `(`.
+            const char *insertAt = conformanceListLoc.getPointer();
+            while (llvm::isSpace(insertAt[-1]))
+              --insertAt;
+            SMLoc loc = SMLoc::getFromPointer(insertAt);
+            diag.addFixIt(
+                removeExplicitDestroyDecorator(explicitDestroyDecoratorNode));
+            diag.addFixIt(
+                FixIt(SourceRange::getByteLevel(loc, loc), "(" + optOut + ")"));
+          }
+        }
         setErroneous();
         return failure();
       }
@@ -4146,6 +4082,13 @@ LogicalResult StructASTDecl::resolveSignature(Lexer &lexer) {
         "' does not conform to 'Deinitable' and must be explicitly "
         "destroyed");
   }
+
+  // Reaching here with the decorator means the struct explicitly mentions
+  // `Deinitable` in its conformance list.
+  if (explicitDestroyDecoratorNode && declaredDeinitable)
+    emitExplicitDestroyDeprecation(
+        shared, explicitDestroyDecoratorNode, std::get<0>(*linearTypeErrorMsg),
+        *declaredDeinitable, findDeinitableEntry(parsedConformances));
 
   // Make the decl as signature resolved before we check rp conformance.
   resolvedness = DeclResolvedness::signature;
@@ -4200,9 +4143,8 @@ static FnOp lookupSpecialInit(StructASTDecl &structDecl,
 
   for (ASTDecl *candidate : inits.getIfSuccess()) {
     auto *defDecl = dyn_cast<DefASTDecl>(candidate);
-    if (!defDecl || !defDecl->getOp() ||
-        failed(shared.getDeclResolver().resolveSignature(*candidate,
-                                                         candidate->getLoc())))
+    if (!defDecl || failed(shared.getDeclResolver().resolveSignature(
+                        *candidate, candidate->getLoc())))
       continue;
     FnOp func = defDecl->getOp();
 
@@ -4229,7 +4171,7 @@ static FnOp findFieldwiseInit(StructASTDecl &structDecl) {
                                      structOp.getFieldDecls().end());
   for (ASTDecl *declaration : inits.getIfSuccess()) {
     auto *defDecl = dyn_cast<DefASTDecl>(declaration);
-    if (!defDecl || !defDecl->getOp())
+    if (!defDecl)
       continue;
     auto func = defDecl->getOp();
     auto signature = func.getFuncTypeGenerator();
@@ -4404,12 +4346,11 @@ LogicalResult EnumCaseASTDecl::resolveAndCheckRedefinition(
     auto diag = shared.emitError(getLoc())
                 << "invalid redefinition of '" << caseOp.getName() << "'";
     diag.attachNote(previousDefinition->getLoc()) << "previous definition here";
-    // Leave the decl as `resolve` leaves a malformed case, so that nothing
-    // resolves it.
+    // The duplicate does not declare a case.
     caseOp.erase();
-    setIRValue(std::nullopt);
     setErroneous();
     resolvedness = DeclResolvedness::body;
+    shared.getDeclResolver().eraseDecl(*this);
     return failure();
   }
   return shared.getDeclResolver().resolveSignature(*this, getLoc());
@@ -4483,31 +4424,22 @@ LogicalResult StructASTDecl::resolveBody(Lexer &lexer) {
   if (structOp.isEnum() && failed(StructEmitter(*this).synthesizeEnumMembers()))
     hasBadMember = true;
 
-  // Iterate over all the parsed decls.  in general these won't be signature
-  // resolved, and we don't want to resolve functions.  We do need to resolve
-  // struct fields signatures to understand their type.
-  for (std::pair<StringAttr, TinyPtrVector<ASTDecl *>> decls :
-       getDeclsInScope()) {
-    for (ASTDecl *decl : decls.second) {
-      if (auto *fieldDecl = dyn_cast<StructFieldASTDecl>(decl)) {
-        if (failed(resolver.resolveSignature(*decl, decl->getLoc()))) {
-          hasBadMember = true;
-          continue;
-        }
-        structFields.push_back(fieldDecl);
-      }
-    }
-  }
+  // Synthesize the special members before resolving any field: a field type
+  // can reach back into this struct and expect to find them.
 
   // Determine if there is an explicit conformance to Deinitable.
-  if (std::optional<ConstraintAttr> deinitableConstraint =
-          getConformanceCondition(*this, "Deinitable")) {
+  std::optional<ConstraintAttr> deinitableConstraint =
+      getConformanceCondition(*this, "Deinitable");
+  DefASTDecl *synthesizedDtorDecl = nullptr;
+  if (deinitableConstraint) {
     // Synthesize an empty __deinit__ when the type conforms to
     // Deinitable
     // ([mojo-lang] Accept '__deinit__' as the canonical destructor spelling)
-    // Deinitable but has no explicit destructor.
+    // Deinitable but has no explicit destructor. Its fields are checked once
+    // they are resolved, below.
     if (!shared.typeHasMember(*this, "__deinit__", getLoc()))
-      (void)StructEmitter(*this).synthesizeEmptyDtor(*deinitableConstraint);
+      synthesizedDtorDecl =
+          StructEmitter(*this).synthesizeEmptyDtorStub(*deinitableConstraint);
 
     // If the structure conforms to "Deinitable", we populate the
     // trivial flag.
@@ -4541,6 +4473,26 @@ LogicalResult StructASTDecl::resolveBody(Lexer &lexer) {
           copyFn.getBoundSymbolRef(shared.getEvaluationContext()));
     }
   }
+
+  // Iterate over all the parsed decls.  in general these won't be signature
+  // resolved, and we don't want to resolve functions.  We do need to resolve
+  // struct fields signatures to understand their type.
+  for (std::pair<StringAttr, TinyPtrVector<ASTDecl *>> decls :
+       getDeclsInScope()) {
+    for (ASTDecl *decl : decls.second) {
+      if (auto *fieldDecl = dyn_cast<StructFieldASTDecl>(decl)) {
+        if (failed(resolver.resolveSignature(*decl, decl->getLoc()))) {
+          hasBadMember = true;
+          continue;
+        }
+        structFields.push_back(fieldDecl);
+      }
+    }
+  }
+
+  if (synthesizedDtorDecl)
+    StructEmitter(*this).diagnoseNonDeinitableFields(*synthesizedDtorDecl,
+                                                     *deinitableConstraint);
 
   // If the struct is RegisterPassable, check invariants imposed by it before
   // checking other decorators.  This ensures that we reject invalid
@@ -4700,8 +4652,7 @@ LogicalResult StructASTDecl::resolveBody(Lexer &lexer) {
       for (ASTDecl *childDecl : childDecls) {
         LogicalResult result = success();
         if (auto *fnDecl = dyn_cast<DefASTDecl>(childDecl)) {
-          if (FnOp fnOp = fnDecl->getOp())
-            result = insertDefaultDecl(fnOp, childName, childDecl);
+          result = insertDefaultDecl(fnDecl->getOp(), childName, childDecl);
         } else if (auto *aliasDecl = dyn_cast<AliasASTDecl>(childDecl)) {
           result = insertDefaultDecl(aliasDecl->getOp(), childName, childDecl);
         }
@@ -4711,26 +4662,6 @@ LogicalResult StructASTDecl::resolveBody(Lexer &lexer) {
     }
   }
 
-  // Workaround: the conformances to a trait and to a trait that extends it
-  // aren't forced to be checked in order. `__Enum` extends
-  // `EnumLike`, and when the former's conformance is checked first, its default
-  // implementations of `EnumLike`'s methods cannot find the witnesses for
-  // `EnumLike`'s members. Check `EnumLike`'s conformance now, so that the
-  // witnesses exist by the time `__Enum`'s conformance is checked.
-  // TODO(MOCO-5078): remove once a refining trait's default implementations
-  // resolve in any verification order.
-  if (structOp.isEnum()) {
-    ASTDecl *enumLikeDecl = shared.lookupBuiltinTrait("EnumLike", getLoc());
-    assert(enumLikeDecl &&
-           "`__Enum` resolved, so its parent `EnumLike` exists");
-    ArrayRef<ASTDecl *> conformanceDecls = lookupInCurrentScope(
-        TraitSymbolAttr::get(enumLikeDecl->getSymbolRef()).getFlattenedName());
-    assert(!conformanceDecls.empty() &&
-           "an enum conforms to `EnumLike` through `__Enum`");
-    // The check records a failure on the conformance declaration, where every
-    // later use reads it; the enum itself stays resolvable, as for a struct.
-    (void)resolver.resolveBody(*conformanceDecls.front(), getLoc());
-  }
   return success();
 }
 
@@ -4754,7 +4685,7 @@ LogicalResult StructFieldASTDecl::resolveSignature(Lexer &lexer) {
                         &identifierLoc) ||
       p.parseToken(Token::colon, "struct field declaration must have a type") ||
       parseType(p, type, getStructDecl(), getIndentation(),
-                /*allowUnbound=*/false))
+                TypeStrictness::kConcrete))
     return failure();
 
   if (sugarIsa<TraitType>(type)) {
@@ -4786,6 +4717,13 @@ LogicalResult StructFieldASTDecl::resolveSignature(Lexer &lexer) {
             UnitAttr::get(fieldOp.getContext()));
         continue;
       }
+    }
+    if (isAddressSpaceDecorator(decorator)) {
+      shared.emitError(decorator->getLoc(),
+                       "struct fields can't have an address space; put "
+                       "@__address_space on the 'var' that holds the struct")
+          << SourceRange(decorator->getRangeStart(), decorator->getRangeEnd());
+      continue;
     }
     if (succeeded(structDecorators.processFieldDecorator(decorator, fieldOp)))
       continue;
@@ -4842,7 +4780,9 @@ LogicalResult EnumCaseASTDecl::resolveSignature(Lexer &lexer) {
   // A malformed case declares no case.
   auto removeCase = [&] {
     caseOp.erase();
-    setIRValue(std::nullopt);
+    setErroneous();
+    resolvedness = DeclResolvedness::body;
+    shared.getDeclResolver().eraseDecl(*this);
     return failure();
   };
   auto rejectCase = [&](SMLoc loc) {
@@ -4942,32 +4882,16 @@ LogicalResult EnumCaseASTDecl::resolveSignature(Lexer &lexer) {
     payloadRequirements.push_back({traitName, std::move(assumptions)});
   }
 
-  // `NoneType` as a payload type marks a case without a payload.
-  ASTType noneType =
-      shared.lookupBuiltinType("NoneType", enumDecl, enumDecl.getLoc());
-  assert(!noneType.isTypeCheckErrorType() &&
-         "the builtin module resolved `__Enum`, so it has `NoneType`");
-
   SmallVector<Type> payloadTypes;
   for (ExprNode *typeExpr : payload) {
     IREmitter emitter(enumDecl, EC_Type);
-    ASTType type = emitter.emitExprType(typeExpr, /*allowUnbound=*/false);
+    ASTType type = emitter.emitExprType(typeExpr, TypeStrictness::kConcrete);
     if (!type)
       return failure();
     if (sugarIsa<TraitType>(type)) {
       shared.emitError(typeExpr->getLoc())
           << "enum case payloads do not support trait types; " << type
           << " is a trait, use a concrete type or compile-time generic";
-      return failure();
-    }
-    // TODO(MOCO-5080): `EnumLike` marks a case without a payload with
-    // `NoneType`, so a case cannot carry one; the marker goes away once every
-    // payload is a `Tuple`.
-    if (payload.size() == 1 && type.isEqualCanon(noneType)) {
-      shared.emitError(typeExpr->getLoc())
-          << "enum case payload must not be 'NoneType'; a case without a "
-             "payload is written 'case "
-          << caseName << "'" << typeExpr->getRange();
       return failure();
     }
     // The enum occurring as a payload implies an infinite type/layout.
@@ -5155,6 +5079,7 @@ LogicalResult TraitASTDecl::resolveSignature(Lexer &lexer) {
   // argument; the bare and empty-argument forms are errors, mirroring the
   // handling on `struct`.
   std::optional<std::string> linearTypeErrorMsg;
+  std::optional<SMLoc> explicitDestroyDecoratorLoc;
   for (auto decoratorExpr : decoratorExprs) {
     if (auto *declRefNode = dyn_cast<DeclRefNode>(decoratorExpr.first)) {
       if (declRefNode->spelling == "explicit_destroy") {
@@ -5170,6 +5095,7 @@ LogicalResult TraitASTDecl::resolveSignature(Lexer &lexer) {
           if (failed(parseExplicitDestroyMessage(shared, callNode, message)))
             return failure();
           linearTypeErrorMsg = std::move(message);
+          explicitDestroyDecoratorLoc = callNode->getLoc();
         }
       }
     }
@@ -5185,6 +5111,11 @@ LogicalResult TraitASTDecl::resolveSignature(Lexer &lexer) {
     }
   } else {
     // Trait does not conform to Deinitable, so it is a linear type.
+    if (explicitDestroyDecoratorLoc) {
+      shared.emitWarning(*explicitDestroyDecoratorLoc)
+          << "'@explicit_destroy' on a trait is deprecated; only structs "
+             "support custom destruction messages right now";
+    }
     // Set a default error message if @explicit_destroy wasn't used.
     if (!linearTypeErrorMsg) {
       linearTypeErrorMsg = "unhandled explicitly destroyed type '" +
@@ -5237,6 +5168,8 @@ LogicalResult DefASTDecl::resolveSyntheticSignature() {
   auto &structDecl = cast<StructASTDecl>(*getParentDecl());
   assert(inheritedFnOp.isDefaultedTraitFn() &&
          "Expected trait -> struct default method inheritance");
+
+  createIRSignatureDecls(resolver);
 
   // TODO(MOCO-4712): this can be further simplified too.
   return resolveDefaultedOpFromTrait(resolver, inheritedFnOp, structDecl);
@@ -5358,12 +5291,11 @@ LogicalResult ExtensionASTDecl::resolveSignature(Lexer &lexer) {
     return failure();
   }
 
-  StructDeclOp structDeclOp = structAstDecl->getOp();
   SymbolRefAttr targetStructAttr = structAstDecl->getSymbolRef();
   extensionDeclOp.setTargetStructAttr(targetStructAttr);
 
   // Extension methods use the target struct's self type.
-  setSelfType(StructASTDecl::computeSelfType(structDeclOp));
+  setSelfType(structAstDecl->computeSelfType());
 
   // Use the parent scope to resolve the traits in the conformance list.
   // TODO(MOCO-522): This might need to change once we have parametric traits,
@@ -5422,11 +5354,13 @@ LogicalResult ExtensionASTDecl::resolveBody(Lexer &lexer) {
 
   // Copy struct param decls into the extension, so extension methods and
   // aliases can reference the struct's param decls.
-  for (ParamDeclAttr param : structDeclOp.getParams()) {
+  for (auto [paramIndex, param] : llvm::enumerate(structDeclOp.getParams())) {
     StringAttr demangledName =
         StringAttr::get(getContext(), demangleParameterName(param.getName()));
-    resolver.addFullyResolvedDecl(PValue(ParamDeclRefAttr::get(param)),
-                                  demangledName, getLoc(), this);
+    auto &paramDecl = resolver.addFullyResolvedDecl(
+        PValue(ParamDeclRefAttr::get(param)), demangledName, getLoc(), this);
+    paramDecl.setArgOrParamNumber(static_cast<ssize_t>(paramIndex),
+                                  /*isParameter=*/true);
   }
   // Set extension's parameters to match target struct. This is to make it so
   // the verifier can see the param-decls and be aware of them when it's
@@ -5544,9 +5478,9 @@ LogicalResult ExtensionASTDecl::resolveBody(Lexer &lexer) {
       // Conformances are always created as signature-resolved because there's
       // no less-resolved state for it (see CALROC for more).
 
-      // Extension conformance verification follows the same pattern as structs
-      // and is handled in verifyAndBuildConformance() during ConformanceOp body
-      // resolution. The trait body will be resolved there.
+      // Extension conformances register their members like struct ones do,
+      // when the ConformanceOp body is resolved. The trait body will be
+      // resolved there.
     }
   }
 
@@ -5731,7 +5665,7 @@ ParseResult DeclResolver::resolveBody(TraitType traitType, ASTDecl &traitDecl) {
     for (auto &[name, decls] : parentDecl.getDeclsInScope()) {
       for (ASTDecl *decl : decls) {
         auto *fnDecl = dyn_cast<DefASTDecl>(decl);
-        bool isFunction = fnDecl && fnDecl->getOp();
+        bool isFunction = fnDecl;
         if (!isFunction && !isa<AliasASTDecl>(decl)) {
           // If the decl is not a function or alias, it is an error.
           return emitError(parentDecl.getLoc(), "unexpected decl in trait")
@@ -5783,6 +5717,23 @@ StructASTDecl &ConformanceASTDecl::getStructDecl() const {
   return *structDecl;
 }
 
+TraitASTDecl &ConformanceASTDecl::getTraitDecl() const {
+  return cast<TraitASTDecl>(shared.getDeclResolver().getDeclForTypeSymbol(
+      getOp().getTraitSymbolAttr().getSymbol()));
+}
+
+ConformanceASTDecl *
+StructASTDecl::lookupConformance(TraitSymbolAttr traitSymbol) const {
+  ArrayRef<ASTDecl *> decls =
+      lookupInCurrentScope(traitSymbol.getFlattenedName());
+  if (decls.empty())
+    return nullptr;
+  // TODO: we might need to allow multiple conformance ops for parametric
+  // traits, and we need to filter it here.
+  assert(decls.size() == 1 && "expected exactly one conformance");
+  return &cast<ConformanceASTDecl>(*decls.front());
+}
+
 LogicalResult ConformanceASTDecl::resolveBody(Lexer &) {
   return resolveConformance();
 }
@@ -5793,17 +5744,71 @@ LogicalResult ConformanceASTDecl::resolveSyntheticBody() {
 
 LogicalResult ConformanceASTDecl::resolveConformance() {
   ConformanceOp op = getOp();
-  resolvedness = DeclResolvedness::body;
+  auto &resolver = shared.getDeclResolver();
+  StructASTDecl &structDecl = getStructDecl();
+  auto structDeclOp = structDecl.getOp();
 
   if (ConstraintAttr constraint = op.getConstraintAttr())
     if (!isTriviallyTrueConstraint(constraint))
       insertKnownAssumptions({constraint});
 
-  // Verify conformance explicitly.
-  std::optional<MojoInflightDiag> diag;
+  // Find extensions that target this struct and implement this trait.
+  // This implements a form of the orphan rule: extensions can be defined either
+  // in the same file as the struct or in the same file as the trait. This
+  // ensures that extensions/conformances are local to either the struct or the
+  // trait, preventing conflicting implementations across different files.
+  // TODO(MOCO-522): Turn this into arcana docs!
+  TraitASTDecl &traitDecl = getTraitDecl();
+  TraitSymbolAttr traitSymbol = op.getTraitSymbolAttr();
+  llvm::SmallPtrSet<ASTDecl *, 4> uniqueExtensions;
+  if (auto *structFileScope =
+          structDecl.getNearestDeclOfType<FileModuleASTDecl>())
+    structFileScope->findExtensionsInScopeForStruct(
+        structDecl.getSymbolRef(), uniqueExtensions, traitSymbol);
+  if (auto *traitFileScope =
+          traitDecl.getNearestDeclOfType<FileModuleASTDecl>())
+    traitFileScope->findExtensionsInScopeForStruct(
+        structDecl.getSymbolRef(), uniqueExtensions, traitSymbol);
+  relevantExtensions.assign(uniqueExtensions.begin(), uniqueExtensions.end());
 
-  if (failed(verifyAndBuildConformance(*this, diag)))
+  // Make sure to fully resolve the trait first.
+  if (failed(resolver.resolveBody(traitDecl, getLoc())))
     return failure();
 
+  if (traitDecl.getOp().isRegisterPassable() &&
+      !structDeclOp.isRegisterPassable()) {
+    // Non-RP structs may conditionally conform to RP traits only when the
+    // conformance constraint implies the struct's RegisterPassable constraint.
+    // This guarantees that whenever the conformance is active, the struct is
+    // actually register-passable. Extension conformances skip the ancestor
+    // implication check in `StructASTDecl::resolveSignature`, so this is
+    // their only guard.
+    ConstraintAttr rpConstraint =
+        structDeclOp.getRegisterPassableConstraintAttr();
+    bool conformanceImpliesRP =
+        rpConstraint && op.getConstraintAttr() &&
+        isImplicationProven(rpConstraint.getProposition(),
+                            op.getConstraintAttr().getProposition());
+    if (!conformanceImpliesRP) {
+      shared.emitError(structDecl.getLoc(),
+                       "a struct must be register passable in order to "
+                       "inherit from a register passable trait");
+      return failure();
+    }
+  }
+
+  for (auto &[name, decls] : traitDecl.getDeclsInScope()) {
+    for (ASTDecl *decl : decls) {
+      if (failed(resolver.resolveSignature(*decl, decl->getLoc())))
+        return failure();
+      if (isa<DefASTDecl, AliasASTDecl>(decl))
+        resolver.createConformanceMemberDecl(
+            *this, *decl, getWitnessName(decl->getIfOperation()));
+    }
+  }
   return success();
+}
+
+LogicalResult ConformanceWitnessASTDecl::resolveSyntheticBody() {
+  return verifyConformanceMember(*this);
 }

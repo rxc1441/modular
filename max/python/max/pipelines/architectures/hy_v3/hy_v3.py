@@ -41,26 +41,31 @@ from max.graph import (
     ops,
 )
 from max.graph import Module as GraphModule
-from max.nn.comm import Allreduce, Signals
-from max.nn.comm.ep import EPBatchManager
-from max.nn.data_parallelism import split_batch_replicated
-from max.nn.embedding import VocabParallelEmbedding
+from max.nn._graph_ops.data_parallel import split_batch_replicated
 from max.nn.kv_cache import (
     KVCacheInputsPerDevice,
     KVCacheParamInterface,
     PagedCacheValues,
 )
-from max.nn.layer import LayerList, Module
-from max.nn.linear import MLP as DenseMLP
-from max.nn.linear import ColumnParallelLinear, Linear
-from max.nn.moe import MoE, forward_moe_sharded_layers
-from max.nn.norm import RMSNorm
-from max.nn.rotary_embedding import RotaryEmbedding
-from max.nn.transformer import forward_sequential_layers
-from max.nn.transformer.distributed_transformer import (
+from max.nn.legacy.comm import Allreduce, Signals
+from max.nn.legacy.comm.ep import EPBatchManager
+from max.nn.legacy.embedding import VocabParallelEmbedding
+from max.nn.legacy.layer import LayerList, Module
+from max.nn.legacy.linear import MLP as DenseMLP
+from max.nn.legacy.linear import ColumnParallelLinear, Linear
+from max.nn.legacy.moe import MoE, forward_moe_sharded_layers
+from max.nn.legacy.norm import RMSNorm
+from max.nn.legacy.rotary_embedding import RotaryEmbedding
+from max.nn.legacy.transformer import (
+    DecoderOutputs,
+    forward_sequential_layers,
+    logits_outputs,
+)
+from max.nn.legacy.transformer.distributed_transformer import (
     DistributedLogitsPostprocessMixin,
     forward_sharded_layers,
 )
+from max.nn.outputs import ReturnHiddenStates
 from max.tree import Tree
 
 from .layers.attention import HYV3Attention
@@ -223,6 +228,7 @@ class HYV3TransformerBlock(Module):
         input_row_offsets: list[TensorValue],
         ep_inputs: list[TensorValue | BufferValue] | None = None,
     ) -> list[TensorValue]:
+        """Runs the block over its sharded hidden states."""
         norm_xs = forward_sharded_layers(self.input_layernorm_shards, xs)
         attn_outs = [
             shard(
@@ -363,7 +369,8 @@ class HYV3(DistributedLogitsPostprocessMixin, Module):
         ep_inputs: list[TensorValue | BufferValue] | None = None,
         data_parallel_splits: TensorValue | None = None,
         host_input_row_offsets: TensorValue | None = None,
-    ) -> tuple[TensorValue, ...]:
+    ) -> DecoderOutputs:
+        """Runs the model over the graph inputs."""
         h = self.embed_tokens(tokens, signal_buffers)
 
         freqs_cis_list = [
@@ -433,11 +440,14 @@ class HYV3(DistributedLogitsPostprocessMixin, Module):
             self.lm_head(norm_last_token, signal_buffers)[0],
             DType.float32,
         )
-        return (last_logits,)
+        return logits_outputs(
+            last_logits, None, None, ReturnHiddenStates.NONE, []
+        )
 
     def input_types(
         self, kv_params: KVCacheParamInterface
     ) -> tuple[TensorType | BufferType, ...]:
+        """The graph's input types, in :meth:`__call__`'s order."""
         device_ref = self.devices[0]
 
         tokens_type = TensorType(
@@ -518,7 +528,7 @@ class HYV3(DistributedLogitsPostprocessMixin, Module):
         """
         n_devices = len(self.devices)
 
-        def forward(*inputs: Value[Any]) -> tuple[TensorValue, ...]:
+        def forward(*inputs: Value[Any]) -> DecoderOutputs:
             inputs_iter = iter(inputs)
             tokens = next(inputs_iter)
             input_row_offsets = next(inputs_iter)

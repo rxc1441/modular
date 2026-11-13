@@ -10,6 +10,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
+"""The Qwen3.5 pipeline model."""
 
 from __future__ import annotations
 
@@ -20,28 +21,55 @@ from typing import Any, ClassVar, Literal
 
 import numpy as np
 from max import tree
+from max._artifact.vision import (
+    ModalityLayout,
+    PerClip,
+    PromptText,
+    SmartResize,
+    Span,
+    TemplateMarkers,
+    VideoSmartResize,
+    VisionMetadata,
+)
 from max.driver import Buffer, Device, is_virtual_device_mode
 from max.dtype import DType
 from max.engine import InferenceSession, Model
 from max.graph.buffer_utils import cast_tensors_to
-from max.nn.kv_cache import recurrent_leaf
+from max.nn.kv_cache import KVCacheParamInterface, recurrent_leaf
+from max.nn.legacy.image_preprocess import (
+    image_preprocess_input_types,
+    video_preprocess_input_types,
+)
 from max.pipelines.context import ImageMetadata
 from max.pipelines.lib import (
     ModelInputs,
     ModelOutputs,
+    PipelineConfig,
+    WeightEntry,
 )
 from max.pipelines.lib.graph_specs import GraphRole, GraphSpec
 from max.pipelines.lib.interfaces import AlwaysSignalBuffersMixin
+from max.pipelines.lib.interfaces.pipeline_model import ModelLoadContext
+from max.pipelines.lib.utils import parse_state_dict_from_weights
 from max.pipelines.lib.vision_encoder_cache import VisionEncodeResult
 from max.pipelines.modeling.types import RequestID
 from max.profiler import traced
+from transformers import AutoConfig, PretrainedConfig
 
 from ..llama3.model import Llama3Inputs, LlamaModelBase
 from ..qwen3vl_moe.context import Qwen3VLTextAndVisionContext
+from ..qwen3vl_moe.nn.data_processing import QWEN3VL_MAX_PIXELS
+from ..qwen3vl_moe.nn.video_processing import (
+    QWEN3VL_VIDEO_MAX_PIXELS,
+    QWEN3VL_VIDEO_MIN_PIXELS,
+)
+from ..qwen3vl_moe.tokenizer import VISION_END_TOKEN, VISION_START_TOKEN
 from .batch_processor import Qwen3_5BatchProcessor
 from .model_config import Qwen3_5Config
+from .preprocess_graph import Qwen3_5ImagePreprocess
 from .qwen3_5 import Qwen3_5
 from .vision_packing import Qwen3_5VisionInputs, pack_uncached_images
+from .weight_adapters import qwen3_5_weight_entry
 
 logger = logging.getLogger("max.pipelines")
 
@@ -72,6 +100,7 @@ class Qwen3_5Inputs(Llama3Inputs):
 
     @property
     def buffers(self) -> tuple[Buffer, ...]:
+        """The step's buffers, in the graph's input order."""
         return (
             self.tokens,
             self.input_row_offsets,
@@ -158,6 +187,84 @@ def _check_weights_match(expected: set[str], provided: set[str]) -> None:
         )
 
 
+def _loaded_module(
+    config: Qwen3_5Config, state_dict: dict[str, Any]
+) -> Qwen3_5:
+    module = Qwen3_5(config)
+    _check_weights_match(
+        expected=set(module.raw_state_dict().keys()),
+        provided=set(state_dict.keys()),
+    )
+    module.load_state_dict(
+        state_dict,
+        override_quantization_encoding=True,
+        weight_alignment=1,
+        strict=False,
+    )
+    return module
+
+
+def qwen3_5_vision_metadata(
+    huggingface_config: AutoConfig,
+) -> VisionMetadata | None:
+    """Returns the media layout a Qwen3.5 checkpoint is served with.
+
+    Returns ``None`` for a text-only checkpoint. The chat template writes the vision start and end markers around each
+    placeholder as text, so the spliced runs are bare placeholders.
+    """
+    vision = getattr(huggingface_config, "vision_config", None)
+    if vision is None:
+        return None
+    markers = TemplateMarkers(
+        huggingface_config.vision_start_token_id,
+        huggingface_config.vision_end_token_id,
+    )
+    return VisionMetadata.from_layouts(
+        image=ModalityLayout(
+            patch_size=vision.patch_size,
+            merge_size=vision.spatial_merge_size,
+            # The min_pixels Qwen3VLTokenizer gives its image processor.
+            strategy=SmartResize(
+                min_pixels=65536, max_pixels=QWEN3VL_MAX_PIXELS
+            ),
+            span=Span(huggingface_config.image_token_id),
+            template_markers=markers,
+        ),
+        video=ModalityLayout(
+            patch_size=vision.patch_size,
+            merge_size=vision.spatial_merge_size,
+            strategy=VideoSmartResize(
+                temporal_patch_size=vision.temporal_patch_size,
+                min_pixels=QWEN3VL_VIDEO_MIN_PIXELS,
+                max_pixels=QWEN3VL_VIDEO_MAX_PIXELS,
+            ),
+            span=Span(huggingface_config.video_token_id),
+            template_markers=markers,
+            # The clip budget bounds every frame at once, so a clip's frame
+            # count changes how each frame is resized.
+            video_layout=PerClip(),
+        ),
+        # MAX declares no byte caps for this family; 512 MiB is the serving
+        # engine's own video cap, which real lecture clips need.
+        max_image_bytes=0,
+        max_video_bytes=512 << 20,
+        prompt=PromptText(
+            video_clip_open=VISION_START_TOKEN,
+            video_clip_close=VISION_END_TOKEN,
+        ),
+    )
+
+
+def _preprocess(vision: PretrainedConfig) -> Qwen3_5ImagePreprocess:
+    """Returns the preprocessing module for a checkpoint's vision config."""
+    return Qwen3_5ImagePreprocess(
+        patch_size=vision.patch_size,
+        temporal_patch_size=vision.temporal_patch_size,
+        merge_size=vision.spatial_merge_size,
+        num_position_embeddings=vision.num_position_embeddings,
+    )
+
+
 class Qwen3_5Model(AlwaysSignalBuffersMixin, LlamaModelBase):
     """Qwen3.5 pipeline model implementation.
 
@@ -200,8 +307,75 @@ class Qwen3_5Model(AlwaysSignalBuffersMixin, LlamaModelBase):
     # always has the right input count. Cached: see empty_vision_embeddings.
     _empty_vision_embeddings: list[Buffer] | None = None
 
+    @classmethod
+    def build_module(
+        cls, context: ModelLoadContext
+    ) -> tuple[Qwen3_5, Qwen3_5Config]:
+        """Builds the hybrid model from the checkpoint ``context`` names.
+
+        A caller that sized the cache passes its KV params. A module that
+        encodes no images builds no vision tower, but keeps the 3-axis
+        positions of a checkpoint that has one.
+        """
+        state_dict = parse_state_dict_from_weights(
+            context.pipeline_config, context.weights, context.adapter
+        )
+        config = cls._finalized_config(context, state_dict)
+        return _loaded_module(config, state_dict), config
+
+    @classmethod
+    def weight_entries(
+        cls, context: ModelLoadContext, config: Qwen3_5Config
+    ) -> list[WeightEntry]:
+        """Returns the entry that names the built model's weights.
+
+        Its rules name the whole checkpoint, and the model takes the weights
+        it declares.
+        """
+        del config
+        return [qwen3_5_weight_entry(context.adapter)]
+
+    @classmethod
+    def _finalized_config(
+        cls, context: ModelLoadContext, state_dict: dict[str, Any]
+    ) -> Qwen3_5Config:
+        huggingface_config = context.huggingface_config
+        config = Qwen3_5Config.initialize_from_config(
+            context.pipeline_config,
+            huggingface_config,
+            max_seq_len=context.max_seq_len,
+        )
+        if context.kv_params is not None:
+            assert isinstance(context.kv_params, KVCacheParamInterface)
+            config.kv_params = context.kv_params
+        if not context.encodes_images:
+            # Tokens after an image still take its positions.
+            config.mrope_without_encoder = config.vision_config is not None
+            config.vision_config = None
+        config.finalize(
+            huggingface_config=Qwen3_5Config._get_text_config(
+                huggingface_config
+            ),
+            state_dict=state_dict,
+            return_logits=context.return_logits,
+            return_hidden_states=context.return_hidden_states,
+            norm_method=cls.norm_method,
+            attention_bias=cls.attention_bias,
+        )
+        if context.target_layer_ids:
+            config.target_layer_ids = list(context.target_layer_ids)
+
+        # finalize() reads tie_word_embeddings from the text sub-config,
+        # which inherits PretrainedConfig's default of True.  The correct
+        # value lives on the top-level config.
+        config.tie_word_embeddings = getattr(
+            huggingface_config, "tie_word_embeddings", False
+        )
+        return config
+
     @traced
     def load_model(self, session: InferenceSession) -> Model:
+        """Loads the graphs into ``session`` and returns the decoder."""
         self._session = session
 
         self._input_row_offsets_prealloc: Buffer | None = None
@@ -284,15 +458,7 @@ class Qwen3_5Model(AlwaysSignalBuffersMixin, LlamaModelBase):
         assert self.vision_model is not None
         assert self._session is not None
         vision_outputs = self.vision_model.execute(
-            packed.pixel_values,
-            packed.weights,
-            packed.indices,
-            packed.vision_position_ids,
-            packed.max_grid_size,
-            packed.grid_thw,
-            packed.cu_seqlens,
-            packed.max_seqlen,
-            *self.signal_buffers,
+            *packed.graph_inputs(devices), *self.signal_buffers
         )
         assert isinstance(vision_outputs[0], Buffer)
         embeddings = cast_tensors_to(
@@ -327,51 +493,80 @@ class Qwen3_5Model(AlwaysSignalBuffersMixin, LlamaModelBase):
 
     def _load_state_dict(self) -> dict[str, Any]:
         self._checkpoint = super()._load_state_dict()
+        # One entry names the whole checkpoint; each graph binds its part.
+        entry = qwen3_5_weight_entry(self.adapter)
+        self.weight_naming = {
+            GraphRole.DECODER: (entry,),
+            GraphRole.VISION: (entry,),
+        }
         return self._checkpoint
 
     def _create_model_config(self, state_dict: dict[str, Any]) -> Qwen3_5Config:
-        model_config = Qwen3_5Config.initialize_from_config(
-            self.pipeline_config,
-            self.huggingface_config,
-            max_seq_len=self.max_seq_len,
-        )
-        model_config.finalize(
-            huggingface_config=Qwen3_5Config._get_text_config(
-                self.huggingface_config
-            ),
-            state_dict=state_dict,
-            return_logits=self.return_logits,
-            norm_method=self.norm_method,
-            attention_bias=self.attention_bias,
+        return self._finalized_config(
+            ModelLoadContext.from_pipeline_model(self), state_dict
         )
 
-        # finalize() reads tie_word_embeddings from the text sub-config,
-        # which inherits PretrainedConfig's default of True.  The correct
-        # value lives on the top-level config.
-        model_config.tie_word_embeddings = getattr(
-            self.huggingface_config, "tie_word_embeddings", False
+    @classmethod
+    def vision_metadata_for(
+        cls, pipeline_config: PipelineConfig, config: object
+    ) -> VisionMetadata | None:
+        """Returns the checkpoint's vision metadata."""
+        del config
+        huggingface_config = pipeline_config.model.huggingface_config
+        assert huggingface_config is not None
+        return qwen3_5_vision_metadata(huggingface_config)
+
+    @classmethod
+    def vision_preprocess_spec_for(
+        cls, pipeline_config: PipelineConfig, config: object
+    ) -> GraphSpec | None:
+        """Returns the graph that preprocesses one image for the tower.
+
+        It does what the tokenizer and the vision input packing do.
+        """
+        del config
+        huggingface_config = pipeline_config.model.huggingface_config
+        vision = getattr(huggingface_config, "vision_config", None)
+        if vision is None:
+            return None
+        return GraphSpec(
+            _preprocess(vision),
+            "qwen3_5_vision_preprocess",
+            image_preprocess_input_types(),
+            weights={},
         )
-        return model_config
+
+    @classmethod
+    def vision_preprocess_video_spec_for(
+        cls, pipeline_config: PipelineConfig, config: object
+    ) -> GraphSpec | None:
+        """Returns the graph that preprocesses one temporal patch of a clip.
+
+        It does for the tower what the video processor does. The tower
+        attends within each temporal patch, so a patch is a clip's attention
+        segment.
+        """
+        del config
+        huggingface_config = pipeline_config.model.huggingface_config
+        vision = getattr(huggingface_config, "vision_config", None)
+        if vision is None:
+            return None
+        return GraphSpec(
+            _preprocess(vision),
+            "qwen3_5_vision_preprocess_video",
+            video_preprocess_input_types(vision.temporal_patch_size, 1),
+            weights={},
+        )
 
     def graph_specs(self, model_config: Qwen3_5Config) -> dict[str, GraphSpec]:
-        """Returns the decoder, and the vision encoder unless the checkpoint
-        is text-only, in one compile group."""
-        nn_model = Qwen3_5(model_config)
+        """Returns the decoder and the vision encoder as one compile group.
 
+        A text-only checkpoint has no vision encoder, so the group holds the
+        decoder alone.
+        """
+        nn_model = _loaded_module(model_config, self._checkpoint)
         input_types = self._bind_graph_inputs(
             nn_model.input_tree(self.kv_params)
-        )
-
-        _check_weights_match(
-            expected=set(nn_model.raw_state_dict().keys()),
-            provided=set(self._checkpoint.keys()),
-        )
-
-        nn_model.load_state_dict(
-            self._checkpoint,
-            override_quantization_encoding=True,
-            weight_alignment=1,
-            strict=False,
         )
 
         # Split the processed state dict into vision and LM parts. Vision
@@ -414,13 +609,14 @@ class Qwen3_5Model(AlwaysSignalBuffersMixin, LlamaModelBase):
             specs[GraphRole.VISION] = GraphSpec(
                 vision_encoder,
                 "qwen3_5_vision",
-                vision_encoder.input_types(),
+                vision_encoder.input_tree(),
                 weights=vision_state_dict,
                 group=_COMPILE_GROUP,
             )
         return specs
 
     def execute(self, model_inputs: ModelInputs) -> ModelOutputs:
+        """Runs one decoding step and returns its logits."""
         assert isinstance(model_inputs, Qwen3_5Inputs)
         assert model_inputs.kv_cache_inputs is not None
 

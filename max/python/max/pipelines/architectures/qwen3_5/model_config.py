@@ -17,9 +17,8 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
-from max.driver import Device
 from max.dtype import DType
 from max.graph import DeviceRef
 from max.graph.weights import WeightData
@@ -30,6 +29,7 @@ from max.nn.kv_cache import (
     RecurrentStateParams,
     RecurrentStateRegion,
 )
+from max.nn.outputs import ReturnHiddenStates, ReturnLogits
 from max.nn.quant_config import QuantConfig
 from max.pipelines.kv_cache import cache_dtype_for_encoding
 from max.pipelines.lib import KVCacheConfig, MAXModelConfig, PipelineConfig
@@ -48,6 +48,7 @@ from .state_cache import (
     STATE_CACHE_KEY,
     attn_cache,
     linear_state_regions,
+    ring_len_for_window,
 )
 
 _POOL_DTYPE_MAP = {
@@ -156,14 +157,13 @@ class Qwen3_5Config(Llama3Config, ArchConfigWithVisionCache):
     """Storage dtype override for the linear-attention state pools.
 
     ``None`` (the default) stores both pools at :attr:`compute_dtype`
-    (bfloat16), the configuration every exported artifact and the Mach
-    registry declare. ``float32`` makes a speculated generation follow the
-    exact state trajectory of an unspeculated one — the recurrence rounds to
-    the pool dtype only at a call boundary, so a lossy pool makes the
-    trajectory depend on speculation's chunking — at roughly double the
-    per-request state memory (74.8 to 149.6 MiB for Qwen3.8-27B). Set via the
-    ``state_pool_dtype`` KV-cache config knob; read through
-    :attr:`state_dtype`."""
+    (bfloat16), the configuration every exported artifact declares.
+    ``float32`` makes a speculated generation follow the exact state
+    trajectory of an unspeculated one — the recurrence rounds to the pool
+    dtype only at a call boundary, so a lossy pool makes the trajectory depend
+    on speculation's chunking — at roughly double the per-request state memory
+    (74.8 to 149.6 MiB for Qwen3.8-27B). Set via the ``state_pool_dtype``
+    KV-cache config knob; read through :attr:`state_dtype`."""
 
     # Vision encoder (optional - text-only models leave these None)
     vision_config: VisionConfig | None = None
@@ -174,11 +174,10 @@ class Qwen3_5Config(Llama3Config, ArchConfigWithVisionCache):
 
     ``vision_config`` normally carries two facts at once: that an encoder must
     be built, and that images can appear in a request's context. The fused
-    speculative graph separates them — it never encodes an image, because the
-    encoder ran before the tokens it verifies ever reached it, but a request
-    whose context holds one still needs 3-axis positions for every token after
-    it. Setting this keeps :attr:`Qwen3_5.mrope_enabled` true with
-    ``vision_config`` cleared."""
+    speculative graph separates them — it compiles no encoder and takes the
+    encoder's output as inputs instead, but a request whose context holds an
+    image still needs 3-axis positions for every token after it. Setting this
+    keeps :attr:`mrope_enabled` true with ``vision_config`` cleared."""
 
     image_token_id: int | None = None
     """Token ID used for image placeholders in the input sequence."""
@@ -200,6 +199,10 @@ class Qwen3_5Config(Llama3Config, ArchConfigWithVisionCache):
 
     quant_scheme: Qwen3_5QuantScheme | None = None
     """Which modules are quantized and how; set by :meth:`_parse_quant_config`."""
+
+    linear_attn_scalar_dtypes: dict[str, DType] = field(default_factory=dict)
+    """The dtype the checkpoint stores each gated-DeltaNet scalar weight in,
+    keyed ``A_log``, ``dt_bias`` and ``norm.weight``; set by :meth:`finalize`."""
 
     declared_dtype: DType | None = None
     """The dtype the checkpoint declares for its unquantized tensors.
@@ -227,6 +230,17 @@ class Qwen3_5Config(Llama3Config, ArchConfigWithVisionCache):
         return self.dtype
 
     @property
+    def mrope_enabled(self) -> bool:
+        """Whether the model takes 3-axis M-RoPE positions.
+
+        ``vision_config`` stands in for "an image can appear in context",
+        and :attr:`mrope_without_encoder` keeps them without the tower.
+        """
+        return self.mrope_section is not None and (
+            self.vision_config is not None or self.mrope_without_encoder
+        )
+
+    @property
     def state_dtype(self) -> DType:
         """Storage dtype of the linear-attention state pools.
 
@@ -252,6 +266,30 @@ class Qwen3_5Config(Llama3Config, ArchConfigWithVisionCache):
         if override is not None:
             return _POOL_DTYPE_MAP[override]
         return _declared_dtype(text_config) or DType.bfloat16
+
+    @override
+    def finalize(
+        self,
+        huggingface_config: AutoConfig,
+        state_dict: dict[str, WeightData],
+        return_logits: ReturnLogits,
+        return_hidden_states: ReturnHiddenStates = ReturnHiddenStates.NONE,
+        norm_method: Literal["rms_norm", "layer_norm"] = "rms_norm",
+        attention_bias: bool = False,
+    ) -> None:
+        """Finalizes the config, and records the gated-DeltaNet scalars' dtypes."""
+        super().finalize(
+            huggingface_config,
+            state_dict,
+            return_logits,
+            return_hidden_states,
+            norm_method,
+            attention_bias,
+        )
+        for name, weight in state_dict.items():
+            _, linear_attn, scalar = name.partition(".linear_attn.")
+            if linear_attn and scalar in ("A_log", "dt_bias", "norm.weight"):
+                self.linear_attn_scalar_dtypes.setdefault(scalar, weight.dtype)
 
     @override
     def _parse_quant_config(
@@ -456,10 +494,12 @@ class Qwen3_5Config(Llama3Config, ArchConfigWithVisionCache):
     def _verify_ring_len(cls, pipeline_config: PipelineConfig) -> int:
         """Returns the verify ring length the state cache must hold, or zero.
 
-        Only an architecture whose graph folds a verify ring declares one.
+        A speculative verify records one window of ``K + 1`` tokens in it.
         """
-        del pipeline_config
-        return 0
+        speculative = pipeline_config.speculative
+        if speculative is None:
+            return 0
+        return ring_len_for_window(1 + speculative.draft_width)
 
     @classmethod
     def construct_kv_params(  # type: ignore[override]  # TODO(SERVOPT-1607)
@@ -524,6 +564,7 @@ class Qwen3_5Config(Llama3Config, ArchConfigWithVisionCache):
 
     @staticmethod
     def get_num_layers(huggingface_config: AutoConfig) -> int:
+        """How many layers the text tower has."""
         text_config = Qwen3_5Config._get_text_config(huggingface_config)
         return text_config.num_hidden_layers
 
@@ -570,49 +611,6 @@ class Qwen3_5Config(Llama3Config, ArchConfigWithVisionCache):
             for region in self._linear_regions(ring_len)
             if region.scratch
         )
-
-    def infer_optimal_batch_size(
-        self,
-        devices: list[Device],
-        *,
-        weights_size: int,
-        device_memory_utilization: float,
-        extra_per_request_bytes: int = 0,
-    ) -> int:
-        """Return a memory-safe default `max_batch_size` for this architecture.
-
-        The states get up to half the post-weights utilization budget and the
-        KV absorbs the rest, under the same ``device_memory_utilization``
-        headroom factor as the rest of the pipeline. The halving bounds
-        concurrency; it allocates nothing.
-
-        Falls back to 32—safe for the 27B model on H100/A100 (80 GB)—when
-        the device query fails.
-
-        Args:
-            devices: Loaded devices the model will run on.
-            weights_size: Estimated model weights size in bytes.
-            device_memory_utilization: Headroom factor.
-            extra_per_request_bytes: Per-request state the architecture holds
-                beyond the pool set this config declares -- a speculative
-                arch's verify ring, for one. Added to the divisor so the
-                inferred batch fits what will really be allocated.
-        """
-        per_req = self._per_request_state_bytes() + extra_per_request_bytes
-        try:
-            free_bytes = int(
-                sum(d.stats.get("free_memory", 0) for d in devices)
-            )
-        except Exception:
-            free_bytes = 0
-        if free_bytes <= 0:
-            # Conservative fallback: safe for Qwen3.5-27B on H100/A100 (80 GB).
-            return 32
-        budget = int(free_bytes * device_memory_utilization) - weights_size
-        if budget <= 0:
-            return 1
-        max_batch = max(1, (budget // 2) // per_req)
-        return min(512, max_batch)
 
     @override
     @classmethod

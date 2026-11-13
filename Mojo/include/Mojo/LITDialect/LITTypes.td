@@ -226,6 +226,8 @@ def LIT_StructType : LITType<"Struct", "struct", [
     // make sure the canonical field is set right when the elements are changed.
     AttrBuilder<(ins "SymbolAttr":$name,
                      "ArrayRef<TypedAttr>":$paramValues,
+                     // TODO(MOCO-3542), we probably won't be needing the signature here after fully migration.
+                     // the signature should be imposed on the generator itself.
                      "TypeSignatureType":$signature,
                      "StructType":$canonical)>
   ];
@@ -335,6 +337,8 @@ def LIT_TraitType: LITType<"Trait", "trait",
   let genVerifyDecl = 1;
 
   let extraClassDeclaration = [{
+    void print(AsmPrinter &p, KGENParamPrinter &printer) const;
+
     // Canonicalizing builder helper - declared here, implemented in LITTypes.cpp.
     // Performs canonicalization:
     // - False constraints (proposition = 0) remove the trait slot entirely
@@ -395,6 +399,8 @@ def LIT_MetaType : LITType<"Meta", "meta",
   ];
 
   let extraClassDeclaration = [{
+    void print(AsmPrinter &p, KGENParamPrinter &printer) const;
+
     // Sugar support: non-parameterized types get aliases.
     mlir::OpAsmAliasResult getAlias(raw_ostream &os) const;
 
@@ -407,7 +413,8 @@ def LIT_MetaType : LITType<"Meta", "meta",
 //===----------------------------------------------------------------------===//
 
 def LIT_OriginType : LITType<"Origin", "origin",
-    [DeclareTypeInterfaceMethods<ParameterTypeInterface>,
+    [DeclareTypeInterfaceMethods<ParameterTypeInterface,
+                                 ["supportsUnknownValue"]>,
      DeclareTypeInterfaceMethods<SugaredTypeInterface>]> {
   let summary = "Origin type";
   let description = [{
@@ -425,6 +432,8 @@ def LIT_OriginType : LITType<"Origin", "origin",
   ];
 
   let extraClassDeclaration = [{
+    void print(AsmPrinter &p, KGENParamPrinter &printer) const;
+
     /// Return true if the mutable attribute is known to be the specific
     /// constant.  This returns false if parametric or if the other value.
     bool isMutableKnown(bool value);
@@ -446,6 +455,11 @@ def LIT_OriginType : LITType<"Origin", "origin",
 
     /// Remove any OriginMutCast and Rebind if present.
     static TypedAttr stripMutCastAndRebind(TypedAttr origin);
+
+    /// Returns true when `wider` is at least as wide as `narrower`, i.e.
+    /// `union(wider, mutcast(narrower, wider's mutability))` collapses to
+    /// `wider`; this compares origin sets, not mutability.
+    static bool covers(TypedAttr wider, TypedAttr narrower);
   }];
 }
 
@@ -454,7 +468,8 @@ def LIT_OriginType : LITType<"Origin", "origin",
 //===----------------------------------------------------------------------===//
 
 def LIT_OriginSetType : LITType<"OriginSet", "origin.set",
-    [DeclareTypeInterfaceMethods<ParameterTypeInterface>]> {
+    [DeclareTypeInterfaceMethods<ParameterTypeInterface,
+                                 ["supportsUnknownValue"]>]> {
   let summary = "a singleton type representing a origin set";
   let description = [{
     The `!lit.origin.set` type is a singleton type that represents a origin
@@ -563,7 +578,8 @@ def LIT_RefType : LITType<"Ref", "ref",
 
 class ReferenceElementType<string lhs, string rhs> : TypesMatchWith<
     "reference element type", lhs, rhs,
-    "llvm::cast<RefType>($_self).getElementType()",
+    "llvm::isa<RefType>($_self) ? "
+    "llvm::cast<RefType>($_self).getElementType() : Type()",
     "typeRangeMatches">;
 
 class RefOf<Type type> : ConfinedType<LIT_RefType,

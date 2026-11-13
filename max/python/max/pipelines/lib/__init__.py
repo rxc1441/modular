@@ -20,6 +20,10 @@ from max.config import (
     get_default_max_config_file_section_name,
     resolve_max_config_inheritance,
 )
+from max.driver import (
+    float32_array_to_buffer,
+    float32_to_bfloat16_as_uint16,
+)
 from max.pipelines.sampling import (
     SamplingConfig,
     rejection_sampler,
@@ -37,10 +41,6 @@ from max.pipelines.weights.quant import parse_quant_config
 from max.pipelines.weights.weight_path_parser import WeightPathParser
 
 from .audio_tokenizer import AudioGenerationTokenizer
-from .bfloat16_utils import (
-    float32_array_to_buffer,
-    float32_to_bfloat16_as_uint16,
-)
 from .config import (
     DenoisingCacheConfig,
     DenoisingCacheSettings,
@@ -65,26 +65,17 @@ from .config import (
     supported_encoding_supported_on,
 )
 from .embeddings_pipeline import EmbeddingsPipeline, EmbeddingsPipelineType
-from .graph_specs import (
-    CompiledArtifacts,
-    GraphRole,
-    GraphSpec,
-    compile_graphs,
-    init_graphs,
-)
+from .graph_specs import GraphRole, GraphSpec, compile_and_init_graphs
 from .interfaces import (
     AlwaysSignalBuffersMixin,
     BatchProcessor,
     BatchProcessorRuntime,
-    GraphPipelineModel,
     GraphPipelineModelWithKVCache,
     ModelInputs,
     ModelOutputs,
     ModuleV3MultiGraphPipelineModelWithKVCache,
     ModuleV3Outputs,
-    ModuleV3PipelineModel,
     ModuleV3PipelineModelWithKVCache,
-    MultiGraphPipelineModelWithKVCache,
     PipelineModel,
     PipelineModelWithKVCache,
     RaggedBatchProcessor,
@@ -93,7 +84,7 @@ from .interfaces import (
     process_ragged_kv_outputs,
     ragged_kv_symbolic_inputs,
 )
-from .memory_estimation import MemoryEstimator, MemoryPlan
+from .memory_plan import FreeMemory, MemoryPlan, plan_memory
 from .model_manifest import ModelManifest
 from .pipeline_runtime_config import PipelineRuntimeConfig
 from .pipeline_variants import PixelGenerationPipeline, TextGenerationPipeline
@@ -106,7 +97,6 @@ from .registry import (
     PIPELINE_REGISTRY,
     PipelineModelType,
     RetrievedPipeline,
-    Speculator,
     SupportedArchitecture,
 )
 from .tokenizer import (
@@ -119,6 +109,17 @@ from .tokenizer import (
 )
 from .utils import CompilationTimer, upper_bounded_default
 from .vision_preprocess_cache import VisionPreprocessCache
+from .weight_transform import (
+    Bitcast,
+    CheckpointRole,
+    Ignore,
+    WeightEntry,
+    WeightNaming,
+    WeightRenaming,
+    WeightRule,
+    WeightTransform,
+    apply_weight_entries,
+)
 
 __all__ = [
     "PIPELINE_REGISTRY",
@@ -126,34 +127,33 @@ __all__ = [
     "AudioGenerationTokenizer",
     "BatchProcessor",
     "BatchProcessorRuntime",
+    "Bitcast",
+    "CheckpointRole",
     "CompilationTimer",
-    "CompiledArtifacts",
     "DenoisingCacheConfig",
     "DenoisingCacheSettings",
     "EmbeddingsPipeline",
     "EmbeddingsPipelineType",
-    "GraphPipelineModel",
+    "FreeMemory",
     "GraphPipelineModelWithKVCache",
     "GraphRole",
     "GraphSpec",
     "HuggingFaceRepo",
     "IdentityPipelineTokenizer",
+    "Ignore",
     "KVCacheConfig",
     "KVConnectorConfig",
     "LoRAConfig",
     "MAXConfig",
     "MAXModelConfig",
     "MAXModelConfigBase",
-    "MemoryEstimator",
     "MemoryPlan",
     "ModelInputs",
     "ModelManifest",
     "ModelOutputs",
     "ModuleV3MultiGraphPipelineModelWithKVCache",
     "ModuleV3Outputs",
-    "ModuleV3PipelineModel",
     "ModuleV3PipelineModelWithKVCache",
-    "MultiGraphPipelineModelWithKVCache",
     "OverlapTextGenerationPipeline",
     "PipelineArgs",
     "PipelineConfig",
@@ -171,7 +171,6 @@ __all__ = [
     "RopeType",
     "SamplingConfig",
     "SpeculativeConfig",
-    "Speculator",
     "SupportedArchitecture",
     "SupportedEncoding",
     "SupportsSSMStateWarmup",
@@ -181,9 +180,15 @@ __all__ = [
     "UnifiedEagleOutputs",
     "UnifiedSpecDecodeInputs",
     "VisionPreprocessCache",
+    "WeightEntry",
+    "WeightNaming",
     "WeightPathParser",
+    "WeightRenaming",
+    "WeightRule",
+    "WeightTransform",
+    "apply_weight_entries",
     "build_eos_tracker_for_request",
-    "compile_graphs",
+    "compile_and_init_graphs",
     "convert_max_config_value",
     "deep_merge_max_configs",
     "download_weight_files",
@@ -191,11 +196,11 @@ __all__ = [
     "float32_to_bfloat16_as_uint16",
     "generate_local_model_path",
     "get_default_max_config_file_section_name",
-    "init_graphs",
     "is_float4_encoding",
     "max_tokens_to_generate",
     "parse_quant_config",
     "parse_supported_encoding_from_file_name",
+    "plan_memory",
     "process_ragged_kv_outputs",
     "ragged_kv_symbolic_inputs",
     "rejection_sampler",

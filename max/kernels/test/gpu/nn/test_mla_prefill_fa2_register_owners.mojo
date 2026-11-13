@@ -16,7 +16,7 @@
 from std.math import ceildiv, exp
 from std.testing import assert_almost_equal, assert_equal
 
-from max.gpu.host import DeviceContext, FuncAttribute
+from max.gpu.host import DeviceContext
 from layout import TileTensor, row_major
 from nn.attention.gpu.mla import mla_prefill_single_batch
 from nn.attention.mha_mask import NullMask
@@ -34,11 +34,11 @@ def _mla_prefill_kernel[
     keys: Int,
     query_rows: Int,
 ](
-    q: UnsafePointer[Scalar[dtype], MutAnyOrigin],
+    q: MutPointer[Scalar[dtype], MutAnyOrigin],
     k: k_t,
     v: v_t,
     k_rope: k_rope_t,
-    output: UnsafePointer[Scalar[dtype], MutAnyOrigin],
+    output: MutPointer[Scalar[dtype], MutAnyOrigin],
 ):
     # Keep platform-width Int values inside the GPU, not in its launch ABI.
     mla_prefill_single_batch[
@@ -176,9 +176,6 @@ def _check_mla_prefill[
         grid_dim=(ceildiv(queries, config.block_m()), heads, 1),
         block_dim=config.num_threads(),
         shared_mem_bytes=smem,
-        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(
-            UInt32(smem)
-        ),
     )
     ctx.enqueue_copy(out_host, out_buffer)
     ctx.synchronize()

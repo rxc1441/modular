@@ -10,7 +10,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
-
 """DeepSeek-V4 attention: shared-latent MQA over a sliding window plus CSA.
 
 Reference: ``inference/model.py`` class ``Attention``. The reference has two
@@ -68,9 +67,9 @@ from dataclasses import dataclass
 import numpy as np
 from max.dtype import DType
 from max.graph import DeviceRef, ShardingStrategy, TensorValue, Weight, ops
-from max.nn.kernels import latent_sparse_attention_ragged
-from max.nn.layer import Module
-from max.nn.norm.rms_norm import RMSNorm
+from max.nn._graph_ops import latent_sparse_attention_ragged
+from max.nn.legacy.layer import Module
+from max.nn.legacy.norm.rms_norm import RMSNorm
 
 from ..model_config import DeepseekV4Config
 from .cache import (
@@ -173,8 +172,14 @@ class DeepseekV4Attention(Module):
             shape=(self.n_heads,),
             device=device,
         )
-        self.wq_a = linear_for(
-            config, config.hidden_size, config.q_lora_rank, device
+        # ``wq_a`` and ``wkv`` read the same input, so the adapter stacks them
+        # into one projection (``[wq_a; wkv]`` along N): one GEMM, not two.
+        self.q_lora_rank = config.q_lora_rank
+        self.wqa_wkv = linear_for(
+            config,
+            config.hidden_size,
+            config.q_lora_rank + self.head_dim,
+            device,
         )
         self.q_norm = RMSNorm(
             config.q_lora_rank, DType.float32, config.rms_norm_eps
@@ -182,7 +187,6 @@ class DeepseekV4Attention(Module):
         self.wq_b = linear_for(
             config, config.q_lora_rank, self.n_heads * self.head_dim, device
         )
-        self.wkv = linear_for(config, config.hidden_size, self.head_dim, device)
         self.kv_norm = RMSNorm(
             self.head_dim, DType.float32, config.rms_norm_eps
         )
@@ -218,7 +222,7 @@ class DeepseekV4Attention(Module):
         The query side is cut along heads: ``wq_b`` and ``attn_sink`` per
         head, ``wo_a`` along its groups (a group is a run of whole heads), and
         ``wo_b`` along its input, so each device's output is a partial sum the
-        block all-reduces. The latent side (``wq_a``, ``q_norm``, ``wkv``,
+        block all-reduces. The latent side (``wqa_wkv``, ``q_norm``,
         ``kv_norm``) is shared by every head and stays whole.
         """
         if self.n_heads % num_devices or self.o_groups % num_devices:
@@ -258,12 +262,9 @@ class DeepseekV4Attention(Module):
         """
         b, s = o.shape[0], o.shape[1]
         group_width = self.n_heads * self.head_dim // self.o_groups
-        # The group axis is the only batch dim, tokens are the rows: a rank-3
-        # [g, b*s, d] @ [g, d, r] with no broadcast on either side. The
-        # earlier [b*s, g, 1, d] @ [1, g, d, r] form broadcast wo_a over every
-        # token, and the graph compiler materializes that broadcast as a
-        # constant per layer -- 24.75 GB each at seq=198 -- which ran the B200
-        # out of memory at model setup (ISSUES.md Issue 32).
+        # The group axis is the only batch dim and tokens are the rows, so
+        # neither operand is broadcast. Broadcasting wo_a over tokens would
+        # materialize a per-layer constant that grows with sequence length.
         grouped = ops.transpose(
             ops.reshape(o, [b * s, self.o_groups, group_width]), 0, 1
         )
@@ -275,7 +276,8 @@ class DeepseekV4Attention(Module):
         wo_a = ops.reshape(
             weight, [self.o_groups, self.o_lora_rank, group_width]
         )
-        # [g, b*s, d] @ [g, d, r] -> [g, b*s, r]
+        # The graph compiler folds this transpose into transpose_b, so the
+        # product runs as one batched GEMM over K-major wo_a.
         projected = ops.matmul(grouped, ops.transpose(wo_a, -1, -2))
         flattened = ops.reshape(
             ops.transpose(projected, 0, 1),
@@ -283,10 +285,16 @@ class DeepseekV4Attention(Module):
         )
         return self.wo_b(flattened)
 
-    def latent(self, x: TensorValue, freqs_cis: TensorValue) -> TensorValue:
-        """The shared KV latent for a chunk: normed, rotated, FP8-simulated."""
+    def project(self, x: TensorValue) -> tuple[TensorValue, TensorValue]:
+        """``(wq_a(x), wkv(x))``, sliced out of the one stacked projection."""
+        out = self.wqa_wkv(x)
+        width = int(out.shape[-1])
+        return out[..., : self.q_lora_rank], out[..., self.q_lora_rank : width]
+
+    def latent(self, kv: TensorValue, freqs_cis: TensorValue) -> TensorValue:
+        """The KV latent from ``wkv(x)``: normed, rotated, FP8-simulated."""
         rd = self.rope_head_dim
-        kv = self.kv_norm(self.wkv(x))
+        kv = self.kv_norm(kv)
         kv = apply_rope_tail(kv, freqs_cis, rd)
         # Positive bounds: see the note in rope.py and ISSUES Issue 34. This
         # exact expression, with ``:-rd``, is what produced a latent rolled by
@@ -351,12 +359,13 @@ class DeepseekV4Attention(Module):
         freqs_cis = ops.gather(freqs_table, positions, axis=0)
 
         # Query: low-rank, normed, per-head normed again (weightless), rotated.
-        qr = self.q_norm(self.wq_a(x))
+        q_a, kv_a = self.project(x)
+        qr = self.q_norm(q_a)
         q = ops.reshape(self.wq_b(qr), [1, t, self.n_heads, self.head_dim])
         q = weightless_rms_normalize(q, self.eps)
         q = apply_rope_tail(q, freqs_cis, rd)
 
-        kv = self.latent(x, freqs_cis)
+        kv = self.latent(kv_a, freqs_cis)
         if cache is not None:
             cache.swa.store(
                 index.swa,
@@ -371,11 +380,11 @@ class DeepseekV4Attention(Module):
         index_score: TensorValue | None = None
         if self.compressor is not None:
             ratio = self.compress_ratio
-            x32 = ops.cast(ops.reshape(x, [t, x.shape[2]]), DType.float32)
+            x2 = ops.reshape(x, [t, x.shape[2]])
             windows = rows.windows[ratio]
             stream = compressed_stream(
                 self.compressor,
-                x32,
+                x2,
                 rows,
                 windows,
                 freqs_table,
@@ -391,7 +400,7 @@ class DeepseekV4Attention(Module):
             if self.indexer is not None:
                 idx_stream = compressed_stream(
                     self.indexer.compressor,
-                    x32,
+                    x2,
                     rows,
                     windows,
                     freqs_table,
@@ -400,7 +409,6 @@ class DeepseekV4Attention(Module):
                     cache.idx_comp if cache is not None else None,
                     index,
                 )
-                x2 = ops.reshape(x, [t, x.shape[2]])
                 qr2 = ops.reshape(qr, [t, qr.shape[2]])
                 if cache is not None:
                     index_score = self.indexer.score_cached(

@@ -23,7 +23,7 @@ from max.algorithm import parallelize
 from std.collections.optional import OptionalReg
 from std.os import abort
 from std.builtin.device_passable import DevicePassable
-from std.sys import CompilationTarget, argv, default_accelerator
+from std.sys import CompilationTarget, argv
 
 from max.gpu.host import (
     ConstantMemoryMapping,
@@ -34,9 +34,10 @@ from max.gpu.host import (
     Dim,
     FuncAttribute,
     LaunchAttribute,
+    default_accelerator,
 )
-from max.gpu.host.device_context import _DumpPath
-from max.gpu.host.launch_attribute import (
+from max.gpu.host import _DumpPath
+from max.gpu.host import (
     LaunchAttributeID,
     LaunchAttributeValue,
 )
@@ -179,7 +180,7 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
     ```
     """
 
-    var _ctx: DeviceContext
+    var _ctx: DeviceContext[]
     var _main_stream: DeviceStream
     var _priority_stream: DeviceStream
     var _begin_event: DeviceEvent
@@ -206,10 +207,10 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
 
         # nvshmem and rocshmem behave differently here, nvshmem requires that
         # you set the current context to a device ID corresponding with the
-        # GPU id on the node i.e. if team_my_pe is 3 then DeviceContext.id()
+        # GPU id on the node i.e. if team_my_pe is 3 then `Device.id`
         # should also be 3. rocshmem does this inside the rocshmem_init()
         # call, and each process will launch kernels on the associated pe
-        # from MPI, the DeviceContext.id() will always be 0, but it's
+        # from MPI, the `Device.id` will always be 0, but it's
         # associated with a different GPU in each process.
         var mype = shmem_team_my_pe(team)
         self._ctx = DeviceContext(device_id=Int(mype))
@@ -223,16 +224,16 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
         self._end_event = self._ctx.create_event()
 
         # Store attributes to avoid retrieving them in each collective launch.
-        self._multiprocessor_count = self._ctx.get_attribute(
+        self._multiprocessor_count = self._ctx.device().get_attribute(
             DeviceAttribute.MULTIPROCESSOR_COUNT
         )
 
         self._cooperative = Bool(
-            self._ctx.get_attribute(DeviceAttribute.COOPERATIVE_LAUNCH)
+            self._ctx.device().get_attribute(DeviceAttribute.COOPERATIVE_LAUNCH)
         )
         self._thread_per_gpu = False
 
-    def __init__(out self, ctx: DeviceContext) raises where Self.tcp == False:
+    def __init__(out self, ctx: DeviceContext[]) raises where Self.tcp == False:
         """Initializes a device context with SHMEM support, using one thread
         per GPU.
 
@@ -258,18 +259,18 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
         self._end_event = self._ctx.create_event()
 
         # Store attributes to avoid retrieving them in each collective launch.
-        self._multiprocessor_count = self._ctx.get_attribute(
+        self._multiprocessor_count = self._ctx.device().get_attribute(
             DeviceAttribute.MULTIPROCESSOR_COUNT
         )
 
         self._cooperative = Bool(
-            self._ctx.get_attribute(DeviceAttribute.COOPERATIVE_LAUNCH)
+            self._ctx.device().get_attribute(DeviceAttribute.COOPERATIVE_LAUNCH)
         )
         self._thread_per_gpu = True
 
     def __init__(
         out self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         node_id: Int = -1,
         total_nodes: Int = -1,
         gpus_per_node: Int = -1,
@@ -299,7 +300,7 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
         self._end_event = self._ctx.create_event()
 
         # Store attributes to avoid retrieving them in each collective launch.
-        self._multiprocessor_count = self._ctx.get_attribute(
+        self._multiprocessor_count = self._ctx.device().get_attribute(
             DeviceAttribute.MULTIPROCESSOR_COUNT
         )
         # TODO(MSTDL-1761): add ability to query AMD cooperative launch
@@ -372,7 +373,7 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
     def enqueue_function[
         declared_arg_types: TypeList[Trait=AnyType, ...],
         //,
-        func: def(* args: * declared_arg_types) thin -> None,
+        func: def(*args: *declared_arg_types) thin -> None,
         *actual_arg_types: DevicePassable,
         dump_asm: _DumpPath = False,
         dump_llvm: _DumpPath = False,
@@ -458,7 +459,7 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
     def enqueue_function_collective_checked[
         declared_arg_types: TypeList[Trait=AnyType, ...],
         //,
-        func: def(* args: * declared_arg_types) thin -> None,
+        func: def(*args: *declared_arg_types) thin -> None,
         *actual_arg_types: DevicePassable,
         dump_asm: _DumpPath = False,
         dump_llvm: _DumpPath = False,
@@ -619,7 +620,7 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
         self._ctx.synchronize()
 
     @inline(.always)
-    def get_device_context(self) -> DeviceContext:
+    def get_device_context(self) -> DeviceContext[]:
         """Returns the device context associated with this SHMEMContext.
 
         Returns:
@@ -630,7 +631,7 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
     @staticmethod
     @inline(.always)
     def number_of_devices(
-        *, api: String = String(DeviceContext.default_device_info.api)
+        *, api: String = String(DeviceContext[].default_device_info.api)
     ) -> Int:
         """Returns the number of devices available that support the specified API.
 

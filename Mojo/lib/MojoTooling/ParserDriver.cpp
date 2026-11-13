@@ -16,33 +16,23 @@
 //===----------------------------------------------------------------------===//
 
 #include "Mojo/MojoTooling/ParserDriver.h"
-#include "Mojo/KGENDialect/ParameterEvaluator.h"
 #include "Mojo/LITDialect/LITOps.h"
 #include "Mojo/MojoParser/ASTDecl.h"
 #include "Mojo/MojoParser/DeclResolver.h"
 #include "Mojo/MojoParser/DocString.h"
 #include "Mojo/MojoParser/EntryPoint.h"
 #include "Mojo/MojoParser/Lexer.h"
-#include "Mojo/MojoParser/ModuleLoader.h"
 #include "Mojo/MojoParser/SharedState.h"
-#include "Mojo/MojoTooling/PublicASTDecl.h"
-#include "Mojo/POPDialect/POPDialect.h"
 #include "Mojo/Support/CompilerProfiling.h"
 #include "Mojo/ToolCommon/CompilationOptions.h"
 
-#include "ParserDriverImpl.h"
-#include "Support/DebugInfoDialect/IR/DIBuilder.h"
+#include "MojoToolingInternals.h"
 #include "Support/Filesystem/Paths.h"
-#include "Support/Telemetry/Telemetry.h"
-#include "mlir/Bytecode/Encoding.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OwningOpRef.h"
-#include "mlir/IR/Verifier.h"
-#include "mlir/Support/Timing.h"
-#include "llvm/ADT/ScopeExit.h"
-#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/SourceMgr.h"
 
+#include <deque>
 #include <filesystem>
 
 using namespace M;
@@ -55,13 +45,16 @@ using llvm::SourceMgr;
 // MojoParserContext::Impl
 //===----------------------------------------------------------------------===//
 
-MojoParserContext::Impl::Impl(llvm::SourceMgr &sourceMgr, ParserConfig &config)
-    : sharedState(sourceMgr, config), replLocMapper(sourceMgr) {
+MojoParserContext::Impl::Impl(llvm::SourceMgr &sourceMgr, MLIRContext *context,
+                              const KGEN::CompilationOptions &options,
+                              const FrontendOptions &frontendOptions)
+    : sharedState(sourceMgr, context, options, frontendOptions) {
   // Create the top-level outer decl, which will contain all things we parse.
   module = ModuleOp::create(UnknownLoc::get(sharedState.getContext()));
-  topLevelDecl = &sharedState.declResolver->addDecl(
-      *module, SMLoc(), StringAttr(), /*parentDecl=*/nullptr, LexerCursor(),
-      LexerCursor(), /*indentation=*/-1);
+  topLevelDecl = &cast<TopLevelModuleASTDecl>(sharedState.declResolver->addDecl(
+      module->getOperation(), SMLoc(), StringAttr(),
+      /*parentDecl=*/nullptr, LexerCursor(), LexerCursor(),
+      /*indentation=*/-1));
   sharedState.initialize(*topLevelDecl);
 }
 
@@ -69,8 +62,11 @@ MojoParserContext::Impl::Impl(llvm::SourceMgr &sourceMgr, ParserConfig &config)
 // MojoParserContext
 //===----------------------------------------------------------------------===//
 
-MojoParserContext::MojoParserContext(SourceMgr &sourceMgr, ParserConfig &config)
-    : impl(std::make_unique<Impl>(sourceMgr, config)) {}
+MojoParserContext::MojoParserContext(SourceMgr &sourceMgr, MLIRContext *context,
+                                     const KGEN::CompilationOptions &options,
+                                     const FrontendOptions &frontendOptions)
+    : impl(std::make_unique<Impl>(sourceMgr, context, options,
+                                  frontendOptions)) {}
 
 MojoParserContext::~MojoParserContext() {
   // Finalize any imported bytecode now that we've resolved everything. This
@@ -86,40 +82,8 @@ llvm::SourceMgr &MojoParserContext::getSourceMgr() {
 
 SharedState &MojoParserContext::getSharedState() { return impl->sharedState; }
 
-std::vector<std::string>
-MojoParserContext::getModuleSearchDirectories(unsigned fileId) {
-  std::vector<std::string> searchDirs;
-  impl->sharedState.getModuleLoader().traverseImportDirectories(
-      fileId, [&](StringRef dir) {
-        searchDirs.push_back(dir.str());
-        return WalkResult::advance();
-      });
-  return searchDirs;
-}
-
 const KGEN::CompilationOptions &MojoParserContext::getCompilationOptions() {
   return impl->sharedState.options;
-}
-
-MojoASTDeclRef MojoParserContext::getDecl(MojoASTTypeRef type) {
-  return type.getDecl(impl->sharedState);
-}
-
-MojoASTDeclRef
-MojoParserContext::getTraitDecl(KGEN::TraitSymbolAttr traitSymbol) {
-  return MojoASTDeclRef(&impl->sharedState.declResolver->getDeclForTypeSymbol(
-      traitSymbol.getSymbol()));
-}
-
-MojoASTTypeRef MojoParserContext::concretizeType(MojoASTTypeRef base,
-                                                 ArrayRef<TypedAttr> params,
-                                                 MojoASTTypeRef type) {
-  KGEN::ParameterEvaluator evaluator(
-      cast<StructDeclOp>(base.getDecl(getSharedState()).decl->getIfOperation())
-          .getInputParams(),
-      params);
-
-  return evaluator.replace(evaluator.getReboundType(type.getMLIRType()));
 }
 
 //===----------------------------------------------------------------------===//
@@ -158,7 +122,7 @@ static ASTDecl *buildNestedModuleDecl(std::filesystem::path filepath,
   }
 
   // Create the package using the outermost name.
-  ASTDecl &packageDecl = sharedState.createPackage(
+  PackageASTDecl &packageDecl = sharedState.createPackage(
       filepath.string(), getNameForSourcePackage(filepath));
 
   // Import the file from within the package.
@@ -167,8 +131,7 @@ static ASTDecl *buildNestedModuleDecl(std::filesystem::path filepath,
   path.relativeLevel = 1;
   for (const std::string &name : packageNames)
     path.components.push_back(name);
-  return &sharedState.importModule(
-      path, cast<PackageASTDecl>(packageDecl).getOp(), SMLoc());
+  return &sharedState.importModule(path, packageDecl.getOp(), SMLoc());
 }
 
 /// Create an ASTDecl for the given file module.
@@ -228,8 +191,8 @@ static ASTDecl *buildModuleOrPackageDecl(const std::filesystem::path &path,
   return buildPackageDecl(path, sharedState);
 }
 
-MojoASTDeclRef MojoParserContext::parseFile(unsigned fileId,
-                                            bool eraseUnparsedDecls) {
+ASTDecl *MojoParserContext::parseFile(unsigned fileId,
+                                      bool eraseUnparsedDecls) {
   llvm::SourceMgr &sourceMgr = getSourceMgr();
 
   const llvm::MemoryBuffer *sourceBuf = sourceMgr.getMemoryBuffer(fileId);
@@ -241,7 +204,7 @@ MojoASTDeclRef MojoParserContext::parseFile(unsigned fileId,
   if (eraseUnparsedDecls)
     impl->sharedState.declResolver->eraseUnparsedDecls();
 
-  return MojoASTDeclRef(moduleDecl);
+  return moduleDecl;
 }
 
 /// Resolves an unparsed decl enough for the language server to operate. We
@@ -277,7 +240,7 @@ void M::resolveForLSP(DeclResolver &resolver, ASTDecl &decl) {
   }
 }
 
-MojoASTDeclRef MojoParserContext::parseFileForLSP(unsigned fileId) {
+ASTDecl *MojoParserContext::parseFileForLSP(unsigned fileId) {
   llvm::SourceMgr &sourceMgr = getSourceMgr();
 
   const llvm::MemoryBuffer *sourceBuf = sourceMgr.getMemoryBuffer(fileId);
@@ -288,7 +251,7 @@ MojoASTDeclRef MojoParserContext::parseFileForLSP(unsigned fileId) {
   resolveForLSP(*impl->sharedState.declResolver, *moduleDecl);
   resolveSignaturesForLSP(*impl->sharedState.declResolver);
 
-  return MojoASTDeclRef(moduleDecl);
+  return moduleDecl;
 }
 
 void M::resolveSignaturesForLSP(DeclResolver &resolver) {
@@ -328,7 +291,7 @@ void M::resolveSignaturesForLSP(DeclResolver &resolver) {
       // only resolution leaves the body empty. resolveBody materializes the
       // body from bytecode, satisfying the invariant and making the op's
       // members visible to LSP queries.
-      if (isa_and_nonnull<LIT::FnOp>(parsedDecl->getIfOperation()))
+      if (isa_and_nonnull<DefASTDecl>(parsedDecl))
         (void)resolver.resolveSignature(*parsedDecl, parsedDecl->getLoc());
       else
         (void)resolver.resolveBody(*parsedDecl, parsedDecl->getLoc());
@@ -342,8 +305,7 @@ void MojoParserContext::ensureSignaturesResolved() {
   resolveSignaturesForLSP(*impl->sharedState.declResolver);
 }
 
-MojoASTDeclRef
-MojoParserContext::parsePackage(const std::filesystem::path &path) {
+ASTDecl *MojoParserContext::parsePackage(const std::filesystem::path &path) {
   // Check that the path is actually a package.
   if (!(Filesystem::isMojoSourcePackagePath(path) ||
         Filesystem::isMojoBinaryPackagePath(path)))
@@ -351,7 +313,7 @@ MojoParserContext::parsePackage(const std::filesystem::path &path) {
   return parseFileOrPackage(path);
 }
 
-MojoASTDeclRef
+ASTDecl *
 MojoParserContext::parseFileOrPackage(const std::filesystem::path &path) {
   ASTDecl *moduleDecl = buildModuleOrPackageDecl(path, impl->sharedState);
   if (!moduleDecl)
@@ -359,10 +321,10 @@ MojoParserContext::parseFileOrPackage(const std::filesystem::path &path) {
   impl->sharedState.declResolver->resolveAllReferencedFrom(*moduleDecl);
   impl->sharedState.declResolver->eraseUnparsedDecls();
 
-  return MojoASTDeclRef(moduleDecl);
+  return moduleDecl;
 }
 
-MojoASTDeclRef MojoParserContext::parseFileOrPackageNonRecursive(
+ASTDecl *MojoParserContext::parseFileOrPackageNonRecursive(
     const std::filesystem::path &path) {
   ASTDecl *moduleDecl = buildModuleOrPackageDecl(path, impl->sharedState);
   if (!moduleDecl)
@@ -370,45 +332,7 @@ MojoASTDeclRef MojoParserContext::parseFileOrPackageNonRecursive(
 
   // Resolve just the top-level decl.
   (void)impl->sharedState.declResolver->resolveBody(*moduleDecl, SMLoc());
-  return MojoASTDeclRef(moduleDecl);
-}
-
-MojoASTDeclRef MojoParserContext::parseIsolatedFileOrPackage(
-    const std::filesystem::path &path) {
-  ASTDecl *moduleDecl = buildModuleOrPackageDecl(path, impl->sharedState);
-  if (!moduleDecl) {
-    return nullptr;
-  }
-
-  bool isPackage = isa<PackageASTDecl>(moduleDecl);
-
-  std::deque<ASTDecl *> worklist({moduleDecl});
-  while (!worklist.empty()) {
-    auto decl = worklist.back();
-    worklist.pop_back();
-
-    if (isPackage) {
-      if (auto parent = decl->getNearestDeclOfType<PackageOp>();
-          parent != moduleDecl)
-        continue;
-    } else {
-      if (auto parent = decl->getNearestDeclOfType<FileModuleOp>();
-          parent != moduleDecl) {
-        continue;
-      }
-    }
-
-    (void)impl->sharedState.declResolver->resolveBody(*decl, SMLoc());
-    for (auto &[_, decls] : decl->getDeclsInScope()) {
-      for (ASTDecl *childDecl : decls) {
-        if (childDecl->getParentDecl() == decl) {
-          worklist.push_front(childDecl);
-        }
-      }
-    }
-  }
-
-  return MojoASTDeclRef(moduleDecl);
+  return moduleDecl;
 }
 
 bool MojoParserContext::wasErrorEmitted() const {

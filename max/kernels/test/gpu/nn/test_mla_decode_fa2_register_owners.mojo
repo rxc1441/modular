@@ -18,7 +18,7 @@ from std.sys import size_of
 from std.testing import assert_almost_equal, assert_equal
 from std.utils.numerics import get_accum_type
 
-from max.gpu.host import DeviceContext, FuncAttribute
+from max.gpu.host import DeviceContext
 from layout import TileTensor, row_major
 from nn.attention.gpu.mla import mla_decoding_single_batch
 from nn.attention.mha_mask import NullMask
@@ -37,11 +37,11 @@ comptime num_threads = (BM // WM) * (BN // WN) * 32
 def _mla_decode_kernel[
     dtype: DType, k_t: MHAOperand, num_keys: Int
 ](
-    q: UnsafePointer[Scalar[dtype], MutAnyOrigin],
+    q: MutPointer[Scalar[dtype], MutAnyOrigin],
     k: k_t,
-    output: UnsafePointer[Scalar[dtype], MutAnyOrigin],
-    exp_sum: UnsafePointer[Scalar[get_accum_type[dtype]()], MutAnyOrigin],
-    qk_max: UnsafePointer[Scalar[get_accum_type[dtype]()], MutAnyOrigin],
+    output: MutPointer[Scalar[dtype], MutAnyOrigin],
+    exp_sum: MutPointer[Scalar[get_accum_type[dtype]()], MutAnyOrigin],
+    qk_max: MutPointer[Scalar[get_accum_type[dtype]()], MutAnyOrigin],
 ):
     # Keep platform-width Int values inside the GPU launch boundary.
     mla_decoding_single_batch[
@@ -107,15 +107,12 @@ def _check_mla_decode[dtype: DType, keys: Int](ctx: DeviceContext) raises:
     ctx.enqueue_function[kernel](
         q_buffer.unsafe_ptr().as_unsafe_any_origin(),
         k,
-        (out_buffer.unsafe_ptr() + guard).as_unsafe_any_origin(),
+        out_buffer.unsafe_ptr().unsafe_offset(guard).as_unsafe_any_origin(),
         exp_sum_buffer.unsafe_ptr().as_unsafe_any_origin(),
         qk_max_buffer.unsafe_ptr().as_unsafe_any_origin(),
         grid_dim=(1, 1, 1),
         block_dim=num_threads,
         shared_mem_bytes=smem,
-        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(
-            UInt32(smem)
-        ),
     )
     ctx.enqueue_copy(out_host, out_buffer)
     ctx.synchronize()

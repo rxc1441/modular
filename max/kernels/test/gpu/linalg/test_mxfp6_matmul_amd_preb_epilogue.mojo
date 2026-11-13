@@ -67,7 +67,7 @@ def _run_case[
     comptime scale_K = K_static // MXFP6_SF_VECTOR_SIZE
     comptime SENTINEL = Float32(-12345.0)
 
-    print("  ", name, " M=", M_static, " N=", N_static, " K=", K_static)
+    print(t"   {name}  M= {M_static}  N= {N_static}  K= {K_static}")
 
     var a_h = ctx.enqueue_create_host_buffer[.uint8](M_static * K_BYTES)
     var b_h = ctx.enqueue_create_host_buffer[.uint8](N_static * K_BYTES)
@@ -120,16 +120,16 @@ def _run_case[
         b_pre_d, row_major(Idx[N_static], Idx[K_BYTES])
     )
     var sfa_tt = TileTensor[mut=False](
-        sfa_d.unsafe_ptr().bitcast[Float8_e8m0fnu](),
+        sfa_d.unsafe_ptr().unsafe_bitcast[Float8_e8m0fnu](),
         row_major(M_static, Idx[scale_K]),
     )
     var sfb_pre_tt = TileTensor[mut=False](
-        sfb_pre_d.unsafe_ptr().bitcast[Float8_e8m0fnu](),
+        sfb_pre_d.unsafe_ptr().unsafe_bitcast[Float8_e8m0fnu](),
         row_major(Idx[N_static], Idx[scale_K]),
     )
 
     var sfb_raw_tt = TileTensor[mut=False](
-        sfb_raw_d.unsafe_ptr().bitcast[Float8_e8m0fnu](),
+        sfb_raw_d.unsafe_ptr().unsafe_bitcast[Float8_e8m0fnu](),
         row_major(Idx[N_static], Idx[scale_K]),
     )
     var b_row_tt = TileTensor[mut=False](
@@ -157,7 +157,7 @@ def _run_case[
         _dtype: DType, width: SIMDLength, *, alignment: Int
     ](idx: Coord, val: SIMD[_dtype, width]) {var out_tt}:
         comptime assert idx.rank == 2, "the matmul epilogue contract is rank 2"
-        out_tt.store[width=width](idx, rebind[SIMD[DType.float32, width]](val))
+        out_tt.store(idx, rebind[SIMD[DType.float32, width]](val))
 
     var direct_h = ctx.enqueue_create_host_buffer[.float32](M_static * N_static)
     var out_host = ctx.enqueue_create_host_buffer[.float32](M_static * N_static)
@@ -242,14 +242,8 @@ def _assert_matches_direct[
         if direct_h[i] != out_host[i]:
             if mismatches < 3:
                 print(
-                    "      [",
-                    i // N_static,
-                    ",",
-                    i % N_static,
-                    "] direct=",
-                    direct_h[i],
-                    " epilogue=",
-                    out_host[i],
+                    t"      [ {i // N_static} , {i % N_static} ] direct="
+                    t" {direct_h[i]}  epilogue= {out_host[i]}"
                 )
             mismatches += 1
     assert_equal(mismatches, 0)

@@ -36,7 +36,7 @@ from layout import (
     row_major,
 )
 from layout.tile_tensor import stack_allocation
-from layout.tile_layout import Layout as _NewLayout
+from layout.layout import Layout as _NewLayout
 from layout.tile_io import GenericToLocalTileCopier
 from std.collections import OptionalReg
 from std.utils import IndexList
@@ -54,6 +54,13 @@ from extensibility import (
 )
 
 from ._tile_fusion import _tile_store_consumer
+
+comptime SM100 = (
+    extensibility.ACCELERATOR
+    & extensibility.CUDA
+    & extensibility.arch("sm_100a")
+)
+"""Holds for CUDA devices with the `sm_100a` architecture."""
 
 
 @fieldwise_init
@@ -169,7 +176,7 @@ struct _NaiveMatmulTileAdapter[
     var tile_consumer: Self.TileConsumerType
 
     @inline(.always)
-    def __call__(self) capturing:
+    def __call__(self):
         comptime TM = Self.tile_shape[0]
         comptime TN = Self.tile_shape[1]
 
@@ -186,8 +193,8 @@ struct _NaiveMatmulTileAdapter[
         var acc = Scalar[Self.c_dtype](0)
         for k in range(self.k_dim):
             acc += (
-                self.a.load[width=1](Coord(row, k)).cast[Self.c_dtype]()
-                * self.b.load[width=1](Coord(k, col)).cast[Self.c_dtype]()
+                self.a.load((row, k)).cast[Self.c_dtype]()
+                * self.b.load((k, col)).cast[Self.c_dtype]()
             )
 
         # Driver-owned per-thread output fragment, allocated in LOCAL (so the
@@ -207,12 +214,12 @@ struct _NaiveMatmulTileAdapter[
         ](row_major[1, 1]())
         # TODO(jtodd): comptime assert/where the epilogue address space
         var dst = TileTensor(
-            dst_local._storage.address_space_cast[
+            dst_local._storage.unsafe_address_space_cast[
                 Self.TileOperationType.src_address_space
             ]().unsafe_origin_cast[MutAnyOrigin](),
             row_major[1, 1](),
         )
-        dst.store[width=1](Coord(0, 0), acc)
+        dst.store((0, 0), acc)
 
         # Non-terminal `TileOperation` transform (matmul+add, case 5), if bound,
         # telling it the thread layout this call runs over (so it can build its
@@ -249,27 +256,26 @@ struct _NaiveMatmulTileAdapter[
 # resolves to the generic SIMD `mo.matmul` and only the tile-codegen path
 # (flag on) selects this kernel. Expected to be removed once the real tile
 # matmul lands and the tile-codegen transition completes (see GEX-3919).
-@extensibility.register("mo.matmul", type="gpu", api="cuda", arch="sm_100a")
+@extensibility.register("mo.matmul", SM100)
 struct MatmulTileSM100:
     @staticmethod
     def execute[
         transpose_b: Bool,
         packed_b: Bool,
         has_epilogue_fusion: Bool,
-        target: StaticString,
         _trace_name: StaticString,
     ](
         c: _FusedComputeOutputTileTensor[rank=2, ...],
         a: InputTensor[rank=2, ...],
         b: InputTensor[rank=2, ...],
         ctx: DeviceContext,
-    ) capturing raises:
+    ) raises:
         # The tile programming model (`tile_based_fusion=True`) binds `c` to
         # `_FusedComputeOutputTile`, and the selection filter routes the op to
         # this sm_100a registration. Naive, correctness-only GPU matmul on MAX's
         # own Mojo kernel (no vendor BLAS); see `_NaiveMatmulTileAdapter`. Tested
         # at (M, N, K) = (256, 256, 256) f32 on B200.
-        comptime assert is_gpu[target](), "tile-codegen matmul is GPU-only"
+        comptime assert ctx.target.is_gpu(), "tile-codegen matmul is GPU-only"
         comptime assert (
             not transpose_b
         ), "tile-codegen matmul only supports transpose_b=False"
@@ -282,7 +288,9 @@ struct MatmulTileSM100:
         # `get_kernel_tile_shape` default, and that shape must be threaded into
         # the fusion emitter so the epilogue conforms to it — instead of the
         # driver and emitter each independently reading `get_kernel_tile_shape`.
-        comptime tile_shape = get_kernel_tile_shape[c.dtype, target]()
+        comptime tile_shape = get_kernel_tile_shape[
+            c.dtype, ctx.target.device_kind_label()
+        ]()
         comptime TM = tile_shape[0]
         comptime TN = tile_shape[1]
 

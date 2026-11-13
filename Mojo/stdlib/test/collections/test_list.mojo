@@ -23,6 +23,7 @@ from test_utils import (
     NonMovable,
     Observable,
     TriviallyCopyableMoveCounter,
+    check_niches,
     check_write_to,
 )
 from std.testing import (
@@ -267,7 +268,7 @@ def test_list_reverse_property_test() raises:
         for a, b in zip(forward, reversed(rev)):
             assert_equal(a, b)
 
-    PropTest().test[properties](List[Int].strategy(Int.strategy()))
+    PropTest().test(List[Int].strategy(Int.strategy()), properties)
 
 
 def test_list_reverse() raises:
@@ -1291,12 +1292,11 @@ def test_uninit_ctor() raises:
 
 
 def _test_copyinit_trivial_types[dt: DType]() raises:
-    comptime sizes = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
+    var sizes: List[Int] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
     assert_equal(len(sizes), 10)
     var test_current_size = 1
 
-    comptime for sizes_index in range(len(sizes)):
-        comptime current_size = sizes[sizes_index]
+    for current_size in sizes:
         var x = List[Scalar[dt]]()
         for i in range(current_size):
             x.append(Scalar[dt](i))
@@ -1457,6 +1457,24 @@ struct Pinned(not Movable):
 def test_list_non_movable() raises:
     var empty = List[Pinned]()
     assert_equal(len(empty), 0)
+
+
+def test_list_niche() raises:
+    comptime ListType = List[String]
+    assert_equal(ListType.niche_count(), Int.MAX)
+    assert_equal(size_of[Optional[ListType]](), size_of[ListType]())
+    check_niches[ListType]()
+
+    var some = Optional[ListType](["a", "b"])
+    assert_true(some)
+    assert_equal(some.value(), ["a", "b"])
+
+    var empty = Optional(ListType())
+    assert_true(empty)
+    assert_equal(len(empty.value()), 0)
+
+    var none = Optional[ListType](None)
+    assert_false(none)
 
 
 # ===-------------------------------------------------------------------===#

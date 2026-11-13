@@ -10,9 +10,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
+"""Compresses one attention stream over the batch's closed windows.
 
-"""One compressed stream: its state leaf, its zone leaf, and the windows that
-close in the current batch.
+One compressed stream: its state leaf, its zone leaf, and the windows that close
+in the current batch.
 
 Both the attention's compressor and the indexer's run this, each against its
 own pair of leaves. Given a ragged batch (:class:`~.ragged.RaggedRows`) and
@@ -176,7 +177,7 @@ class CompressedStream:
 
 def compressed_stream(
     compressor: DeepseekV4Compressor,
-    x32: TensorValue,
+    x: TensorValue,
     rows: RaggedRows,
     windows: WindowRows,
     freqs_table: TensorValue,
@@ -189,7 +190,7 @@ def compressed_stream(
 
     Args:
         compressor: The stream's compressor (attention's or the indexer's).
-        x32: ``[T, hidden]`` float32 block input.
+        x: ``[T, hidden]`` block input in the activation dtype.
         rows: The batch's token bookkeeping.
         windows: The candidate windows for ``compressor.compress_ratio``.
         freqs_table: The layer's full rotary table.
@@ -204,7 +205,7 @@ def compressed_stream(
     assert windows.ratio == ratio
     assert layer.zone is not None
 
-    kv_proj, score_proj = compressor.projections(x32)
+    kv_proj, score_proj = compressor.projections(x)
     cap = ceildiv(max_seq_len, ratio)
     if state_leaf is None:
         # Every position is in the chunk. Rows past a request's end are

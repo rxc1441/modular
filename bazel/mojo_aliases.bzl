@@ -9,6 +9,10 @@ _PACKAGES = {
 _EXTRA_ALIASES = {
     "__init__.mojo": "Mojo/stdlib/std:__init__.mojo",
     "std_srcs": "Mojo/stdlib/std:std_srcs",
+    # The `max` package the HAL DeviceContext's exports compile against. A
+    # plugin backend whose accelerator the generic HAL `max` can't resolve
+    # overrides it with its own HAL package.
+    "hal_device_context_max": "max/mojo/max/_driver/max_license:max",
 }
 
 _MAX_PACKAGES = {
@@ -38,23 +42,13 @@ _MAX_PACKAGES = {
     "max_mojo": "mojo/max",
 }
 
-# Packages the open-source build substitutes with their prebuilt equivalents
-# from `@modular_wheel`, via `_process_mojo_deps` in //bazel:api.bzl. A target
-# that depends on one of these builds publicly, but only against the wheel.
+# Packages outside the `@mojo` aliases above that `ALL_MOJOPKGS` and
+# `PROD_MOJOPKGS` include. Both build from source in the open-source tree.
 #
-# Prefer the `internal_kernel_packages` attribute below for anything new: a
-# package listed there is simply absent from the open-source build, which keeps
-# that build standalone.
-INTERNAL_PACKAGES = [
-    "//Kernels/lib/attn_res",
-    "//Kernels/lib/kda",
-    "//Kernels/lib/matmul_rs",
-    "//Kernels/lib/mega_ffn",
-    "//Kernels/lib/msa",
-    "//Kernels/lib/qsa",
-    "//max/driver/src/max_license/_hal",
-    "//max/driver/src/max_license/machine",
-]
+# Kernel packages that exist only in the internal build go in the
+# `internal_kernel_packages` attribute instead: a package listed there is
+# simply absent from the open-source build, which keeps that build standalone.
+INTERNAL_PACKAGES = []
 
 # Packages that are marked testonly and cannot be used by production targets
 _TESTONLY_MAX_PACKAGES = ["testdata"]

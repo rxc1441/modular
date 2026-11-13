@@ -46,21 +46,24 @@ from .cache_params import (
     RecurrentStateBuffer,
     RecurrentStateParams,
     RecurrentStateRegion,
-    ScratchKVLeafRegion,
+    ScratchRecurrentKVLeafRegion,
     compute_max_seq_len_fitting_in_cache,
     compute_num_device_blocks,
     estimated_memory_size,
+    max_pages_per_request,
     packed_page_stride,
     recurrent_leaf,
     recurrent_leaves,
     spec_decode_cache_slack,
 )
 from .input_types import (
+    MIXED_STEP_SPLIT_SIZE,
     KVCacheInputs,
     KVCacheInputsPerDevice,
     PagedCacheValues,
     RecurrentLeafInputs,
     RecurrentStateInputsPerDevice,
+    SplitKVHeadDims,
 )
 from .metrics import KVCacheMetrics
 from .utils import (
@@ -74,6 +77,7 @@ from .utils import (
 )
 
 __all__ = [
+    "MIXED_STEP_SPLIT_SIZE",
     "PACKED_PAGE_STRIDE",
     "AttnKey",
     "AttnKeyInterface",
@@ -113,11 +117,13 @@ __all__ = [
     "RecurrentStateInputsPerDevice",
     "RecurrentStateParams",
     "RecurrentStateRegion",
-    "ScratchKVLeafRegion",
+    "ScratchRecurrentKVLeafRegion",
+    "SplitKVHeadDims",
     "build_max_lengths_tensors",
     "compute_max_seq_len_fitting_in_cache",
     "compute_num_device_blocks",
     "estimated_memory_size",
+    "max_pages_per_request",
     "packed_page_stride",
     "padded_lut_cols",
     "recurrent_leaf",

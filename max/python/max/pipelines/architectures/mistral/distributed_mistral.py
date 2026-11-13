@@ -23,15 +23,16 @@ from pathlib import Path
 from typing import Any
 
 from max import tree
-from max.graph import Graph, TensorValue, Type, Value
+from max.graph import Graph, Type, Value
 from max.graph import Module as GraphModule
-from max.nn.attention import TensorParallelAttentionWithRope
-from max.nn.embedding import VocabParallelEmbedding
 from max.nn.kv_cache import KVCacheInputsPerDevice
-from max.nn.linear import MLP, ColumnParallelLinear
-from max.nn.norm import RMSNorm
-from max.nn.rotary_embedding import RotaryEmbedding
-from max.nn.transformer import (
+from max.nn.legacy.attention import TensorParallelAttentionWithRope
+from max.nn.legacy.embedding import VocabParallelEmbedding
+from max.nn.legacy.linear import MLP, ColumnParallelLinear
+from max.nn.legacy.norm import RMSNorm
+from max.nn.legacy.rotary_embedding import RotaryEmbedding
+from max.nn.legacy.transformer import (
+    DecoderOutputs,
     DistributedTransformer,
     DistributedTransformerBlock,
 )
@@ -167,7 +168,7 @@ class DistributedMistral(DistributedTransformer):
             input_row_offsets: Value[Any],
             return_n_logits: Value[Any],
             *variadic_args: Value[Any],
-        ) -> tuple[TensorValue, ...]:
+        ) -> DecoderOutputs:
             signal_buffers = [v.buffer for v in variadic_args[:n_devices]]
             kv_collections = tree.leaves(
                 self.kv_params.unflatten_kv_inputs(

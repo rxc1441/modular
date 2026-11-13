@@ -10,7 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
-# The corrected launches for `footgun.mojo` (via `host_arg=`).
+# The corrected launch for `footgun.mojo` (via `host_args=`), plus a capture
+# that is already device-valid.
 # See max/docs/internal/max-serve/device-passable-closures.md.
 
 from extensibility import InputFusion, InputTensor, StaticTensorSpec
@@ -43,11 +44,11 @@ struct AffineRead(InputFusion):
 
 
 # The only kernel. `CbType` is deliberately not `DevicePassable`: this kernel is
-# compiled over the host callable, and `host_arg=` delivers exactly that.
+# compiled over the host callable, and `host_args=` delivers exactly that.
 def read_host_closure[
     CbType: ImplicitlyCopyable & RegisterPassable & def(Int) -> Float32
-](dst: MutPointer[Float32, MutAnyOrigin], n: Int32, cb: CbType):
-    var i = Int(global_idx.x)
+](dst: MutPointer[Float32, MutUntrackedOrigin], n: Int32, cb: CbType):
+    var i = global_idx.x
     if i >= Int(n):
         return
     dst[unsafe_offset=i] = cb(i)
@@ -81,7 +82,11 @@ def corrected_not_rewrite_when_should(ctx: DeviceContext) raises:
         return tile[i][0]
 
     ctx.enqueue_function[read_host_closure[type_of(read_fn)]](
-        out, Int32(N), host_arg=read_fn, grid_dim=1, block_dim=N
+        out,
+        Int32(N),
+        host_args=(read_fn,),
+        grid_dim=1,
+        block_dim=N,
     )
     check("not_rewrite_when_should", out)
     _ = src_buf
@@ -102,7 +107,11 @@ def corrected_rewrite_when_should_not(ctx: DeviceContext) raises:
     # No encoding, so `in_fusion` survives and the kernel reads the host layout
     # it was compiled against.
     ctx.enqueue_function[read_host_closure[type_of(read_fn)]](
-        out, Int32(N), host_arg=read_fn, grid_dim=1, block_dim=N
+        out,
+        Int32(N),
+        host_args=(read_fn,),
+        grid_dim=1,
+        block_dim=N,
     )
     check("rewrite_when_should_not", out)
     _ = src_buf

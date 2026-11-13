@@ -1,14 +1,16 @@
-// RUN: kgen-opt -lower-kgen-to-llvm -lower-runtime-closures -split-input-file %s | FileCheck %s
+// RUN: kgen-opt -lower-kgen-to-llvm -split-input-file %s | FileCheck %s
 //
 // Tests for kgen.call / kgen.call_indirect → llvm.call lowering for abi("C")
 // callees.
 //
 // TRANSFORM UNDER TEST:
-//   Mojo/lib/KGENToLLVM/LowerKGENToLLVM.cpp  — ConvertKGENCall
-//   Mojo/lib/KGENToLLVM/LowerKGENClosuresToLLVM.cpp  — CallIndirectOpConversion
+//   Mojo/lib/KGENToLLVM/LowerKGENToLLVM.cpp  — ConvertKGENCall,
+//                                              ConvertKGENCallIndirect
 //   Mojo/lib/KGENToLLVM/CABICallHelpers.cpp  — CABICallHelper
 //
-// Focus: interaction between TailKind and the sret return convention.
+// Focus: interaction between TailKind and the sret return convention (T1-T4)
+// and by-memory arguments (T4a-T4b), and the extension of narrow integers
+// (T5-T6).
 //
 // On aarch64 AAPCS:
 //   {i64,i64,i64} (24 bytes) → sret (hidden pointer in x8)
@@ -115,6 +117,236 @@ kgen.func @caller_indirect_reg(
   // CHECK: llvm.call tail %arg0
   %r = kgen.call_indirect tail %callee(%s) : (!llvm.struct<(i32)>) cabi -> !llvm.struct<(i32)>
   hlcf.return %r : !llvm.struct<(i32)>
+}
+
+} // module
+
+//===----------------------------------------------------------------------===//
+// T4a: by-memory argument passed as a plain pointer — tail call suppressed.
+//
+// {i64,i64,i64} (24 bytes) is passed on aarch64 as a pointer to a copy in the
+// caller's frame, with no `byval`, even though the result comes back in a
+// register. The callee reads that copy, so a tail call would free it first.
+//===----------------------------------------------------------------------===//
+
+// -----
+
+module attributes {M.target_info = #M.target<triple="aarch64-unknown-linux-gnu", arch="", features="", data_layout="e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128", simd_bit_width=128>} {
+
+kgen.func @callee_mem_arg(%s: !llvm.struct<(i64, i64, i64)>) cabi -> i64 {
+  %r = llvm.extractvalue %s[0] : !llvm.struct<(i64, i64, i64)>
+  hlcf.return %r : i64
+}
+
+// The pointer the callee receives is this `alloca`, and it carries no `byval`,
+// so the copy belongs to this frame.
+// CHECK-LABEL: llvm.func internal @caller_mem_arg
+// CHECK:         %[[SLOT:.*]] = llvm.alloca %{{.*}} x !llvm.struct<(i64, i64, i64)>
+// CHECK:         llvm.store %arg0, %[[SLOT]]
+// CHECK-NOT:     llvm.call tail
+// CHECK:         llvm.call @callee_mem_arg(%[[SLOT]]) : (!llvm.ptr) -> i64
+kgen.func @caller_mem_arg(%s: !llvm.struct<(i64, i64, i64)>) -> i64 {
+  %r = kgen.call tail @callee_mem_arg(%s) : (!llvm.struct<(i64, i64, i64)>) -> i64
+  hlcf.return %r : i64
+}
+
+// CHECK-LABEL: llvm.func internal @caller_indirect_mem_arg
+// CHECK:         %[[SLOT:.*]] = llvm.alloca %{{.*}} x !llvm.struct<(i64, i64, i64)>
+// CHECK-NOT:     llvm.call tail
+// CHECK:         llvm.call %arg0(%[[SLOT]]) : !llvm.ptr, (!llvm.ptr) -> i64
+kgen.func @caller_indirect_mem_arg(
+    %callee: !kgen.generator<(!llvm.struct<(i64, i64, i64)>) cabi -> i64>,
+    %s: !llvm.struct<(i64, i64, i64)>
+) -> i64 {
+  %r = kgen.call_indirect tail %callee(%s) : (!llvm.struct<(i64, i64, i64)>) cabi -> i64
+  hlcf.return %r : i64
+}
+
+} // module
+
+//===----------------------------------------------------------------------===//
+// T4b: the same argument on x86_64 SystemV, where it is `byval` — tail call
+// kept. `byval` makes the call sequence copy the pointee, so the callee reads
+// that copy rather than the caller's frame.
+//===----------------------------------------------------------------------===//
+
+// -----
+
+module attributes {M.target_info = #M.target<triple="x86_64-unknown-linux-gnu", arch="", features="", data_layout="e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128", simd_bit_width=128>} {
+
+kgen.func @callee_byval_x86(%s: !llvm.struct<(i64, i64, i64)>) cabi -> i64 {
+  %r = llvm.extractvalue %s[0] : !llvm.struct<(i64, i64, i64)>
+  hlcf.return %r : i64
+}
+
+// Same `alloca`-and-store shape as T4a; the `llvm.byval` on the call argument
+// is the whole difference, so the CHECK pins it.
+// CHECK-LABEL: llvm.func internal @caller_byval_x86
+// CHECK:         %[[SLOT:.*]] = llvm.alloca %{{.*}} x !llvm.struct<(i64, i64, i64)>
+// CHECK:         llvm.store %arg0, %[[SLOT]]
+// CHECK:         llvm.call tail @callee_byval_x86(%[[SLOT]]) : (!llvm.ptr {llvm.byval = !llvm.struct<(i64, i64, i64)>}) -> i64
+kgen.func @caller_byval_x86(%s: !llvm.struct<(i64, i64, i64)>) -> i64 {
+  %r = kgen.call tail @callee_byval_x86(%s) : (!llvm.struct<(i64, i64, i64)>) -> i64
+  hlcf.return %r : i64
+}
+
+} // module
+
+//===----------------------------------------------------------------------===//
+// T5: narrow integer extension on Darwin arm64 (MOCO-5051).
+//
+// Apple's arm64 ABI requires the producer to extend a narrow integer, and
+// clang relies on it at the consumer. The sign comes from the KGEN dtype;
+// Bool is zero-extended.
+//
+// Only values Mojo produces are marked: a definition marks its result and a
+// call marks its arguments. A mark on a definition parameter or a call result
+// would let LLVM assume the C side extended it, but a C struct flattened to a
+// bare Mojo integer arrives with unspecified upper bits.
+//===----------------------------------------------------------------------===//
+
+// -----
+
+module attributes {M.target_info = #M.target<triple="aarch64-apple-macosx12.0.0", arch="", features="", data_layout="e-m:o-i64:64-i128:128-n32:64-S128", simd_bit_width=128>} {
+
+// The definition extends its result only.
+// CHECK-LABEL: llvm.func internal @callee_narrow
+// CHECK-SAME:    (%{{.*}}: i8 {llvm.noundef}, %{{.*}}: i16 {llvm.noundef}, %{{.*}}: i1 {llvm.noundef}, %{{.*}}: i32 {llvm.noundef})
+// CHECK-SAME:    -> (i8 {llvm.signext})
+kgen.func @callee_narrow(%u: !kgen.scalar<ui8>, %s: !kgen.scalar<si16>, %b: !kgen.scalar<bool>, %w: !kgen.scalar<si32>) cabi -> !kgen.scalar<si8> {
+  %r = pop.cast %u : !kgen.scalar<ui8> to !kgen.scalar<si8>
+  hlcf.return %r : !kgen.scalar<si8>
+}
+
+// The call extends its arguments only; i32 needs no extension.
+// CHECK-LABEL: llvm.func internal @caller_narrow
+// CHECK:         llvm.call @callee_narrow(%{{.*}}) : (i8 {llvm.zeroext}, i16 {llvm.signext}, i1 {llvm.zeroext}, i32) -> i8
+kgen.func @caller_narrow(%u: !kgen.scalar<ui8>, %s: !kgen.scalar<si16>, %b: !kgen.scalar<bool>, %w: !kgen.scalar<si32>) -> !kgen.scalar<si8> {
+  %r = kgen.call @callee_narrow(%u, %s, %b, %w) : (!kgen.scalar<ui8>, !kgen.scalar<si16>, !kgen.scalar<bool>, !kgen.scalar<si32>) -> !kgen.scalar<si8>
+  hlcf.return %r : !kgen.scalar<si8>
+}
+
+// CHECK-LABEL: llvm.func internal @caller_indirect_narrow
+// CHECK:         llvm.call %arg0(%{{.*}}) : !llvm.ptr, (i8 {llvm.signext}, i16 {llvm.zeroext}) -> i8
+kgen.func @caller_indirect_narrow(
+    %callee: !kgen.generator<(!kgen.scalar<si8>, !kgen.scalar<ui16>) cabi -> !kgen.scalar<ui8>>,
+    %s: !kgen.scalar<si8>, %u: !kgen.scalar<ui16>
+) -> !kgen.scalar<ui8> {
+  %r = kgen.call_indirect %callee(%s, %u) : (!kgen.scalar<si8>, !kgen.scalar<ui16>) cabi -> !kgen.scalar<ui8>
+  hlcf.return %r : !kgen.scalar<ui8>
+}
+
+// A struct of one narrow integer is coerced to an integer of its size, which
+// clang does not extend, so neither the definition nor the call marks it,
+// whatever the sign of the field.
+// CHECK-LABEL: llvm.func internal @callee_single_field
+// CHECK-SAME:    (%{{.*}}: i8, %{{.*}}: i16, %{{.*}}: i8) -> i8 attributes
+kgen.func @callee_single_field(%s: !kgen.struct<(scalar<si8>)>, %u: !kgen.struct<(scalar<ui16>)>, %b: !kgen.struct<(scalar<bool>)>) cabi -> !kgen.struct<(scalar<si8>)> {
+  hlcf.return %s : !kgen.struct<(scalar<si8>)>
+}
+
+// CHECK-LABEL: llvm.func internal @caller_single_field
+// CHECK:         llvm.call @callee_single_field(%{{.*}}) : (i8, i16, i8) -> i8
+kgen.func @caller_single_field(%s: !kgen.struct<(scalar<si8>)>, %u: !kgen.struct<(scalar<ui16>)>, %b: !kgen.struct<(scalar<bool>)>) -> !kgen.struct<(scalar<si8>)> {
+  %r = kgen.call @callee_single_field(%s, %u, %b) : (!kgen.struct<(scalar<si8>)>, !kgen.struct<(scalar<ui16>)>, !kgen.struct<(scalar<bool>)>) -> !kgen.struct<(scalar<si8>)>
+  hlcf.return %r : !kgen.struct<(scalar<si8>)>
+}
+
+} // module
+
+//===----------------------------------------------------------------------===//
+// T6: no narrow integer extension on Linux arm64.
+//
+// AAPCS64 leaves the upper bits unspecified and clang emits no extension, so
+// the T5 signature gets no zeroext/signext.
+//===----------------------------------------------------------------------===//
+
+// -----
+
+module attributes {M.target_info = #M.target<triple="aarch64-unknown-linux-gnu", arch="", features="", data_layout="e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128", simd_bit_width=128>} {
+
+// CHECK-LABEL: llvm.func internal @callee_narrow_linux
+// CHECK-SAME:    -> i8 attributes
+kgen.func @callee_narrow_linux(%u: !kgen.scalar<ui8>, %s: !kgen.scalar<si16>) cabi -> !kgen.scalar<si8> {
+  %r = pop.cast %u : !kgen.scalar<ui8> to !kgen.scalar<si8>
+  hlcf.return %r : !kgen.scalar<si8>
+}
+
+// CHECK-LABEL: llvm.func internal @caller_narrow_linux
+// CHECK:         llvm.call @callee_narrow_linux(%{{.*}}) : (i8, i16) -> i8
+kgen.func @caller_narrow_linux(%u: !kgen.scalar<ui8>, %s: !kgen.scalar<si16>) -> !kgen.scalar<si8> {
+  %r = kgen.call @callee_narrow_linux(%u, %s) : (!kgen.scalar<ui8>, !kgen.scalar<si16>) -> !kgen.scalar<si8>
+  hlcf.return %r : !kgen.scalar<si8>
+}
+
+} // module
+
+// -----
+
+module attributes {M.target_info = #M.target<triple="x86_64-unknown-linux-gnu", arch="", features="", data_layout="e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128", simd_bit_width=128>} {
+
+// The 6-byte struct here is coerced to an 8-byte f64. Check that we allocate
+// enough memory to store the coerced type.
+
+// CHECK-LABEL: llvm.func internal @callee_ret_6byte
+// CHECK-SAME:    (%{{.*}}: !llvm.ptr {llvm.noundef}) -> f64
+// CHECK:         [[SLOT:%.*]] = llvm.alloca %{{.*}} x f64 {alignment = 8 : i64}
+// CHECK:         llvm.store %{{.*}}, [[SLOT]] : !llvm.struct<(f16, f16, f16)>, !llvm.ptr
+// CHECK:         [[VAL:%.*]] = llvm.load [[SLOT]] : !llvm.ptr -> f64
+// CHECK:         llvm.return [[VAL]] : f64
+kgen.func @callee_ret_6byte(%p: !llvm.ptr) cabi -> !llvm.struct<(f16, f16, f16)> {
+  %s = llvm.load %p : !llvm.ptr -> !llvm.struct<(f16, f16, f16)>
+  hlcf.return %s : !llvm.struct<(f16, f16, f16)>
+}
+
+// CHECK-LABEL: llvm.func internal @callee_larger_coerced_ty_6byte
+// CHECK-SAME:    ([[ARG:%.*]]: f64) -> f16
+// CHECK:         [[SLOT:%.*]] = llvm.alloca %{{.*}} x f64 {alignment = 8 : i64}
+// CHECK:         llvm.store [[ARG]], [[SLOT]] : f64, !llvm.ptr
+// CHECK:         llvm.load [[SLOT]] : !llvm.ptr -> !llvm.struct<(f16, f16, f16)>
+kgen.func @callee_larger_coerced_ty_6byte(%s: !llvm.struct<(f16, f16, f16)>) cabi -> f16 {
+  %r = llvm.extractvalue %s[0] : !llvm.struct<(f16, f16, f16)>
+  hlcf.return %r : f16
+}
+
+// CHECK-LABEL: llvm.func internal @caller_larger_coerced_ty_6byte
+// CHECK-SAME:    ([[ARG:%.*]]: !llvm.struct<(f16, f16, f16)> {llvm.noundef}) -> f16
+// CHECK:         [[SLOT:%.*]] = llvm.alloca %{{.*}} x f64
+// CHECK:         llvm.store [[ARG]], [[SLOT]]
+// CHECK:         [[VAL:%.*]] = llvm.load [[SLOT]]
+// CHECK:         llvm.call tail @callee_larger_coerced_ty_6byte([[VAL]]) : (f64) -> f16
+kgen.func @caller_larger_coerced_ty_6byte(%s: !llvm.struct<(f16, f16, f16)>) -> f16 {
+  %r = kgen.call tail @callee_larger_coerced_ty_6byte(%s) : (!llvm.struct<(f16, f16, f16)>) -> f16
+  hlcf.return %r : f16
+}
+
+// The 10-byte struct here is coerced to an 8-byte f64 and a 4-byte f32. Check
+// that we allocate enough memory to store the coerced type.
+
+// CHECK-LABEL: llvm.func internal @callee_larger_coerced_ty_10byte
+// CHECK-SAME:    ([[ARG0:%.*]]: f64, [[ARG1:%.*]]: f32) -> f32
+// CHECK:         [[SLOT:%.*]] = llvm.alloca %{{.*}} x !llvm.struct<(f64, f32)> {alignment = 8 : i64}
+// CHECK:         [[T0:%.*]] = llvm.mlir.undef : !llvm.struct<(f64, f32)>
+// CHECK:         [[T1:%.*]] = llvm.insertvalue [[ARG0]], [[T0]][0] : !llvm.struct<(f64, f32)>
+// CHECK:         [[T2:%.*]] = llvm.insertvalue [[ARG1]], [[T1]][1] : !llvm.struct<(f64, f32)>
+// CHECK:         llvm.store [[T2]], [[SLOT]] : !llvm.struct<(f64, f32)>, !llvm.ptr
+// CHECK:         llvm.load [[SLOT]] : !llvm.ptr -> !llvm.struct<(f32, f32, f16)>
+kgen.func @callee_larger_coerced_ty_10byte(%s: !llvm.struct<(f32, f32, f16)>) cabi -> f32 {
+  %r = llvm.extractvalue %s[0] : !llvm.struct<(f32, f32, f16)>
+  hlcf.return %r : f32
+}
+
+// CHECK-LABEL: llvm.func internal @caller_larger_coerced_ty_10byte
+// CHECK-SAME:    ([[ARG:%.*]]: !llvm.struct<(f32, f32, f16)> {llvm.noundef}) -> f32
+// CHECK:         [[SLOT:%.*]] = llvm.alloca %{{.*}} x !llvm.struct<(f64, f32)>
+// CHECK:         llvm.store [[ARG]], [[SLOT]]
+// CHECK:         [[VAL0:%.*]] = llvm.load [[SLOT]]
+// CHECK:         [[GEP1:%.*]] = llvm.getelementptr inbounds [[SLOT]][8]
+// CHECK:         [[VAL1:%.*]] = llvm.load [[GEP1]]
+// CHECK:         llvm.call tail @callee_larger_coerced_ty_10byte([[VAL0]], [[VAL1]]) : (f64, f32) -> f32
+kgen.func @caller_larger_coerced_ty_10byte(%s: !llvm.struct<(f32, f32, f16)>) -> f32 {
+  %r = kgen.call tail @callee_larger_coerced_ty_10byte(%s) : (!llvm.struct<(f32, f32, f16)>) -> f32
+  hlcf.return %r : f32
 }
 
 } // module

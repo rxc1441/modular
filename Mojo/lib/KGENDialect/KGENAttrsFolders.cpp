@@ -97,8 +97,8 @@ GetWitnessAttr::evaluateWithContext(ParameterEvaluationContext &context) const {
   // Returns nullopt when `handle` has no matching conformance.
   auto simplifyFrom =
       [&](ResolvedStructHandle handle) -> std::optional<FailureOr<TypedAttr>> {
-    Operation *conformanceOp =
-        context.resolveConformanceForStruct(handle, getTraitSymbol());
+    Operation *conformanceOp = context.resolveConformanceForStruct(
+        handle, getTraitSymbol(), getWitnessName());
     if (!conformanceOp)
       return std::nullopt;
 
@@ -269,6 +269,32 @@ FailureOr<TypedAttr> TypeConformsToTraitAttr::evaluateWithContext(
                         [&](ParameterEvaluator &evaluator) {
                           result = simplify(resolved.decl, evaluator);
                         });
+  auto doesConforms = [](FailureOr<TypedAttr> result) {
+    return succeeded(result) && KGEN::isTriviallyTrueProposition(*result);
+  };
+
+  if (doesConforms(result))
+    return result;
+
+  if (auto extension =
+          sugarDynCast<ExtensionAttr>(SugarAttr::strip(getTypeValue()))) {
+    for (TypedAttr ext : extension.getExtensions()) {
+      FailureOr<ResolvedStructHandle> extResolvedOr =
+          context.resolveStructOp(ext, /*acceptAsync=*/false);
+      if (failed(extResolvedOr))
+        continue;
+      FailureOr<TypedAttr> extResult = failure();
+      context.withEvaluator(resolved.decl.getInputParams(),
+                            resolved.paramValues,
+                            [&](ParameterEvaluator &evaluator) {
+                              extResult = simplify(resolved.decl, evaluator);
+                            });
+      // We just need one extension that provides the conformance (this should
+      // mirror how GetWitnessAttr is folded).
+      if (doesConforms(extResult))
+        return extResult;
+    }
+  }
   return result;
 }
 
@@ -520,7 +546,7 @@ FailureOr<TypedAttr> StructFieldNamesAttr::evaluateWithContext(
 namespace {
 /// Resolve a function-valued `TypedAttr` to its defining op via the
 /// evaluation context. Returns null if the value is not a direct function
-/// reference (`#kgen.symbol.constant<@...>`).
+/// reference (a `FuncSymbolGenerator`).
 ///
 /// The returned `FuncInterface` op is `lit.fn` when resolved through the
 /// parser or LIT symbol-table contexts, or `kgen.generator` when resolved
@@ -531,9 +557,9 @@ namespace {
 /// param list cast accordingly.
 FuncInterface resolveFuncDecl(TypedAttr funcValue,
                               ParameterEvaluationContext &context) {
-  // Mojo function values reach reflection as `#kgen.symbol.constant<@func>`.
+  // Mojo function values reach reflection as a `FuncSymbolGenerator`.
   // Closure literals are not yet supported.
-  auto symbol = dyn_cast<SymbolConstantAttr>(funcValue);
+  auto symbol = FuncSymbolGenerator::dynCast(funcValue);
   if (!symbol)
     return nullptr;
   return context.resolveFunctionDecl(symbol.getSymbol());

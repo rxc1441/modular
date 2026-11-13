@@ -10,6 +10,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
+# DOC: Mojo/docs/site/reference/cheat-sheets/basics.mdx
 """Tests for the Mojo "Basics" cheat-sheet card.
 
 The module docstring itself exercises the Comments & docstrings panel.
@@ -106,7 +107,7 @@ def test_conversions() raises:
 
 def test_operators() raises:
     assert_equal(2**10, 1024)
-    assert_equal(pow(2, 10), 1024)
+    # assert_equal(pow(2, 10), 1024) # Removed from sheet. SIMD only. 3 Nov 26
     assert_equal(7 // 2, 3)
     assert_equal(7 % 2, 1)
     var a = 1

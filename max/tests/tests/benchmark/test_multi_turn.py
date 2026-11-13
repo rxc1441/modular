@@ -24,11 +24,15 @@ import pytest
 from max.benchmark.benchmark_shared.config import SamplingConfig
 from max.benchmark.benchmark_shared.datasets.types import (
     ChatMessage,
+    ChatSamples,
     ChatSession,
     ImageContentBlock,
     OpenAIImage,
+    RequestSamples,
     ResponseFormat,
+    SampledRequest,
     SessionMessage,
+    SharedContext,
     TextContentBlock,
 )
 from max.benchmark.benchmark_shared.multi_turn import (
@@ -47,28 +51,9 @@ from max.benchmark.benchmark_shared.request import (
     RequestFuncOutput,
     ServerTokenStats,
 )
+from max.benchmark.benchmark_shared.single_turn import prime_shared_contexts
 from pytest_mock import MockerFixture
-
-
-class _CapturingDriver(RequestDriver):
-    """Request driver that records all requests and returns success."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls: list[RequestFuncInput] = []
-
-    async def request(
-        self, request_func_input: BaseRequestFuncInput
-    ) -> RequestFuncOutput:
-        assert isinstance(request_func_input, RequestFuncInput)
-        self.calls.append(request_func_input)
-        return RequestFuncOutput(
-            success=True,
-            latency=0.1,
-            ttft=0.05,
-            prompt_len=request_func_input.prompt_len,
-            generated_text="ok",
-        )
+from tests.benchmark.benchmark_fakes import CapturingDriver
 
 
 def _make_4turn_session(
@@ -237,6 +222,75 @@ def test_chat_session_driver_disable_ignore_eos_covers_every_turn() -> None:
     asyncio.run(run_test())
 
     assert sent == [False, False, False, False]
+
+
+@pytest.mark.parametrize(
+    ("strip", "replayed", "second_prompt_len"),
+    [
+        (True, "thinkanswer", 22),
+        (False, "<|channel|>think<|message|>answer<|end|>", 25),
+    ],
+    ids=["stripped", "kept_by_default"],
+)
+def test_chat_session_driver_strips_harmony_wire_tags_from_history(
+    strip: bool, replayed: str, second_prompt_len: int
+) -> None:
+    """A Harmony chat template rejects wire tags in message text, so a
+    response that echoes them would end the session at the next turn.
+
+    Each tag is one token, so a stripped tag also leaves the next turn's
+    ``prompt_len``.
+    """
+    histories: list[list[str]] = []
+    prompt_lens: list[int] = []
+
+    class EchoingDriver(RequestDriver):
+        async def request(
+            self, request_func_input: BaseRequestFuncInput
+        ) -> RequestFuncOutput:
+            assert isinstance(request_func_input, RequestFuncInput)
+            assert isinstance(request_func_input.prompt, list)
+            prompt_lens.append(request_func_input.prompt_len)
+            histories.append(
+                [
+                    block.text
+                    for message in request_func_input.prompt
+                    for block in message.content
+                    if isinstance(block, TextContentBlock)
+                ]
+            )
+            return RequestFuncOutput(
+                success=True,
+                latency=0.1,
+                ttft=0.05,
+                generated_text="<|channel|>think<|message|>answer<|end|>",
+                server_token_stats=ServerTokenStats(completion_tokens=5),
+            )
+
+    async def run_test() -> None:
+        messages = [
+            SessionMessage(source="user", content="one", num_tokens=10),
+            SessionMessage(source="assistant", content="", num_tokens=50),
+            SessionMessage(source="user", content="two", num_tokens=10),
+            SessionMessage(source="assistant", content="", num_tokens=50),
+        ]
+        await chat_session_driver(
+            model_id="test-model",
+            api_url="http://localhost:8000/v1/chat/completions",
+            request_driver=EchoingDriver(),
+            request_counter=RequestCounter(
+                max_requests=10, total_sent_requests=0
+            ),
+            chat_session=ChatSession(id=0, messages=messages),
+            max_chat_len=4096,
+            sampling=SamplingConfig(),
+            strip_harmony_wire_tags=strip,
+        )
+
+    asyncio.run(run_test())
+
+    assert histories[1] == ["one", replayed, "two"]
+    assert prompt_lens == [10, second_prompt_len]
 
 
 @pytest.mark.parametrize(
@@ -436,7 +490,7 @@ def test_chat_session_driver_attaches_turn_images() -> None:
                 SessionMessage(source="assistant", content="Hi", num_tokens=5),
             ],
         )
-        driver = _CapturingDriver()
+        driver = CapturingDriver()
         await chat_session_driver(
             model_id="test-model",
             api_url="http://localhost:8000/v1/chat/completions",
@@ -471,7 +525,7 @@ def test_prefix_turns_excluded_from_results() -> None:
     async def run_test() -> list[RequestFuncOutput]:
         session = _make_4turn_session(prefix_turns=2)
         counter = RequestCounter(max_requests=100)
-        driver = _CapturingDriver()
+        driver = CapturingDriver()
         return await chat_session_driver(
             model_id="test",
             api_url="http://localhost:8000/v1/chat/completions",
@@ -492,7 +546,7 @@ def test_prefix_turns_dont_count_against_max_requests() -> None:
     async def run_test() -> tuple[list[RequestFuncOutput], int, int]:
         session = _make_4turn_session(prefix_turns=2)
         counter = RequestCounter(max_requests=2)
-        driver = _CapturingDriver()
+        driver = CapturingDriver()
         outputs = await chat_session_driver(
             model_id="test",
             api_url="http://localhost:8000/v1/chat/completions",
@@ -522,7 +576,7 @@ def test_prefix_turns_no_server_or_delays() -> None:
     async def run_test() -> int:
         session = _make_4turn_session(prefix_turns=2, delay_ms=5000.0)
         counter = RequestCounter(max_requests=100)
-        driver = _CapturingDriver()
+        driver = CapturingDriver()
         with patch("asyncio.sleep", side_effect=mock_sleep):
             await chat_session_driver(
                 model_id="test",
@@ -551,7 +605,7 @@ def test_prefix_turns_zero_is_noop() -> None:
     async def run_test() -> list[RequestFuncOutput]:
         session = _make_4turn_session(prefix_turns=0)
         counter = RequestCounter(max_requests=100)
-        driver = _CapturingDriver()
+        driver = CapturingDriver()
         return await chat_session_driver(
             model_id="test",
             api_url="http://localhost:8000/v1/chat/completions",
@@ -574,7 +628,7 @@ def test_prerun_warmup_turns_one_request_per_session_with_prefix() -> None:
         _make_session_with_id(2, prefix_turns=0),
         _make_session_with_id(3, prefix_turns=3),
     ]
-    driver = _CapturingDriver()
+    driver = CapturingDriver()
 
     async def run() -> None:
         await prerun_warmup_turns(
@@ -631,7 +685,7 @@ def test_prerun_warmup_turns_request_prompt_is_last_turn_prefix() -> None:
     """For prefix_turns=N, the one request's prompt = dataset messages[0:2N-1]."""
     session = _make_session_with_id(0, prefix_turns=3)
     msgs = session.messages
-    driver = _CapturingDriver()
+    driver = CapturingDriver()
 
     async def run() -> None:
         await prerun_warmup_turns(
@@ -667,7 +721,7 @@ def test_prerun_warmup_turns_attaches_prefix_images() -> None:
     }
     session = _make_session_with_id(0, prefix_turns=1)
     session.messages[0].images.append(image)  # first user turn (in prefix)
-    driver = _CapturingDriver()
+    driver = CapturingDriver()
 
     async def run() -> None:
         await prerun_warmup_turns(
@@ -744,7 +798,7 @@ def test_prerun_warmup_turns_cross_session_parallelism() -> None:
 def test_prerun_warmup_turns_noop_without_prefix_sessions() -> None:
     """When no session has prefix_turns > 0, no requests are issued."""
     sessions = [_make_session_with_id(idx, prefix_turns=0) for idx in range(3)]
-    driver = _CapturingDriver()
+    driver = CapturingDriver()
 
     async def run() -> None:
         await prerun_warmup_turns(
@@ -766,7 +820,7 @@ def test_prerun_warmup_turns_respects_chat_length_budget() -> None:
     # Each turn = 5 user + 5 asst tokens. With max_chat_len=15, only
     # turn 1 fits.
     session = _make_session_with_id(0, prefix_turns=3)
-    driver = _CapturingDriver()
+    driver = CapturingDriver()
 
     async def run() -> None:
         await prerun_warmup_turns(
@@ -806,7 +860,7 @@ async def test_run_chat_judge_benchmark_smoke_with_system_role() -> None:
     """Orchestrator runs multiple sessions with system role end-to-end:
     outputs are collected per session and every call carries the
     system+user prompt without crashing through the TaskGroup wrapper."""
-    driver = _CapturingDriver()
+    driver = CapturingDriver()
     sessions = [
         _make_chat_judge_session(0, num_user_turns=2),
         _make_chat_judge_session(1, num_user_turns=3),
@@ -870,7 +924,7 @@ def test_chat_judge_driver_sleeps_between_turns() -> None:
             return await chat_judge_session_driver(
                 model_id="test",
                 api_url="http://localhost:8000/v1/chat/completions",
-                request_driver=_CapturingDriver(),
+                request_driver=CapturingDriver(),
                 request_counter=RequestCounter(max_requests=100),
                 chat_session=session,
                 max_output_tokens=16,
@@ -904,7 +958,7 @@ def test_chat_judge_driver_interturn_sleep_deadline_skip() -> None:
         return await chat_judge_session_driver(
             model_id="test",
             api_url="http://localhost:8000/v1/chat/completions",
-            request_driver=_CapturingDriver(),
+            request_driver=CapturingDriver(),
             request_counter=RequestCounter(max_requests=100),
             chat_session=session,
             max_output_tokens=16,
@@ -976,7 +1030,7 @@ def test_prewarmed_phase_spread_uses_correct_message() -> None:
     async def run_test() -> int:
         session = _make_prewarmed_session(prefix_turns=2, delay_ms=2000.0)
         counter = RequestCounter(max_requests=100)
-        driver = _CapturingDriver()
+        driver = CapturingDriver()
         with (
             patch("asyncio.sleep", side_effect=mock_sleep),
             patch("random.uniform", side_effect=mock_uniform),
@@ -1007,7 +1061,7 @@ def test_prewarmed_phase_spread_deadline_skip() -> None:
     async def run_test() -> list[RequestFuncOutput]:
         session = _make_prewarmed_session(prefix_turns=2, delay_ms=5000.0)
         counter = RequestCounter(max_requests=100)
-        driver = _CapturingDriver()
+        driver = CapturingDriver()
         deadline = time.perf_counter_ns()  # already at deadline
         return await chat_session_driver(
             model_id="test",
@@ -1043,7 +1097,7 @@ def test_interturn_sleep_deadline_skip() -> None:
             ],
         )
         counter = RequestCounter(max_requests=100)
-        driver = _CapturingDriver()
+        driver = CapturingDriver()
         deadline = time.perf_counter_ns() + 1_000_000  # 1 ms from now
         return await chat_session_driver(
             model_id="test",
@@ -1086,7 +1140,7 @@ def _jitter_trial_fired_immediately() -> bool:
     async def run_test() -> None:
         session = _make_4turn_session(prefix_turns=2, delay_ms=10.0)
         counter = RequestCounter(max_requests=100)
-        driver = _CapturingDriver()
+        driver = CapturingDriver()
         with patch("asyncio.sleep", side_effect=mock_sleep):
             await chat_session_driver(
                 model_id="test",
@@ -1458,3 +1512,187 @@ def test_prefix_turn_images_reach_the_wire() -> None:
         " turn sends"
     )
     assert image_blocks[0].image_url.url == "data:image/jpeg;base64,AAAA"
+
+
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_prerun_preserves_measured_tools_and_history(with_tools: bool) -> None:
+    session = _make_4turn_session(prefix_turns=2, delay_ms=0)
+    tools = [{"type": "function", "function": {"name": "read_file"}}]
+    for message in session.messages:
+        if message.source == "user":
+            message.tools = tools if with_tools else None
+    warmup = CapturingDriver()
+    measured = CapturingDriver()
+
+    async def run() -> None:
+        await prerun_warmup_turns(
+            sessions=[session],
+            request_driver=warmup,
+            model_id="test",
+            api_url="http://localhost:8000/v1/chat/completions",
+            max_chat_len=4096,
+            sampling=SamplingConfig(),
+            max_concurrency=1,
+            disable_tqdm=True,
+        )
+        await chat_session_driver(
+            model_id="test",
+            api_url="http://localhost:8000/v1/chat/completions",
+            request_driver=measured,
+            request_counter=RequestCounter(max_requests=1),
+            chat_session=session,
+            max_chat_len=4096,
+            sampling=SamplingConfig(),
+        )
+
+    asyncio.run(run())
+    assert warmup.calls[0].is_cache_warmup
+    assert not measured.calls[0].is_cache_warmup
+    assert warmup.calls[0].tools == measured.calls[0].tools
+    assert warmup.calls[0].tools == (tools if with_tools else None)
+    assert warmup.calls[0].prompt == measured.calls[0].prompt[:3]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("is_chat", [False, True])
+def test_prime_shared_contexts_seeds_distinct_tool_variants(
+    mixed: bool,
+    is_chat: bool,
+) -> None:
+    tools = [{"type": "function", "function": {"name": "read_file"}}]
+    sessions = [_make_4turn_session(delay_ms=0) for _ in range(3)]
+    for index, session in enumerate(sessions):
+        for message in session.messages:
+            if message.source == "user":
+                message.tools = None if mixed and index == 0 else tools
+    driver = CapturingDriver()
+    samples = (
+        ChatSamples(chat_sessions=sessions)
+        if is_chat
+        else RequestSamples(
+            requests=[
+                SampledRequest(
+                    prompt_formatted="shared body",
+                    prompt_len=2,
+                    output_len=1,
+                    encoded_images=[],
+                    ignore_eos=True,
+                    tools=session.messages[0].tools,
+                )
+                for session in sessions
+            ]
+        )
+    )
+    samples.shared_contexts = [SharedContext(text="shared", num_tokens=1)]
+    asyncio.run(
+        prime_shared_contexts(
+            model_id="test",
+            api_url="http://localhost:8000/v1/chat/completions",
+            samples=samples,
+            request_driver=driver,
+            sampling=SamplingConfig(),
+            max_concurrency=1,
+            disable_tqdm=True,
+        )
+    )
+    assert len(driver.calls) == (2 if mixed else 1)
+    assert all(call.is_cache_warmup for call in driver.calls)
+    assert [call.tools for call in driver.calls] == (
+        [None, tools] if mixed else [tools]
+    )
+    for call in driver.calls:
+        if is_chat:
+            assert not isinstance(call.prompt, str)
+            assert call.prompt[0].content == [TextContentBlock(text="shared")]
+        else:
+            assert call.prompt == "shared"
+
+
+@pytest.mark.parametrize("max_output_len", [None, 3])
+def test_max_output_len_caps_measured_and_prerun_turns(
+    max_output_len: int | None,
+) -> None:
+    session = _make_4turn_session(prefix_turns=1, delay_ms=0)
+    warmup = CapturingDriver()
+    max_tokens: list[int | None] = []
+
+    class _RecordingDriver(CapturingDriver):
+        async def request(
+            self, request_func_input: BaseRequestFuncInput
+        ) -> RequestFuncOutput:
+            # The driver reuses one input per session, so read it per call.
+            assert isinstance(request_func_input, RequestFuncInput)
+            max_tokens.append(request_func_input.max_tokens)
+            return await super().request(request_func_input)
+
+    measured = _RecordingDriver()
+
+    async def run() -> None:
+        await prerun_warmup_turns(
+            sessions=[session],
+            request_driver=warmup,
+            model_id="test",
+            api_url="http://localhost:8000/v1/chat/completions",
+            max_chat_len=4096,
+            sampling=SamplingConfig(),
+            max_concurrency=1,
+            disable_tqdm=True,
+            max_output_len=max_output_len,
+        )
+        await chat_session_driver(
+            model_id="test",
+            api_url="http://localhost:8000/v1/chat/completions",
+            request_driver=measured,
+            request_counter=RequestCounter(max_requests=10),
+            chat_session=session,
+            max_chat_len=4096,
+            sampling=SamplingConfig(),
+            max_output_len=max_output_len,
+        )
+
+    asyncio.run(run())
+    expected = max_output_len or 5
+    assert warmup.calls[0].max_tokens == expected
+    assert max_tokens and all(n == expected for n in max_tokens)
+
+
+@pytest.mark.parametrize(
+    ("api_url", "expected_variants"),
+    [
+        # [] and None both go on the wire as no tools.
+        ("http://localhost:8000/v1/chat/completions", 2),
+        # The completions driver never sends tools.
+        ("http://localhost:8000/v1/completions", 1),
+    ],
+)
+def test_prime_shared_contexts_collapses_identical_tool_variants(
+    api_url: str, expected_variants: int
+) -> None:
+    tools = [{"type": "function", "function": {"name": "read_file"}}]
+    requests = [
+        SampledRequest(
+            prompt_formatted="shared body",
+            prompt_len=2,
+            output_len=1,
+            encoded_images=[],
+            ignore_eos=True,
+            tools=request_tools,
+        )
+        for request_tools in (None, [], tools)
+    ]
+    samples = RequestSamples(requests=requests)
+    samples.shared_contexts = [SharedContext(text="shared", num_tokens=1)]
+    driver = CapturingDriver()
+    asyncio.run(
+        prime_shared_contexts(
+            model_id="test",
+            api_url=api_url,
+            samples=samples,
+            request_driver=driver,
+            sampling=SamplingConfig(),
+            max_concurrency=1,
+            disable_tqdm=True,
+        )
+    )
+    assert len(driver.calls) == expected_variants
+    assert driver.calls[0].tools is None

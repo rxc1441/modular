@@ -43,7 +43,55 @@ static llvm::ManagedStatic<CABIOptions> CABIOpts;
 
 SignatureClassification
 CABIInfo::computeSignatureInfo(mlir::TypeRange argTypes, mlir::Type retType,
-                               mlir::Location loc, size_t numFixedArgs) const {
+                               mlir::Location loc, CABIRole role,
+                               size_t numFixedArgs) const {
+  SignatureClassification result =
+      classifySignature(argTypes, retType, loc, numFixedArgs);
+  // FIXME(MOCO-5129) - Here be dragons!
+  // Because we flatten single-element structs early on during LowerLIT, we
+  // can't distinguish between the C equivalents of passing 'char' vs 'struct {
+  // char; }'. These need to be lowered differently - 'i8 signext' vs 'i8'.
+  // As such we must be conservatively correct and strip extension attributes
+  // differently depending on Mojo's role:
+  if (role.isCaller) {
+    // If we were to set an extension attr on the *return* we get back from C,
+    // our codegen would be able to assume it's extended when it may not have
+    // been:
+    //   %a = call signext i8 @some_c_fn()
+    //   %b = sext i8 to i64
+    // If, in C, we have defined struct { char c; } some_c_fn() { ... }
+    // then we have not in fact received a sign-extended integer! The code
+    // generator would essentially be able to elide the sext instruction.
+    for (auto [info, isSigned] : llvm::zip_equal(result.args, role.isArgSigned))
+      info.applySignedness(isSigned);
+    result.ret.ext = IntExtKind::None;
+  } else {
+    // If we were to set extension attrs on the *arguments* of an exported
+    // function (i.e., we are defining the callee), our codegen could assume
+    // that arguments have been extended by the C-side caller when they may not
+    // have been:
+    //
+    //   define i32 @some_exported_fn(signext i8 %arg) {
+    //     %a = sext i8 to i32
+    //     ret i32 %a
+    //   }
+    //
+    // If a C program was in fact:
+    //   extern int some_exported_fn(struct { char; });
+    //
+    // Then it would not extend arguments before calling into Mojo. Our codegen
+    // would then be able to elide the extension incorrectly!
+    for (CoercionInfo &info : result.args)
+      info.ext = IntExtKind::None;
+    result.ret.applySignedness(role.isResultSigned);
+  }
+  return result;
+}
+
+SignatureClassification CABIInfo::classifySignature(mlir::TypeRange argTypes,
+                                                    mlir::Type retType,
+                                                    mlir::Location loc,
+                                                    size_t numFixedArgs) const {
   SignatureClassification result;
   if (retType)
     result.ret = classifyReturnType(retType, loc);
@@ -110,21 +158,51 @@ mlir::LLVM::LLVMFunctionType SignatureClassification::getFunctionType(
   return mlir::LLVM::LLVMFunctionType::get(resultType, paramTypes, isVarArg);
 }
 
+static llvm::StringRef getExtAttrName(IntExtKind kind) {
+  switch (kind) {
+  case IntExtKind::None:
+    return {};
+  case IntExtKind::ZExt:
+    return mlir::LLVM::LLVMDialect::getZExtAttrName();
+  case IntExtKind::SExt:
+    return mlir::LLVM::LLVMDialect::getSExtAttrName();
+  }
+  llvm_unreachable("unknown IntExtKind");
+}
+
 llvm::SmallVector<mlir::NamedAttrList> SignatureClassification::getParamAttrs(
-    mlir::TypeRange argTypes, mlir::Type retType, size_t numArgs) const {
+    mlir::TypeRange argTypes, mlir::Type retType, mlir::ArrayAttr argAttrs,
+    size_t numArgs) const {
   numArgs = std::min(numArgs, args.size());
   llvm::SmallVector<mlir::NamedAttrList> attrs(getLLVMParamIndex(numArgs));
   if (ret.useSRet)
     attrs[0].set(mlir::LLVM::LLVMDialect::getStructRetAttrName(),
                  mlir::TypeAttr::get(retType));
   unsigned paramIdx = getLLVMParamIndex(0);
-  for (auto [coercion, type] :
-       llvm::zip(llvm::ArrayRef(args).take_front(numArgs), argTypes)) {
+  for (auto [argIdx, coercion] :
+       llvm::enumerate(llvm::ArrayRef(args).take_front(numArgs))) {
+    mlir::Type type = argTypes[argIdx];
+    if (argAttrs && argIdx < argAttrs.size()) {
+      if (auto dict = dyn_cast<mlir::DictionaryAttr>(argAttrs[argIdx]))
+        attrs[paramIdx].append(dict.begin(), dict.end());
+      if (!coercion.useIndirect && isa<mlir::LLVM::LLVMStructType>(type))
+        attrs[paramIdx].erase(mlir::LLVM::LLVMDialect::getNoUndefAttrName());
+    }
     if (coercion.useIndirect && coercion.useByval)
       attrs[paramIdx].set(mlir::LLVM::LLVMDialect::getByValAttrName(),
                           mlir::TypeAttr::get(type));
+    if (llvm::StringRef ext = getExtAttrName(coercion.ext); !ext.empty())
+      attrs[paramIdx].set(ext, mlir::UnitAttr::get(type.getContext()));
     paramIdx += coercion.getNumLLVMParams();
   }
+  return attrs;
+}
+
+mlir::NamedAttrList
+SignatureClassification::getResultAttrs(mlir::MLIRContext *ctx) const {
+  mlir::NamedAttrList attrs;
+  if (llvm::StringRef ext = getExtAttrName(ret.ext); !ext.empty())
+    attrs.set(ext, mlir::UnitAttr::get(ctx));
   return attrs;
 }
 
@@ -226,6 +304,47 @@ bool CabiUtils::isAllFloatStruct(mlir::LLVM::LLVMStructType type) {
   return getLeafFloatBitWidth(type) != 0;
 }
 
+void CabiUtils::forEachMember(
+    mlir::Type type, int64_t offset, const LLVMDataLayout &dataLayout,
+    llvm::function_ref<void(mlir::Type, int64_t)> callback) {
+  // A type without size is not opened: an empty struct, a zero-length array,
+  // or an array of either.
+  if (dataLayout.getTypeAllocSize(type) == 0) {
+    callback(type, offset);
+    return;
+  }
+
+  if (auto arrayType = dyn_cast<mlir::LLVM::LLVMArrayType>(type)) {
+    mlir::Type elementType = arrayType.getElementType();
+    int64_t elementSize = dataLayout.getTypeAllocSize(elementType);
+    for (int64_t i = 0, e = arrayType.getNumElements(); i < e; ++i)
+      forEachMember(elementType, offset + i * elementSize, dataLayout,
+                    callback);
+    return;
+  }
+
+  if (auto structType = dyn_cast<mlir::LLVM::LLVMStructType>(type)) {
+    // The offsets below assume aligned fields. A packed struct would break
+    // them; Mojo does not emit one.
+    // TODO(MOCO-3369): Use LLVMDataLayout::getStructFieldOffsets() once it
+    // exists.
+    assert(!structType.isPacked() &&
+           "packed structs are not supported; their fields may be unaligned");
+    int64_t fieldOffset = 0;
+    for (mlir::Type fieldType : structType.getBody()) {
+      // Lay out the fields as LLVMDataLayout::getTypeSizeInBits does for a
+      // struct: align each field, then add its alloc size.
+      fieldOffset =
+          llvm::alignTo(fieldOffset, dataLayout.getTypeABIAlign(fieldType));
+      forEachMember(fieldType, offset + fieldOffset, dataLayout, callback);
+      fieldOffset += dataLayout.getTypeAllocSize(fieldType);
+    }
+    return;
+  }
+
+  callback(type, offset);
+}
+
 mlir::IntegerType CabiUtils::getIntegerTypeForSize(int64_t size,
                                                    mlir::MLIRContext *ctx) {
   unsigned bitWidth;
@@ -248,6 +367,16 @@ CoercionInfo CabiUtils::classifySmallIntegerStruct(int64_t size,
   CoercionInfo info;
   info.argClass = ABIArgClass::Integer;
   info.coercedType = getIntegerTypeForSize(size, ctx);
+  return info;
+}
+
+CoercionInfo CabiUtils::classifyExtendedScalar(mlir::Type type) {
+  CoercionInfo info;
+  // The integers narrower than C `int`, which is 32 bits on every target that
+  // uses this.
+  if (auto intTy = dyn_cast<mlir::IntegerType>(type);
+      intTy && intTy.getWidth() < 32)
+    info.ext = IntExtKind::ZExt;
   return info;
 }
 

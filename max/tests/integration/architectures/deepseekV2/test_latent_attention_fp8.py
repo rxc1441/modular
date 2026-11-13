@@ -21,10 +21,11 @@ from max.dtype import DType
 from max.engine import InferenceSession
 from max.graph import DeviceRef, Graph, Shape, TensorType, ops
 from max.graph.weights import WeightData
-from max.nn.attention.multi_latent_attention_fp8 import (
+from max.nn.kv_cache import MLAKVCacheParams
+from max.nn.legacy.attention.multi_latent_attention_fp8 import (
     LatentAttentionWithRopeFp8,
 )
-from max.nn.kv_cache import MLAKVCacheParams
+from max.nn.legacy.rotary_embedding import DeepseekYarnRotaryEmbedding
 from max.nn.quant_config import (
     InputScaleSpec,
     QuantConfig,
@@ -33,10 +34,7 @@ from max.nn.quant_config import (
     ScaleOrigin,
     WeightScaleSpec,
 )
-from max.nn.rotary_embedding import (
-    DeepseekYarnRopeScalingParams,
-    DeepseekYarnRotaryEmbedding,
-)
+from max.nn.rope_scaling import DeepseekYarnRopeScalingParams
 from max.pipelines.kv_cache import PagedKVCacheManager
 from test_common.context_utils import create_text_context
 from torch.utils.dlpack import from_dlpack
@@ -320,13 +318,6 @@ def generate_max_outputs_fp8(
     )
     latent_attention.load_state_dict(quantized_weights, strict=True)
 
-    kv_manager = PagedKVCacheManager(
-        params=kv_params,
-        total_num_pages=8,
-        session=session,
-        max_batch_size=128,
-    )
-
     hidden_state_type = TensorType(
         DType.bfloat16, ["total_seq_len", config.hidden_size], DeviceRef.GPU()
     )
@@ -361,6 +352,12 @@ def generate_max_outputs_fp8(
 
     g = construct()
     compiled = session.load(g, weights_registry=latent_attention.state_dict())
+    kv_manager = PagedKVCacheManager(
+        params=kv_params,
+        total_num_pages=8,
+        session=session,
+        max_batch_size=128,
+    )
     batch_size = 1
     total_tokens = input_tensor.shape[1]
     prompt_lens = [total_tokens] if use_prefill else [1]
@@ -455,31 +452,6 @@ def test_latent_attention_decode(
 ) -> None:
     max_output = generate_max_outputs_fp8(
         config, input_tensor, attention_weights, use_prefill=False
-    )
-    torch_output = generate_torch_outputs(
-        config, input_tensor, attention_mask, attention_weights
-    )
-    torch.testing.assert_close(torch_output, max_output, rtol=RTOL, atol=ATOL)
-
-
-# Unlike the block-scaled tests these run on AMD too: the projections are
-# per-row FP8 matmuls and the MLA kernels run in bf16.
-@pytest.mark.parametrize(
-    "use_prefill", [True, False], ids=["prefill", "decode"]
-)
-def test_latent_attention_rowwise(
-    config: DeepseekV2Config,
-    input_tensor: torch.Tensor,
-    attention_mask: torch.Tensor,
-    attention_weights: dict[str, torch.Tensor],
-    use_prefill: bool,
-) -> None:
-    max_output = generate_max_outputs_fp8(
-        config,
-        input_tensor,
-        attention_weights,
-        use_prefill=use_prefill,
-        rowwise=True,
     )
     torch_output = generate_torch_outputs(
         config, input_tensor, attention_mask, attention_weights

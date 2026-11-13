@@ -216,21 +216,15 @@ struct WholeProgramState {
 WholeProgramState::WholeProgramState(Operation *module,
                                      std::vector<FnOp> &funcList) {
   module->walk([&](Operation *op) {
-    // Collect functions and nested functions.
+    // Collect functions.
     if (auto funcOp = dyn_cast<FnOp>(op)) {
-      if (!funcOp.isOptionalSymbol())
-        funcMap[getFullyResolvedSymbolRef(funcOp)] = funcOp;
+      funcMap[getFullyResolvedSymbolRef(funcOp)] = funcOp;
 
       // We don't process external functions. They don't have a body to check.
       if (funcOp.isExternal())
         return;
 
-      // Only top-level functions are parallel work items. A nested function
-      // (an old closure) reads SSA values from the function it is nested in,
-      // so it is processed within that top-level ancestor's task (see
-      // runOnOperation) rather than concurrently with it.
-      if (!funcOp->getParentOfType<FnOp>())
-        funcList.emplace_back(funcOp);
+      funcList.emplace_back(funcOp);
 
       // Remember the Deinitable.__deinit__ member function.
       if (funcOp.getSpecialFunctionKind() == SpecialFunctionKind::kDeinit &&
@@ -364,6 +358,21 @@ struct TypeDeclInfo {
 
   LIT::LITSymTabEvaluationContext *getEvaluationContext() const {
     return &evaluationContext;
+  }
+
+  /// Create a ParameterEvaluator configured with this pass's evaluation
+  /// context. Always construct evaluators through these helpers.
+  ParameterEvaluator getParameterEvaluator() const {
+    ParameterEvaluator evaluator;
+    evaluator.setEvaluationContext(getEvaluationContext());
+    return evaluator;
+  }
+  ParameterEvaluator
+  getParameterEvaluator(ArrayRef<ParamDeclAttr> paramDecls,
+                        ArrayRef<TypedAttr> paramValues) const {
+    ParameterEvaluator evaluator(paramDecls, paramValues);
+    evaluator.setEvaluationContext(getEvaluationContext());
+    return evaluator;
   }
 
   /// Shared, immutable module-level state (declaration maps + anonymous-origin
@@ -556,7 +565,8 @@ SpecialMemberInfo TypeDeclInfo::getDestructorForType(Type type, FnOp fnContext,
       // type.
       auto selfParam = UpcastAttr::get(impDestroyTrait.getParams()[0].getType(),
                                        generic.getParam());
-      ParameterEvaluator evaluator(impDestroyTrait.getParams(), {selfParam});
+      ParameterEvaluator evaluator =
+          getParameterEvaluator(impDestroyTrait.getParams(), {selfParam});
       auto specSig = evaluator.getReboundType(delFn.getFuncTypeGenerator());
 
       // Okay, build the GetWitnessAttr.
@@ -584,9 +594,8 @@ SpecialMemberInfo TypeDeclInfo::getDestructorForType(Type type, FnOp fnContext,
         return TriBool::yes(); // Unconditional conformance.
 
       auto actualStructType = sugarCast<LIT::StructType>(structType);
-      ParameterEvaluator evaluator(info.decl.getParams(),
-                                   actualStructType.getParamValues());
-      evaluator.setEvaluationContext(getEvaluationContext());
+      ParameterEvaluator evaluator = getParameterEvaluator(
+          info.decl.getParams(), actualStructType.getParamValues());
       TypedAttr conformanceCondition =
           evaluator.getReboundAttribute(constraints[i].getProposition());
       conformanceCondition = getCanonicalAttr(conformanceCondition);
@@ -655,9 +664,8 @@ SpecialMemberInfo TypeDeclInfo::getDestructorForType(Type type, FnOp fnContext,
     // the __del__is_trivial witness to determine this.
     auto actualStructType = sugarCast<LIT::StructType>(type);
 
-    ParameterEvaluator evaluator(info.decl.getParams(),
-                                 actualStructType.getParamValues());
-    evaluator.setEvaluationContext(getEvaluationContext());
+    ParameterEvaluator evaluator = getParameterEvaluator(
+        info.decl.getParams(), actualStructType.getParamValues());
     isTrivialAttr = evaluator.getReboundAttribute(isTrivialAttr);
 
     // The type of the trivial witness is Bool which wraps an i1.  If we can
@@ -696,9 +704,9 @@ SpecialMemberInfo TypeDeclInfo::getDestructorForType(Type type, FnOp fnContext,
     auto newType =
         GeneratorType::get(info.decl.getSignature().getParamTypes(), fnType,
                            info.decl.getSignature().getParamListAttrs());
-    auto sym = cast<SymbolConstantAttr>(dtorAttr).getSymbol();
+    auto sym = FuncSymbolGenerator::dynCast(dtorAttr).getSymbol();
     return SpecialMemberInfo::available(
-        SymbolConstantAttr::get(sym, newType, {}));
+        FuncSymbolGenerator::getUnbound(sym, newType));
   };
 
   return getSpecialMemberForType(type, this, getDestructor, loc);
@@ -742,10 +750,8 @@ unsigned TypeDeclInfo::getNumFieldsInType(Type type) const {
 
   // Initialize a parameter evaluator. We need to compute the resolved field
   // types to recursively compute the number of fields.
-  ParameterEvaluator evaluator;
-  for (auto [decl, value] :
-       llvm::zip(decl.getInputParams(), structType.getParamValues()))
-    evaluator.setDeclBinding(decl, value);
+  ParameterEvaluator evaluator =
+      getParameterEvaluator(decl.getInputParams(), structType.getParamValues());
 
   size_t totalFields = 0;
   for (auto field : decl.getFieldDecls()) {
@@ -789,7 +795,8 @@ TypeDeclInfo::getFieldContaining(LIT::StructType declRef,
                                  unsigned bitIndex) const {
   LIT::StructDeclOp decl = getStructInfoForType(declRef).decl;
 
-  ParameterEvaluator evaluator(decl.getInputParams(), declRef.getParamValues());
+  ParameterEvaluator evaluator =
+      getParameterEvaluator(decl.getInputParams(), declRef.getParamValues());
   // Scan to find the field that contains this.
   unsigned startFieldIdx = 0;
   for (auto field : decl.getFieldDecls()) {
@@ -979,9 +986,6 @@ struct ValueRef {
   ValueRef getWithoutBaseOffset(unsigned offset) const {
     assert(startBit >= offset && "not offset by this base");
     return ValueRef(valueId, startBit - offset, endBit - offset, isIndirect);
-  }
-  ValueRef getWithBaseOffset(unsigned offset) const {
-    return ValueRef(valueId, startBit + offset, endBit + offset, isIndirect);
   }
 
   /// Return true if this value ref is equal or a superset of the specified one.
@@ -1189,11 +1193,6 @@ ValueSet::ValueSet(PerThreadCache &perThreadCache, FnOp func,
 
   func.getBodyRegion().walk<mlir::WalkOrder::PreOrder>(
       [&](Operation *op) -> WalkResult {
-        // Skip looking at nested functions, they are handled as separate
-        // contexts.
-        if (isa<FnOp>(op))
-          return WalkResult::skip();
-
         // All the ops that define trackable values have a single result.
         if (op->getNumResults() == 1) {
           Value result = op->getResult(0);
@@ -1472,6 +1471,17 @@ ValueRef ValueSet::getDirectValueRef(Value value, bool isDeref) const {
     if (!baseVal || !baseVal.isIndirect)
       return {};
 
+    // The container can be a rebind of a value that is tracked under a
+    // non-struct type, such as a conditional type `A if c else B` refined to
+    // one arm. That value is tracked as a single element, so the arm's field
+    // offsets don't apply to its bit range. Treat the access as one to the
+    // whole value.
+    Type trackedType =
+        RefImmutOp::stripRebinds(structGER.getContainer()).getType();
+    if (auto trackedRef = dyn_cast<RefType>(trackedType))
+      if (!sugarDynCast<LIT::StructType>(trackedRef.getElementType()))
+        return baseVal;
+
     // Figure out what subset of elements we have indexed to.
     auto containerType = structGER.getContainer().getType().getElementType();
     unsigned fieldOffset = getTypeDeclInfo().getFieldIndex(
@@ -1723,7 +1733,7 @@ public:
     // If we're going to explode, produce some debris to help debug.
     if (!(it != interiorOriginID.end() && it->second < nextInteriorOriginID)) {
       llvm::errs() << "\n-----\n";
-      o.dump();
+      llvm::errs() << o << "\n";
       llvm::errs() << "\n-----\n";
       dump();
       llvm::errs() << "\n-----\n";
@@ -1846,11 +1856,6 @@ InteriorOriginTracker::InteriorOriginTracker(PerThreadCache &perThreadCache,
 
   // Scan the body region to find all the interior origins.
   func.getBodyRegion().walk([&](Operation *op) -> WalkResult {
-    // Skip looking at nested functions, they are handled as separate
-    // contexts.
-    if (isa<FnOp>(op))
-      return WalkResult::skip();
-
     // Interior origins can be found by scanning all the operation results
     // and arguments.  We can ignore any operands because they'll be using
     // the other things.
@@ -2732,19 +2737,6 @@ void UninitializedValueScan::checkInteriorOriginUsage(
   if (valueSet.domInfo.dominates(liftedDefiningOp, liftedOperandPt))
     return;
 
-  // TODO(remove legacy closures): Legacy closures can have operands defined
-  // outside the function that are referenced directly from within it.  For
-  // example:
-  //   ptr = ...
-  //   @__parameter
-  //   def inner():
-  //     use(ptr)
-  // This gets represented as a direct use of the operand but we mark the origin
-  // live on the function itself. This trips up the dominance check, so special
-  // case this.
-  if (isa<FnOp>(definingOp))
-    return;
-
   // Otherwise, it is valid for some other reference but was reinitialized since
   // this reference was formed.
   if (interiorOriginTracker.markErrorEmittedForInteriorOrigin(interiorID))
@@ -2781,7 +2773,7 @@ void UninitializedValueScan::checkOriginAccesses(TypedAttr origin,
 
 /// This function is called when an operation uses a #lit.any.origin origin.
 /// This happens when the operation accesses through (e.g.) an unbound
-/// UnsafePointer.  We don't know what objects may be touched by this access,
+/// Pointer.  We don't know what objects may be touched by this access,
 /// but we want to ensure (for usability sake) that any origin-tracked values
 /// are treated as a use, so they don't get destroyed too early.
 ///
@@ -3640,10 +3632,9 @@ void DestructorInserter::destroyValueIfNeeded(Value value, ValueRef valueRef,
       valueSet.getTypeDeclInfo().getStructInfoForType(valueType).decl;
 
   // Initialize an evaluator so that we can resolve the field types.
-  ParameterEvaluator evaluator;
-  for (auto [decl, value] :
-       llvm::zip(structDecl.getParams(), valueType.getParamValues()))
-    evaluator.setDeclBinding(decl, value);
+  ParameterEvaluator evaluator =
+      valueSet.getTypeDeclInfo().getParameterEvaluator(
+          structDecl.getParams(), valueType.getParamValues());
 
   assert(valueRef.isIndirect && "register values aren't field sensitive");
 
@@ -5622,23 +5613,12 @@ struct CheckLifetimes : impl::CheckLifetimesBase<CheckLifetimes> {
     // that persists across all functions it processes; it is reset between
     // functions.
     PerThreadCache cache(std::move(typeDeclInfo));
-    // `functionVector` holds only top-level functions. Each task walks its
-    // function's nested functions and processes the whole subtree on one
-    // thread. A nested function (an old closure) reads SSA values from the
-    // function it is nested in, so keeping the subtree on a single thread
-    // avoids racing that function's own IR mutation (destructor insertion);
-    // distinct top-level functions are op-disjoint.
-    //
-    // FIXME(MOCO-3942): remove this code once old closures are removed -- every
-    // function is then op-disjoint and this becomes a plain per-function loop.
     M::parallelForEach(
         &getContext(), functionVector,
-        [&](PerThreadCache &cache, FnOp topFunc) {
-          topFunc.walk([&](FnOp func) {
-            if (failed(processFunction(func, cache)))
-              hadError = true;
-            cache.reset();
-          });
+        [&](PerThreadCache &cache, FnOp func) {
+          if (failed(processFunction(func, cache)))
+            hadError = true;
+          cache.reset();
         },
         cache);
 

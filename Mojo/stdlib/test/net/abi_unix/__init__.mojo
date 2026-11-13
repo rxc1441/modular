@@ -34,7 +34,6 @@ from std.net._sys.inet import (
     in_port_t,
 )
 from std.net._sys.unix import (
-    F_DUPFD_CLOEXEC,
     F_GETFL,
     F_SETFL,
     IPV6_MULTICAST_HOPS,
@@ -90,9 +89,9 @@ from std.net._sys.unix import (
     sockaddr_un,
     socklen_t,
     suseconds_t,
-    time_t,
     timeval,
 )
+from std.sys._libc import FcntlCommands
 
 comptime CABI_INCLUDES: List[StaticString] = [
     "<fcntl.h>",
@@ -123,7 +122,6 @@ comptime CABI_TYPEDEFS = TypeList.of[
     AbiTypedef["in_port_t", in_port_t],
     AbiTypedef["in_addr_t", in_addr_t],
     AbiTypedef["socklen_t", socklen_t],
-    AbiTypedef["time_t", time_t],
     AbiTypedef["suseconds_t", suseconds_t],
 ]()
 """The type aliases to check."""
@@ -182,6 +180,6 @@ comptime CABI_CONSTANTS = [
     AbiConstant("IPV6_V6ONLY", IPV6_V6ONLY),
     AbiConstant("F_GETFL", F_GETFL),
     AbiConstant("F_SETFL", F_SETFL),
-    AbiConstant("F_DUPFD_CLOEXEC", F_DUPFD_CLOEXEC),
+    AbiConstant("F_DUPFD_CLOEXEC", FcntlCommands.F_DUPFD_CLOEXEC),
 ]
 """The constants to check."""

@@ -29,22 +29,13 @@ from max.driver import (
 )
 from max.dtype import DType
 from max.engine import InferenceSession, Model
-from max.graph import (
-    BufferType,
-    DeviceRef,
-    Graph,
-    Module,
-    TensorType,
-)
+from max.graph import DeviceRef, Graph
+from max.graph import Module as GraphModule
 from max.graph.weights import WeightData, Weights, WeightsAdapter
-from max.nn.comm import Signals
-from max.nn.comm.ep import EPCommInitializer, EPConfig
-from max.nn.comm.ep.ep_config import calculate_ep_max_tokens_per_rank
-from max.nn.kv_cache import (
-    KVCacheInputs,
-    KVCacheInputsPerDevice,
-    KVCacheParamInterface,
-)
+from max.nn.ep_config import EPConfig, calculate_ep_max_tokens_per_rank
+from max.nn.kv_cache import KVCacheInputs, KVCacheParamInterface, KVCacheParams
+from max.nn.legacy.comm.ep import EPCommInitializer
+from max.nn.outputs import ReturnHiddenStates, ReturnLogits
 from max.nn.quant_config import (
     InputScaleSpec,
     QuantConfig,
@@ -53,7 +44,6 @@ from max.nn.quant_config import (
     ScaleOrigin,
     WeightScaleSpec,
 )
-from max.nn.transformer import ReturnHiddenStates, ReturnLogits
 from max.pipelines.context import ImageMetadata
 from max.pipelines.lib import (
     AlwaysSignalBuffersMixin,
@@ -61,8 +51,11 @@ from max.pipelines.lib import (
     KVCacheConfig,
     ModelInputs,
     ModelOutputs,
-    MultiGraphPipelineModelWithKVCache,
     PipelineConfig,
+    PipelineModelWithKVCache,
+    WeightEntry,
+    WeightRenaming,
+    WeightTransform,
 )
 from max.pipelines.lib.config.model_config import _select_quantization_encoding
 from max.pipelines.lib.eplb_runtime import EplbRuntime
@@ -70,13 +63,21 @@ from max.pipelines.lib.eplb_stats import (
     EplbStatsAccumulator,
     EplbStatsMetadata,
 )
-from max.pipelines.lib.memory_estimation import MemoryPlan
+from max.pipelines.lib.graph_specs import (
+    GraphRole,
+    GraphSpec,
+    compile_and_init_graphs,
+)
+from max.pipelines.lib.interfaces.pipeline_model import ModelLoadContext
+from max.pipelines.lib.memory_plan import MemoryPlan
 from max.pipelines.lib.vision_encoder_cache import VisionEncodeResult
 from max.pipelines.modeling.config_enums import is_float4_encoding
 from max.pipelines.weights.quant import parse_quant_config
 from max.profiler import traced
 from transformers import AutoConfig
+from typing_extensions import override
 
+from ..deepseekV3.deepseekV3 import DeepseekV3
 from ..deepseekV3.model import DeepseekV3Inputs
 from .batch_processor import (
     KimiK2_5BatchProcessor,
@@ -85,7 +86,9 @@ from .batch_processor import (
 from .context import KimiK2_5TextAndVisionContext
 from .kimi_nvfp4_policy import infer_kimi_nvfp4_weight_flags
 from .kimik2_5 import KimiK2_5
+from .layers.vision.transformer import Transformer
 from .model_config import KimiK2_5Config, KimiK2_5TextConfig
+from .weight_adapters import _VISION_PREFIXES, kimik2_5_weight_entry
 
 logger = logging.getLogger("max.pipelines")
 
@@ -191,7 +194,9 @@ class KimiK2_5ModelInputs(DeepseekV3Inputs):
 
 class KimiK2_5Model(
     AlwaysSignalBuffersMixin,
-    MultiGraphPipelineModelWithKVCache[KimiK2_5TextAndVisionContext],
+    PipelineModelWithKVCache[
+        KimiK2_5TextAndVisionContext, KimiK2_5TextConfig, Model
+    ],
 ):
     """A Kimi-K2.5 pipeline model for multimodal text generation."""
 
@@ -210,11 +215,9 @@ class KimiK2_5Model(
     this; rounded up from ~16x to leave headroom.
     """
 
-    vision_model: Model | None
-    """The compiled vision model for processing images."""
-
-    language_model: Model
-    """The compiled language model for text generation."""
+    _compile_group: ClassVar[str] = "kimik2_5"
+    """The group the vision and language graphs compile into one artifact
+    under."""
 
     _eplb_stats_accumulator: EplbStatsAccumulator | None = None
     """The EPLB routing histogram accumulator."""
@@ -249,7 +252,7 @@ class KimiK2_5Model(
             memory_plan=memory_plan,
         )
 
-        self.vision_model, self.language_model = self.load_model(session)
+        self._models = self.load_graphs(session)
 
         if self._batch_processor is not None:
             assert isinstance(self._batch_processor, KimiK2_5BatchProcessorBase)
@@ -263,6 +266,16 @@ class KimiK2_5Model(
             self._batch_processor.bind_ep_comm_initializer(
                 self.ep_comm_initializer
             )
+
+    @property
+    def vision_model(self) -> Model:
+        """The compiled vision model for processing images."""
+        return self._models[GraphRole.VISION]
+
+    @property
+    def language_model(self) -> Model:
+        """The compiled language model for text generation."""
+        return self._models[GraphRole.DECODER]
 
     @property
     def model(self) -> Model:
@@ -282,6 +295,7 @@ class KimiK2_5Model(
         kv_cache_config: KVCacheConfig,
         cache_dtype: DType,
     ) -> KVCacheParamInterface:
+        """The KV cache parameters, sized for the checkpoint's encoding."""
         encoding = _select_quantization_encoding(
             pipeline_config.model, KimiK2_5Config.DEFAULT_ENCODING
         )
@@ -298,35 +312,152 @@ class KimiK2_5Model(
             cache_dtype=cache_dtype,
         )
 
+    @classmethod
+    def build_module(
+        cls, context: ModelLoadContext
+    ) -> tuple[DeepseekV3, KimiK2_5TextConfig]:
+        """Builds the language model over the config's devices.
+
+        It embeds tokens only; a caller that runs it beside the vision
+        encoder :meth:`build_vision_graph` builds merges the images in. A
+        caller that sized the cache passes its KV params, and one that reads
+        selected layers names them. It starts expert parallelism's runtime
+        through ``context`` before it shards the experts.
+        """
+        state_dict = _state_dict_under(context, ("language_model.",))
+        config = cls.finalized_config(
+            context.pipeline_config,
+            state_dict,
+            max_seq_len=context.max_seq_len,
+            max_batch_total_tokens=context.max_batch_total_tokens,
+            return_logits=context.return_logits,
+            return_hidden_states=context.return_hidden_states,
+        )
+        if context.kv_params is not None:
+            assert isinstance(context.kv_params, KVCacheParams)
+            config.kv_params = context.kv_params
+        if context.target_layer_ids:
+            config.eagle_aux_hidden_state_layer_ids = list(
+                context.target_layer_ids
+            )
+        context.start_ep(config.ep_config)
+        module = DeepseekV3(config)
+        module.load_state_dict(
+            {
+                name.removeprefix("language_model."): value
+                for name, value in state_dict.items()
+            },
+            weight_alignment=1,
+            strict=True,
+        )
+        return module, config
+
+    @classmethod
+    def weight_entries(
+        cls, context: ModelLoadContext, config: KimiK2_5TextConfig
+    ) -> list[WeightEntry]:
+        """Returns the entry that names the modules this class builds alone.
+
+        :meth:`build_module` and :meth:`build_vision_graph` load the language
+        model and the vision encoder without the prefixes ``KimiK2_5`` nests
+        them under.
+        """
+        del config
+        entry = kimik2_5_weight_entry(context.adapter)
+        unnested = WeightRenaming(r"^(?:language_model|vision_encoder)\.", "")
+        return [
+            WeightEntry(
+                entry.checkpoint,
+                WeightTransform([*entry.transform.rules, unnested]),
+            )
+        ]
+
+    @classmethod
+    def build_vision_graph(
+        cls, context: ModelLoadContext
+    ) -> tuple[Graph, dict[str, Any]]:
+        """Builds the vision encoder's graph and the weights it loads.
+
+        The caller runs the language model itself.
+        """
+        state_dict = _state_dict_under(context, _VISION_PREFIXES)
+        config = KimiK2_5Config.initialize(
+            context.pipeline_config, max_seq_len=context.max_seq_len
+        )
+        vision_encoder = Transformer(config.vision_config)
+        vision_encoder.load_state_dict(
+            {
+                name.removeprefix("vision_encoder."): value
+                for name, value in state_dict.items()
+            },
+            weight_alignment=1,
+            strict=True,
+        )
+        spec = GraphSpec(
+            vision_encoder,
+            "kimik2_5_vision_graph",
+            vision_encoder.input_types(),
+            weights=vision_encoder.state_dict(),
+        )
+        return spec.trace(), dict(spec.weights_registry())
+
     def _create_model_config(
         self, state_dict: dict[str, WeightData]
     ) -> KimiK2_5TextConfig:
         """Create model configuration from huggingface config."""
-        config = self.huggingface_config.text_config
+        return self.finalized_config(
+            self.pipeline_config,
+            state_dict,
+            max_seq_len=self.max_seq_len,
+            max_batch_total_tokens=self.planned_max_batch_total_tokens,
+            return_logits=self.return_logits,
+            return_hidden_states=self.return_hidden_states,
+        )
+
+    @classmethod
+    def finalized_config(
+        cls,
+        pipeline_config: PipelineConfig,
+        state_dict: dict[str, WeightData],
+        *,
+        max_seq_len: int,
+        max_batch_total_tokens: int | None,
+        return_logits: ReturnLogits,
+        return_hidden_states: ReturnHiddenStates,
+    ) -> KimiK2_5TextConfig:
+        """Builds the language model's config, finalized against ``state_dict``.
+
+        The finalize may preshuffle ``state_dict`` in place.
+        """
+        huggingface_config = pipeline_config.model.huggingface_config
+        config = huggingface_config.text_config
+        num_devices = len(pipeline_config.model.device_specs)
 
         # quantization_config lives at the top level of the HF config, not
         # under text_config. Propagate it so parse_quant_config() finds it.
-        if hasattr(self.huggingface_config, "quantization_config"):
-            config.quantization_config = (
-                self.huggingface_config.quantization_config
-            )
+        if hasattr(huggingface_config, "quantization_config"):
+            config.quantization_config = huggingface_config.quantization_config
 
         # data_parallel_degree controls the attention strategy:
         #   == num_devices  ->  DP attention  (each device owns a batch shard)
         #   == 1            ->  TP attention  (heads sharded, tokens replicated)
-        data_parallel_degree = self.pipeline_config.model.data_parallel_degree
-        max_batch_total_tokens = self.planned_max_batch_total_tokens
+        data_parallel_degree = pipeline_config.model.data_parallel_degree
         # PipelineConfig would automatically resolve it if not set by user.
         assert max_batch_total_tokens is not None, "max_length must be set"
 
-        if self.pipeline_config.runtime.pipeline_role == "prefill_only":
+        if pipeline_config.runtime.pipeline_role == "prefill_only":
             graph_mode = "prefill"
-        elif self.pipeline_config.runtime.pipeline_role == "decode_only":
+        elif pipeline_config.runtime.pipeline_role == "decode_only":
             graph_mode = "decode"
         else:
             graph_mode = "auto"
 
-        dtype = self.dtype
+        # Initialize config with parameters from pipeline_config
+        model_config = KimiK2_5TextConfig.initialize(
+            pipeline_config, max_seq_len=max_seq_len
+        )
+
+        dtype = model_config.dtype
         quant_config = parse_quant_config(config, state_dict, dtype)
 
         shared_experts_weight_dtype, dense_mlp_layers_without_quant = (
@@ -343,24 +474,25 @@ class KimiK2_5Model(
             )
 
         # Check if EP should be configured
-        ep_size = self.pipeline_config.runtime.ep_size
+        ep_size = pipeline_config.runtime.ep_size
         if ep_size == 1:
             ep_config = None
         else:
-            if ep_size % len(self.devices) != 0:
+            if ep_size % num_devices != 0:
                 raise ValueError(
                     f"ep_size={ep_size} is not divisible by the number of GPUs"
-                    f" on this node ({len(self.devices)}). ep_size must equal"
+                    f" on this node ({num_devices}). ep_size must equal"
                     f" n_gpus_per_node * n_nodes. For a single-node deployment"
-                    f" set ep_size={len(self.devices)}."
+                    f" set ep_size={num_devices}."
                 )
-            n_nodes = ep_size // len(self.devices)
+            n_nodes = ep_size // num_devices
 
+            runtime = pipeline_config.runtime
             ep_max_rank_send_tokens = calculate_ep_max_tokens_per_rank(
-                max_batch_input_tokens=self.pipeline_config.runtime.max_batch_input_tokens,
+                max_batch_input_tokens=runtime.max_batch_input_tokens,
                 ep_size=ep_size,
                 data_parallel_degree=data_parallel_degree,
-                use_allreduce=self.pipeline_config.runtime.ep_use_allreduce,
+                use_allreduce=runtime.ep_use_allreduce,
             )
 
             is_mxfp4 = quant_config is not None and quant_config.is_mxfp4
@@ -373,10 +505,10 @@ class KimiK2_5Model(
                 top_k=config.num_experts_per_tok,
                 n_experts=config.n_routed_experts,
                 max_tokens_per_rank=ep_max_rank_send_tokens,
-                n_gpus_per_node=len(self.devices),
+                n_gpus_per_node=num_devices,
                 n_nodes=n_nodes,
                 dispatch_quant_config=None,
-                use_allreduce=self.pipeline_config.runtime.ep_use_allreduce,
+                use_allreduce=runtime.ep_use_allreduce,
             )
 
             if (
@@ -410,11 +542,6 @@ class KimiK2_5Model(
         else:
             correction_bias_dtype = None
 
-        # Initialize config with parameters from pipeline_config
-        model_config = KimiK2_5TextConfig.initialize(
-            self.pipeline_config, max_seq_len=self.max_seq_len
-        )
-
         # Finalize config with state_dict-dependent parameters
         model_config.norm_dtype = norm_dtype
         model_config.correction_bias_dtype = correction_bias_dtype
@@ -429,10 +556,9 @@ class KimiK2_5Model(
         model_config.dense_mlp_layers_without_quant = (
             dense_mlp_layers_without_quant
         )
-        model_config.return_logits = self.return_logits
-        model_config.return_hidden_states = self.return_hidden_states
+        model_config.return_logits = return_logits
+        model_config.return_hidden_states = return_hidden_states
 
-        num_devices = len(self.devices)
         if num_devices > 1:
             if ep_size > 1:
                 attn_strategy = "TP" if data_parallel_degree == 1 else "DP"
@@ -445,58 +571,72 @@ class KimiK2_5Model(
                 f" ep_size={ep_size}. Use {attn_strategy}-attention +"
                 f" {moe_strategy}-MoE strategy."
             )
-        model_config.eplb_profile_enabled = (
-            self.pipeline_config.runtime.eplb_profile
-        )
+        model_config.eplb_profile_enabled = pipeline_config.runtime.eplb_profile
         return model_config
 
     def _load_state_dict(self) -> dict[str, Any]:
-        if self.adapter:
-            state_dict = self.adapter(
-                dict(self.weights.items()),
-                huggingface_config=self.huggingface_config.text_config,
-                pipeline_config=self.pipeline_config,
-            )
-        else:
-            state_dict = {
-                key: value.data() for key, value in self.weights.items()
-            }
-        # Weights are loaded onto ``nn_model`` in ``_init_distributed_runtime``.
-        self._vision_weights_dict = {}
-        self._language_weights_dict = {}
-        return state_dict
+        # One entry names the whole checkpoint; each graph binds its part.
+        entry = kimik2_5_weight_entry(self.adapter)
+        self.weight_naming = {
+            GraphRole.VISION: (entry,),
+            GraphRole.DECODER: (entry,),
+        }
+        return entry.transform(dict(self.weights.items()))
 
+    @override
     @traced
-    def load_model(
-        self, session: InferenceSession
-    ) -> tuple[Model | None, Model]:
+    def load_graphs(self, session: InferenceSession) -> dict[str, Model]:
+        """Compiles and initializes the graphs :meth:`graph_specs` returns.
+
+        Sets up expert parallelism and builds the modules with
+        :meth:`_init_distributed_runtime` first, since the graphs trace them.
+
+        Args:
+            session: The session that compiles and initializes the graphs.
+
+        Returns:
+            The initialized models, keyed by role.
+        """
+        # TODO(kathywu): Drop once the speculative-decoding subclasses build
+        # their graphs through `graph_specs`.
+        if type(self).load_model is not KimiK2_5Model.load_model:
+            vision_model, language_model = self.load_model(session)
+            return {
+                GraphRole.VISION: vision_model,
+                GraphRole.DECODER: language_model,
+            }
+
         state_dict = self._load_state_dict()
         config = self._create_model_config(state_dict)
         self._init_distributed_runtime(session, config, state_dict)
-        assert self.model_config is not None
-        kimik2_5_config = self.model_config
-
-        with CompilationTimer("vision + language model") as timer:
-            module = Module()
-
-            vision_graph, vision_registry = self._build_vision_graph(
-                kimik2_5_config, self._vision_weights_dict, module=module
-            )
-            language_graph, language_registry = self._build_language_graph(
-                config, self._language_weights_dict, module=module
-            )
+        with CompilationTimer("model") as timer:
+            specs = self.graph_specs(config)
             timer.mark_build_complete()
+            self.compiled_modules = compile_and_init_graphs(session, specs)
+        return {
+            role: compiled.engine_model
+            for role, compiled in self.compiled_modules.items()
+        }
 
-            models = session.load_all(
-                module,
-                weights_registry={**vision_registry, **language_registry},
-            )
+    def load_model(self, session: InferenceSession) -> tuple[Model, Model]:
+        """Loads the vision and language graphs.
 
-        vision_model = models[vision_graph.name]
-        language_model = models[language_graph.name]
-        return vision_model, language_model
+        Only the speculative-decoding subclasses implement it, the ones that do
+        not build through :meth:`graph_specs` yet.
+        """
+        raise NotImplementedError
 
-    def _init_distributed_runtime(  # type: ignore[override]
+    @override
+    def graph_specs(
+        self, model_config: KimiK2_5TextConfig
+    ) -> dict[str, GraphSpec]:
+        """Returns the vision encoder and the decoder, in one compile group."""
+        return {
+            GraphRole.VISION: self._vision_spec(),
+            GraphRole.DECODER: self._language_spec(),
+        }
+
+    def _init_distributed_runtime(
         self,
         session: InferenceSession,
         config: KimiK2_5TextConfig,
@@ -547,214 +687,46 @@ class KimiK2_5Model(
 
         self._eplb_stats_accumulator = self._eplb.accumulator
 
+    def _vision_spec(self) -> GraphSpec:
+        """Returns the vision encoder that was built.
+
+        It is the one :meth:`_init_distributed_runtime` produced.
+        """
+        assert isinstance(self.nn_model, KimiK2_5)
+        vision_encoder = self.nn_model.vision_encoder
+        return GraphSpec(
+            vision_encoder,
+            "kimik2_5_vision_graph",
+            vision_encoder.input_types(),
+            weights=self.state_dict,
+            group=self._compile_group,
+        )
+
     def _build_vision_graph(
         self,
         config: KimiK2_5Config,
         state_dict: dict[str, WeightData],
-        module: Module,
+        module: GraphModule,
     ) -> tuple[Graph, dict[str, Any]]:
-        """Build the vision model graph for processing images."""
-        del state_dict
-        assert isinstance(self.nn_model, KimiK2_5)
-        vision_encoder = self.nn_model.vision_encoder
+        """Traces the vision encoder into ``module``.
 
-        # Define vision graph input types - one per device
-        # pixel_values are raw NCHW patches fed into PatchEmbedding's Conv2d.
-        pixel_values_types = [
-            TensorType(
-                config.vision_config.dtype,
-                shape=[
-                    "n_patches",
-                    config.vision_config.in_channels,
-                    config.vision_config.patch_size,
-                    config.vision_config.patch_size,
-                ],
-                device=DeviceRef.from_device(device),
-            )
-            for device in self.devices
-        ]
+        The subclasses that still load through ``load_model`` build it this way.
+        """
+        del config, state_dict
+        spec = self._vision_spec()
+        return spec.trace(module), dict(spec.weights_registry())
 
-        grid_thws_types = [
-            TensorType(
-                DType.int64,
-                shape=["n_images", 3],
-                device=DeviceRef.from_device(device),
-            )
-            for device in self.devices
-        ]
-
-        cu_seqlens_types = [
-            TensorType(
-                DType.uint32,
-                shape=["n_seqlens"],
-                device=DeviceRef.from_device(device),
-            )
-            for device in self.devices
-        ]
-
-        max_seqlen_types = [
-            TensorType(
-                DType.uint32,
-                shape=[1],
-                device=DeviceRef.CPU(),
-            )
-            for _ in self.devices
-        ]
-
-        vision_rot_pos_ids_types = [
-            TensorType(
-                DType.int64,
-                shape=["n_patches"],
-                device=DeviceRef.from_device(device),
-            )
-            for device in self.devices
-        ]
-
-        # Create signal types for distributed communication
-        signals = Signals(
-            devices=(DeviceRef(d.label, d.id) for d in self.devices)
-        )
-        signal_buffer_types: list[BufferType] = signals.input_types()
-
-        # Build the vision graph
-        with Graph(
-            "kimik2_5_vision_graph",
-            input_types=(
-                *pixel_values_types,
-                *grid_thws_types,
-                *cu_seqlens_types,
-                *max_seqlen_types,
-                *vision_rot_pos_ids_types,
-                *signal_buffer_types,
-            ),
-            module=module,
-        ) as graph:
-            # Extract inputs
-            all_inputs = graph.inputs
-            n_devices = len(self.devices)
-
-            pixel_values_list = [inp.tensor for inp in all_inputs[:n_devices]]
-            all_inputs = all_inputs[n_devices:]
-
-            grid_thws_list = [inp.tensor for inp in all_inputs[:n_devices]]
-            all_inputs = all_inputs[n_devices:]
-
-            cu_seqlens_list = [inp.tensor for inp in all_inputs[:n_devices]]
-            all_inputs = all_inputs[n_devices:]
-
-            max_seqlen_list = [inp.tensor for inp in all_inputs[:n_devices]]
-            all_inputs = all_inputs[n_devices:]
-
-            rot_pos_ids_list = [inp.tensor for inp in all_inputs[:n_devices]]
-            all_inputs = all_inputs[n_devices:]
-
-            n_signal_buffers = len(signal_buffer_types)
-            signal_buffers = [
-                inp.buffer for inp in all_inputs[:n_signal_buffers]
-            ]
-
-            # Execute vision transformer (includes patch merger projection).
-            # max_h and max_w are computed at runtime inside Transformer.__call__
-            # from the grid_thws input via ops.max.
-            image_embeddings = vision_encoder(
-                pixel_values=pixel_values_list,
-                grid_thws=grid_thws_list,
-                input_row_offsets=cu_seqlens_list,
-                max_seq_len=max_seqlen_list,
-                position_ids=rot_pos_ids_list,
-                signal_buffers=signal_buffers,
-            )
-            assert image_embeddings is not None, (
-                "Vision encoder must return a valid output"
-            )
-
-            graph.output(*image_embeddings)
-
-            return graph, self.state_dict
-
-    def _build_language_graph(
-        self,
-        config: KimiK2_5TextConfig,
-        state_dict: dict[str, WeightData],
-        module: Module,
-    ) -> tuple[Graph, dict[str, Any]]:
-        """Build the language model graph for text generation with image embeddings."""
-        del state_dict
-        assert isinstance(config, KimiK2_5TextConfig)
+    def _language_spec(self) -> GraphSpec:
         assert isinstance(self.nn_model, KimiK2_5)
         language_model = self.nn_model.language_model
-        assert language_model is not None, "Language model must be initialized"
-
-        # Create the graph
-        with Graph(
+        language_model.graph_kv_params = self.kv_params
+        return GraphSpec(
+            language_model,
             "kimik2_5_language_graph",
-            input_types=language_model.input_types(self.kv_params),
-            module=module,
-        ) as graph:
-            n = len(self.devices)
-            tokens, all_inputs = graph.inputs[0], graph.inputs[1:]
-            image_embeddings, all_inputs = all_inputs[:n], all_inputs[n:]
-            image_token_indices, all_inputs = all_inputs[:n], all_inputs[n:]
-            (
-                devices_input_row_offsets,
-                host_input_row_offsets,
-                return_n_logits,
-                data_parallel_splits,
-                *variadic_args,
-            ) = all_inputs
-
-            variadic_args_iter = iter(variadic_args)
-            # Multi-GPU passes a signal buffer per device: unmarshal these.
-            signal_buffers = [
-                next(variadic_args_iter).buffer
-                for _ in range(len(self.devices))
-            ]
-
-            # Unmarshal the KV cache arguments.
-            kv_inputs = self.kv_params.unflatten_kv_inputs(variadic_args_iter)
-            kv_caches_per_dev = tree.leaves(
-                kv_inputs, leaf=KVCacheInputsPerDevice
-            )
-
-            # Unmarshal the batch context lengths
-            batch_context_lengths = [
-                next(variadic_args_iter).tensor
-                for _ in range(len(self.devices))
-            ]
-
-            # all remaining arguments are for EP inputs
-            remaining = list(variadic_args_iter)
-            if self._eplb_stats_accumulator is not None:
-                L = self.huggingface_config.text_config.num_hidden_layers
-                D = len(self.devices)
-                flat_bufs = [v.buffer for v in remaining[-L * D :]]
-                eplb_counter_buffers_per_layer = [
-                    flat_bufs[layer_idx * D : (layer_idx + 1) * D]
-                    for layer_idx in range(L)
-                ]
-                ep_model_inputs = remaining[: -L * D]
-            else:
-                eplb_counter_buffers_per_layer = None
-                ep_model_inputs = remaining
-
-            outputs = language_model(
-                tokens=tokens.tensor,
-                image_embeddings=[v.tensor for v in image_embeddings],
-                image_token_indices=[v.tensor for v in image_token_indices],
-                signal_buffers=signal_buffers,
-                kv_collections=kv_caches_per_dev,
-                return_n_logits=return_n_logits.tensor,
-                input_row_offsets=devices_input_row_offsets.tensor,
-                host_input_row_offsets=host_input_row_offsets.tensor,
-                data_parallel_splits=data_parallel_splits.tensor,
-                batch_context_lengths=batch_context_lengths,
-                ep_inputs=ep_model_inputs,
-                eplb_counter_buffers_per_layer=eplb_counter_buffers_per_layer,
-            )
-
-            graph.output(*outputs)
-
-        return graph, {}
+            language_model.input_types(self.kv_params),
+            weights=self.state_dict,
+            group=self._compile_group,
+        )
 
     def pack_vision_inputs(
         self,
@@ -781,12 +753,7 @@ class KimiK2_5Model(
         only ever sees the per-image-ordered output.
         """
         assert isinstance(self._batch_processor, KimiK2_5BatchProcessorBase)
-        embeddings, token_counts = (
-            self._batch_processor.encode_uncached_chunked(selection)
-        )
-        return VisionEncodeResult(
-            embeddings=embeddings, per_image_token_counts=token_counts
-        )
+        return self._batch_processor.vision_execute(selection, devices, packed)
 
     def empty_vision_embeddings(self, devices: list[Device]) -> list[Buffer]:
         """Per-device ``[0, hidden]`` image embeddings for non-vision steps.
@@ -804,6 +771,7 @@ class KimiK2_5Model(
         self,
         model_inputs: ModelInputs,
     ) -> ModelOutputs:
+        """Runs the graphs over the prepared inputs."""
         assert isinstance(model_inputs, KimiK2_5ModelInputs)
         assert model_inputs.kv_cache_inputs is not None, (
             "KimiK2_5 requires KV cache inputs"
@@ -868,3 +836,16 @@ class KimiK2_5Model(
             num_logical_experts=text.n_routed_experts,
             num_experts_per_token=text.num_experts_per_tok,
         )
+
+
+def _state_dict_under(
+    context: ModelLoadContext, prefixes: tuple[str, ...]
+) -> dict[str, WeightData]:
+    """Adapts only the checkpoint's weights whose names start with ``prefixes``."""
+    return kimik2_5_weight_entry(context.adapter).transform(
+        {
+            name: weight
+            for name, weight in context.weights.items()
+            if name.startswith(prefixes)
+        }
+    )

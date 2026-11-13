@@ -626,6 +626,9 @@ class Qwen3VLPipelineOracle(PipelineOracle):
             torch_dtype=torch_dtype,
             trust_remote_code=True,
         )
+        # The logits recorder runs after the generation config's processors,
+        # and MAX's logits carry no repetition penalty.
+        model.generation_config.repetition_penalty = 1.0
         return TorchModelAndDataProcessor(model=model, data_processor=processor)
 
     def run_torch_text_generation(
@@ -1536,17 +1539,20 @@ class NemotronHOracle(GenericOracle):
 
 
 PIPELINE_ORACLES: Mapping[str, PipelineOracle] = {
-    "allenai/OLMo-1B-hf": GenericOracle(
-        model_path="allenai/OLMo-1B-hf",
-        config_params={"max_length": 1024},
-        device_encoding_map={"cpu": ["float32"], "gpu": ["float32"]},
-    ),
     "google/gemma-4-26B-A4B-it": GenericOracle(
         model_path="google/gemma-4-26B-A4B-it",
         config_params={
             "max_batch_size": 128,
         },
         device_encoding_map={"gpu": ["bfloat16"]},
+    ),
+    "nvidia/Gemma-4-26B-A4B-NVFP4": GenericOracle(
+        model_path="nvidia/Gemma-4-26B-A4B-NVFP4",
+        torch_model_path="google/gemma-4-26B-A4B-it",
+        config_params={
+            "max_batch_size": 128,
+        },
+        device_encoding_map={"gpu": ["float4_e2m1fnx2"]},
     ),
     "google/gemma-4-31B-it": GenericOracle(
         model_path="google/gemma-4-31B-it",
@@ -1573,21 +1579,20 @@ PIPELINE_ORACLES: Mapping[str, PipelineOracle] = {
             "gpu": ["float32", "bfloat16"],
         },
     ),
-    "LGAI-EXAONE/EXAONE-3.0-7.8B-Instruct": GenericOracle(
-        model_path="LGAI-EXAONE/EXAONE-3.0-7.8B-Instruct",
-        config_params={
-            "max_length": 1024,
-            "max_batch_size": 128,  # TODO(E2EOPT-48): Remove batch size override.
-            "trust_remote_code": True,
-        },
-        device_encoding_map={"cpu": ["float32"], "gpu": ["float32"]},
-    ),
     "LiquidAI/LFM2.5-1.2B-Instruct": GenericOracle(
         model_path="LiquidAI/LFM2.5-1.2B-Instruct",
         config_params={"trust_remote_code": True},
         device_encoding_map={
             "gpu": ["float32", "bfloat16"],
         },
+    ),
+    "LiquidAI/LFM3-1.7B": GenericOracle(
+        model_path="LiquidAI/LFM3-1.7B",
+        config_params={"max_length": 8192, "trust_remote_code": True},
+        device_encoding_map={"gpu": ["bfloat16"]},
+    ),
+    "LiquidAI/LFM3-VL-2B": Qwen3VLPipelineOracle(
+        model_path="LiquidAI/LFM3-VL-2B"
     ),
     "meta-llama/Llama-4-Scout-17B-16E-Instruct": GenericOracle(
         model_path="meta-llama/Llama-4-Scout-17B-16E-Instruct",
@@ -1703,16 +1708,6 @@ PIPELINE_ORACLES: Mapping[str, PipelineOracle] = {
             "cpu": ["bfloat16"],
         },
     ),
-    "allenai/OLMo-2-0425-1B-RLVR1": GenericOracle(
-        model_path="allenai/OLMo-2-0425-1B-RLVR1",
-        config_params={
-            "max_length": 4096,
-        },
-        device_encoding_map={
-            "gpu": ["bfloat16"],
-            "cpu": ["bfloat16"],
-        },
-    ),
     "allenai/OLMo-2-1124-7B": GenericOracle(
         model_path="allenai/OLMo-2-1124-7B",
         config_params={
@@ -1785,9 +1780,6 @@ PIPELINE_ORACLES: Mapping[str, PipelineOracle] = {
     ),
     "OpenGVLab/InternVL3-38B-Instruct": InternVLPipelineOracle(
         "OpenGVLab/InternVL3-38B-Instruct"
-    ),
-    "OpenGVLab/InternVL3-78B-Instruct": InternVLPipelineOracle(
-        "OpenGVLab/InternVL3-78B-Instruct"
     ),
     "OpenGVLab/InternVL3_5-8B-Instruct": InternVLPipelineOracle(
         "OpenGVLab/InternVL3_5-8B-Instruct"
@@ -2048,6 +2040,28 @@ PIPELINE_ORACLES: Mapping[str, PipelineOracle] = {
     "nvidia/Kimi-K2.7-Code-NVFP4": KimiK2_7PipelineOracle(
         "nvidia/Kimi-K2.7-Code-NVFP4"
     ),
+    # `transformers` cannot load Laguna S-2.1's mixed NVFP4/BF16 experts and
+    # the BF16 source is 236 GB, so the reference side has to be a vLLM golden.
+    "poolside/Laguna-S-2.1-NVFP4": GenericOracle(
+        model_path="poolside/Laguna-S-2.1-NVFP4",
+        config_params={"max_length": 512},
+        device_encoding_map={"gpu": ["float4_e2m1fnx2"]},
+    ),
+    # Beam first shipped in transformers 5.20.1, newer than MAX's pin, so the
+    # reference is a vLLM golden. Beam runs its experts expert parallel over
+    # every device, so ep_size is the device count: this entry runs on 4 GPUs.
+    # In-process generation never chunks prefill, and the EP dispatch buffers
+    # are sized to max_batch_input_tokens, so it covers the longest prompt.
+    "reflection/Beam-1.0-501B-A23B-NVFP4": GenericOracle(
+        model_path="reflection/Beam-1.0-501B-A23B-NVFP4",
+        config_params={
+            "max_length": 1024,
+            "max_batch_input_tokens": 1024,
+            "ep_size": 4,
+            "prefer_module_v3": True,
+        },
+        device_encoding_map={"gpu": ["float4_e2m1fnx2"]},
+    ),
     # Trimmed MiniMax-M3 (dense-only layers) for logit verification. The prompts
     # are pinned and apply_chat_template is off so the input_ids match those the
     # reference logits were generated from.
@@ -2140,5 +2154,26 @@ PIPELINE_ORACLES: Mapping[str, PipelineOracle] = {
             "device_memory_utilization": 0.9,
         },
         device_encoding_map={"gpu": ["bfloat16"]},
+    ),
+    # transformers cannot load the NVFP4 checkpoint, so the torch reference
+    # is the BF16 checkpoint it was quantized from, and the quantization error
+    # lands in the logit_verification_config.yaml tolerances. MAX runs the
+    # ModuleV3 path like the smoke-test recipe, but keeps the default BF16 KV
+    # cache rather than the recipe's FP8 one, so only the weight quantization
+    # differs from the reference. The context and batch are capped like the
+    # Nano entry above so the paged KV cache and the per-slot SSM state pool
+    # stay small. Tensor parallelism comes from the device list: the yaml
+    # entry runs on the 2x B200 job (gpu:0,1), so MAX runs at TP=2.
+    "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4": NemotronHOracle(
+        model_path="nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+        torch_model_path="nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+        config_params={
+            "max_length": 8192,
+            "max_batch_size": 8,
+            "trust_remote_code": True,
+            "device_memory_utilization": 0.9,
+            "prefer_module_v3": True,
+        },
+        device_encoding_map={"gpu": ["float4_e2m1fnx2"]},
     ),
 }

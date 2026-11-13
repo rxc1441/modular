@@ -25,6 +25,7 @@
 #include "Mojo/KGENDialect/KGENTypeInterfaces.h"
 #include "Support/ForwardDecls.h"
 #include "Support/MDialect/MTypeInterfaces.h"
+#include "Support/SymbolExport.h"
 
 namespace M::KGEN {
 class ParameterEvaluationContext;
@@ -34,25 +35,28 @@ class ParamDeclAttr;
 class ParamDeclArrayAttr;
 struct PartiallySpecializedInputParams;
 class FuncSymbolAttr;
+class FuncOp;
+class GeneratorAttr;
 class FuncTypeGeneratorType;
 class FuncLiteralTypeGeneratorType;
 class ConstraintAttr;
 class FnMetadataAttr;
 class PogListAttr;
 class StructDefFieldAttr;
-class SymbolConstantAttr;
 class ParamListType;
 class ParamListAttr;
 } // namespace M::KGEN
 
 #define GET_TYPEDEF_CLASSES
+#pragma GCC visibility push(default)
 #include "Mojo/KGENDialect/KGENTypes.h.inc"
+#pragma GCC visibility pop
 
 namespace M::KGEN {
 //===----------------------------------------------------------------------===//
 // FuncTypeGeneratorType
 //===----------------------------------------------------------------------===//
-class FuncTypeGeneratorType : public GeneratorType {
+class MODULAR_CXX_EXPORT FuncTypeGeneratorType : public GeneratorType {
 public:
   using GeneratorType::GeneratorType;
   FuncTypeGeneratorType(GeneratorType sig);
@@ -119,7 +123,10 @@ public:
                           Location location);
 
   // Unwrap the target literal from the literal type.
-  SymbolConstantAttr getSymbolConstantAttr();
+  TypedAttr getFuncSymbolAttr();
+  /// Return the signature of the target literal, i.e. this generator with the
+  /// FuncLiteralType body replaced by its FuncType.
+  FuncTypeGeneratorType getNonLiteralGeneratorType();
 
   FuncLiteralType getBody();
   FuncLiteralType getInstantiatedBody();

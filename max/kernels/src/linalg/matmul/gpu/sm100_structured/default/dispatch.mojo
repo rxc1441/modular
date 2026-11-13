@@ -25,8 +25,9 @@ from std.sys import (
 )
 
 from max.gpu.primitives.grid_controls import PDLLevel, pdl_launch_attributes
-from max.gpu.host import DeviceContext
-from max.gpu.host.device_attribute import DeviceAttribute
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
+from max.gpu.host.nvidia import GridBlockAttributeLaunchConfig
+from max.gpu.host import DeviceAttribute
 from max.gpu.host.nvidia.tma import TensorMapSwizzle
 from layout import (
     DefaultEngine,
@@ -36,6 +37,7 @@ from layout import (
 )
 from std.logger import Logger
 
+from std.utils.coord import Coord
 from std.utils.index import Index
 from std.collections import OptionalReg
 
@@ -179,21 +181,24 @@ def _small_MN_gemms_impl[
                 unroll_factor=config.unroll_factor,
                 check_bounds_m=check_bounds_m,
                 check_bounds_n=check_bounds_n,
+                pdl_level=pdl_level,
             ]
             ctx.enqueue_function[kernel](
+                GridBlockAttributeLaunchConfig(
+                    grid_dim=(
+                        ceildiv(m, config.tile_m),
+                        ceildiv(n, config.tile_n),
+                    ),
+                    block_dim=config.num_threads,
+                    attributes=pdl_launch_attributes(pdl_level),
+                ),
                 c,
                 a.as_imm(),
                 b.as_imm(),
                 Int32(m),
                 Int32(n),
                 Int32(k),
-                host_arg=epilogue_fn,
-                grid_dim=(
-                    ceildiv(m, config.tile_m),
-                    ceildiv(n, config.tile_n),
-                ),
-                block_dim=config.num_threads,
-                attributes=pdl_launch_attributes(pdl_level),
+                host_args=(epilogue_fn,),
             )
         elif has_compute_fn:
             comptime kernel = gemv_split_k_compute_fn[
@@ -214,21 +219,24 @@ def _small_MN_gemms_impl[
                 unroll_factor=config.unroll_factor,
                 check_bounds_m=check_bounds_m,
                 check_bounds_n=check_bounds_n,
+                pdl_level=pdl_level,
             ]
             ctx.enqueue_function[kernel](
+                GridBlockAttributeLaunchConfig(
+                    grid_dim=(
+                        ceildiv(m, config.tile_m),
+                        ceildiv(n, config.tile_n),
+                    ),
+                    block_dim=config.num_threads,
+                    attributes=pdl_launch_attributes(pdl_level),
+                ),
                 c,
                 a.as_imm(),
                 b.as_imm(),
                 Int32(m),
                 Int32(n),
                 Int32(k),
-                host_arg=compute_fn,
-                grid_dim=(
-                    ceildiv(m, config.tile_m),
-                    ceildiv(n, config.tile_n),
-                ),
-                block_dim=config.num_threads,
-                attributes=pdl_launch_attributes(pdl_level),
+                host_args=(compute_fn,),
             )
         else:
             comptime kernel = gemv_split_k[
@@ -248,20 +256,23 @@ def _small_MN_gemms_impl[
                 unroll_factor=config.unroll_factor,
                 check_bounds_m=check_bounds_m,
                 check_bounds_n=check_bounds_n,
+                pdl_level=pdl_level,
             ]
             ctx.enqueue_function[kernel](
+                GridBlockAttributeLaunchConfig(
+                    grid_dim=(
+                        ceildiv(m, config.tile_m),
+                        ceildiv(n, config.tile_n),
+                    ),
+                    block_dim=config.num_threads,
+                    attributes=pdl_launch_attributes(pdl_level),
+                ),
                 c,
                 a.as_imm(),
                 b.as_imm(),
                 Int32(m),
                 Int32(n),
                 Int32(k),
-                grid_dim=(
-                    ceildiv(m, config.tile_m),
-                    ceildiv(n, config.tile_n),
-                ),
-                block_dim=config.num_threads,
-                attributes=pdl_launch_attributes(pdl_level),
             )
 
 
@@ -303,7 +314,7 @@ def dispatch_gemv[
         transpose_b: Whether `b` is stored transposed (defaults to
             `False`).
         pdl_level: Programmatic dependent launch level for the
-            dispatched kernel (defaults to `PDLLevel()`).
+            dispatched kernel (defaults to `PDLLevel.OVERLAP_AT_BEGINNING`).
         has_epilogue_fn: Whether `epilogue_fn` stores the output
             (defaults to `False`).
         has_compute_fn: Whether to apply `compute_fn` (defaults to
@@ -332,6 +343,10 @@ def dispatch_gemv[
         Index(7168, 8192),
         Index(7168, 21504),
         Index(7168, 18432),
+        Index(16384, 512),
+        Index(8192, 512),
+        Index(32768, 1280),
+        Index(4096, 1280),
     ]
 
     comptime if static_NK in SM100_GEMV_SHAPES:
@@ -370,6 +385,7 @@ def matmul_dispatch_sm100[
     transpose_b: Bool = False,
     use_tf32: Bool = True,
     pdl_level: PDLLevel = PDLLevel(),
+    row_invariant: Bool = False,
 ](
     c: TileTensor[mut=True, c_type, ...],
     a: TileTensor[a_type, ...],
@@ -391,6 +407,13 @@ def matmul_dispatch_sm100[
             (defaults to `True`).
         pdl_level: Programmatic dependent launch level for the
             dispatched kernel (defaults to `PDLLevel()`).
+        row_invariant: Whether a one-row BF16 matmul with `transpose_b`
+            stays off the GEMV and takes the multi-row dispatch, which
+            makes a one-row launch and a multi-row one agree wherever the
+            heuristic picks the same kernel and split count (defaults to
+            `False`). It pins no configuration: `m` still selects the
+            tuning-table bucket, so rows either side of a bucket edge
+            reduce K in a different order.
     Args:
         c: Output matrix as a rank-2 mutable `TileTensor` of shape
             `[M, N]`.
@@ -405,6 +428,7 @@ def matmul_dispatch_sm100[
         pdl_level=pdl_level,
         has_epilogue_fn=False,
         has_compute_fn=False,
+        row_invariant=row_invariant,
     ](c, a, b, no_epilogue_fn, identity_compute_fn, ctx)
 
 
@@ -446,7 +470,7 @@ def matmul_dispatch_sm100[
             for float32 instead of requiring IEEE-fp32 precision
             (defaults to `True`).
         pdl_level: Programmatic dependent launch level for the
-            dispatched kernel (defaults to `PDLLevel()`).
+            dispatched kernel (defaults to `PDLLevel.OVERLAP_AT_BEGINNING`).
         has_compute_fn: Whether to apply `compute_fn`. When False,
             `compute_fn` is ignored (defaults to `True`).
     Args:
@@ -506,7 +530,7 @@ def matmul_dispatch_sm100[
             for float32 instead of requiring IEEE-fp32 precision
             (defaults to `True`).
         pdl_level: Programmatic dependent launch level for the
-            dispatched kernel (defaults to `PDLLevel()`).
+            dispatched kernel (defaults to `PDLLevel.OVERLAP_AT_BEGINNING`).
     Args:
         c: Output matrix as a rank-2 mutable `TileTensor` of shape
             `[M, N]`.
@@ -540,6 +564,7 @@ def _matmul_dispatch_sm100_impl[
     pdl_level: PDLLevel,
     has_epilogue_fn: Bool,
     has_compute_fn: Bool,
+    row_invariant: Bool = False,
 ](
     c: TileTensor[mut=True, c_type, ...],
     a: TileTensor[a_type, ...],
@@ -552,8 +577,13 @@ def _matmul_dispatch_sm100_impl[
 
     `epilogue_fn` stores the output when `has_epilogue_fn` is set, and
     `compute_fn` is applied before the store when `has_compute_fn` is set;
-    each is ignored otherwise.
+    each is ignored otherwise. `row_invariant` keeps a one-row launch off
+    the GEMV and does nothing else; see the plain `matmul_dispatch_sm100`
+    overload for what that does and does not promise.
     """
+    comptime assert not row_invariant or (
+        a_type == .bfloat16 and c_type == .bfloat16 and transpose_b
+    ), "row_invariant covers BF16 matmuls with transpose_b only"
     comptime assert c.rank == 2, "c must be of rank 2"
     comptime assert a.rank == 2, "a must be of rank 2"
     comptime assert b.rank == 2, "b must be of rank 2"
@@ -579,9 +609,7 @@ def _matmul_dispatch_sm100_impl[
         comptime CLUSTER_DIM_X = get_defined_int["TUNE_CLUSTER_DIM_X", 2]()
         comptime CLUSTER_DIM_Y = get_defined_int["TUNE_CLUSTER_DIM_Y", 1]()
         comptime CLUSTER_DIM_Z = get_defined_int["TUNE_CLUSTER_DIM_Z", 1]()
-        comptime CLUSTER_DIM = Index(
-            CLUSTER_DIM_X, CLUSTER_DIM_Y, CLUSTER_DIM_Z
-        )
+        comptime CLUSTER_DIM = (CLUSTER_DIM_X, CLUSTER_DIM_Y, CLUSTER_DIM_Z)
         comptime BLOCK_SWIZZLE_SIZE = get_defined_int[
             "TUNE_BLOCK_SWIZZLE_SIZE", 0
         ]()
@@ -594,10 +622,14 @@ def _matmul_dispatch_sm100_impl[
         comptime NUM_ACCUM = get_defined_int["TUNE_NUM_ACCUM", 2]()
         comptime NUM_CLC = get_defined_int["TUNE_NUM_CLC", 2]()
 
-        comptime umma_shape = Index(BM * CTA_GROUP, BN * CTA_GROUP, MMA_K)
+        comptime umma_shape = (BM * CTA_GROUP, BN * CTA_GROUP, MMA_K)
 
         comptime config = MatmulConfig[a_type, b_type, c_type, transpose_b](
-            mma_shape=umma_shape,
+            mma_shape=(
+                Int(umma_shape[0]),
+                Int(umma_shape[1]),
+                Int(umma_shape[2]),
+            ),
             cluster_shape=CLUSTER_DIM,
             block_swizzle_size=BLOCK_SWIZZLE_SIZE,
             raster_order=RasterOrder(Int32(RASTERIZE_ORDER)),
@@ -622,10 +654,13 @@ def _matmul_dispatch_sm100_impl[
             > 0 else None,
         ](c, a, b, ctx)
 
-    # M = 1(or N = 1) : dispatch to GEMV or SM100 based on(N, K).
-    # For certain large(N, K) shapes SM100 GEMM outperforms GEMV even at M = 1.
+    # M = 1 (or N = 1): dispatch to the GEMV, which routes the (N, K) shapes
+    # in `SM100_GEMV_SHAPES` back to the SM100 GEMM.
     comptime if a_type in (DType.bfloat16, DType.float8_e4m3fn):
-        if static_N == 1 or m == 1:
+        # A row-invariant launch takes the multi-row path below at M = 1 as
+        # well: the GEMV reduces K in another order, so a speculative verify's
+        # row would differ from the decode step's. N = 1 still takes the GEMV.
+        if static_N == 1 or (m == 1 and not row_invariant):
             dispatch_gemv[
                 transpose_b=transpose_b,
                 pdl_level=pdl_level,
@@ -844,6 +879,17 @@ def _matmul_dispatch_sm100_impl[
                 pdl_level=pdl_level,
                 has_epilogue_fn=has_epilogue_fn,
                 has_compute_fn=has_compute_fn,
+            ](c, a, b, epilogue_fn, compute_fn, ctx)
+
+        elif a_type == .bfloat16 and c_type in (DType.float32,):
+            # The heuristic configs are not tuned for fp32 output, so only
+            # shapes a tuned row covers leave vendor BLAS.
+            status = sm100_heuristic_and_outliers_dispatch[
+                transpose_b=transpose_b,
+                pdl_level=pdl_level,
+                has_epilogue_fn=has_epilogue_fn,
+                has_compute_fn=has_compute_fn,
+                outliers_only=True,
             ](c, a, b, epilogue_fn, compute_fn, ctx)
 
         if status:
@@ -1106,7 +1152,7 @@ def _outlier_fits_device[
         tuning_config.cluster_shape[1],
         tuning_config.num_split_k,
     )
-    return grid[0] * grid[1] * grid[2] <= ctx.get_attribute(
+    return grid[0] * grid[1] * grid[2] <= ctx.device().get_attribute(
         DeviceAttribute.MULTIPROCESSOR_COUNT
     )
 
@@ -1139,6 +1185,7 @@ def select_and_launch_sm100_config[
     epilogue_is_1d: Bool = False,
     has_compute_fn: Bool = True,
     has_epilogue_fn: Bool = False,
+    outliers_only: Bool = False,
 ](
     launch: launch_type,
     c: TileTensor[mut=True, c_type, ...],
@@ -1159,7 +1206,9 @@ def select_and_launch_sm100_config[
     Checks the per-dtype outlier tuning list for a matching (N, K, M) config,
     then falls back to the heuristic config set from `build_sm100_matmul_configs`
     chosen via `choose_config`. For float8_e4m3fn output, always launches the
-    default config on a miss; other dtypes return `DISPATCH_MISS`.
+    default config on a miss; other dtypes return `DISPATCH_MISS`. With
+    `outliers_only`, a shape no outlier row covers returns `DISPATCH_MISS`
+    without trying the heuristic.
     """
     comptime assert c.rank == 2, "c must be of rank 2"
     comptime assert a.rank == 2, "a must be of rank 2"
@@ -1194,8 +1243,12 @@ def select_and_launch_sm100_config[
             and not has_epilogue_fn
             and not has_epilogue_tensor
         )
+        # Only the split-K reduction writes fp32 from narrower inputs.
+        comptime split_k_only = c_type == .float32 and a_type != .float32
         comptime for tuning_config in outlier_configs:
-            comptime if tuning_config.num_split_k == 1 or split_k_allowed:
+            comptime if (
+                tuning_config.num_split_k == 1 and not split_k_only
+            ) or (tuning_config.num_split_k > 1 and split_k_allowed):
                 if (
                     m >= tuning_config.M
                     and m < tuning_config.M_end
@@ -1228,6 +1281,9 @@ def select_and_launch_sm100_config[
 
                     launch[matmul_config](c, a, b, ctx, epilogue_tensor)
                     return DISPATCH_HIT
+
+    comptime if outliers_only:
+        return DISPATCH_MISS
 
     comptime configs = build_sm100_matmul_configs[
         a_type,
@@ -1311,7 +1367,7 @@ def matmul_dispatch_sm100_bf16[
         transpose_b: Whether `b` is stored transposed (defaults to
             `True`).
         pdl_level: Programmatic dependent launch level for the
-            dispatched kernel (defaults to `PDLLevel()`).
+            dispatched kernel (defaults to `PDLLevel.OVERLAP_AT_BEGINNING`).
         has_epilogue_fn: Whether `epilogue_fn` stores the output
             (defaults to `False`).
         has_compute_fn: Whether to apply `compute_fn` (defaults to
@@ -1429,7 +1485,7 @@ def matmul_dispatch_sm100_fp32[
         transpose_b: Whether `b` is stored transposed (defaults to
             `True`).
         pdl_level: Programmatic dependent launch level for the
-            dispatched kernel (defaults to `PDLLevel()`).
+            dispatched kernel (defaults to `PDLLevel.OVERLAP_AT_BEGINNING`).
         has_epilogue_fn: Whether `epilogue_fn` stores the output
             (defaults to `False`).
         has_compute_fn: Whether to apply `compute_fn` (defaults to
@@ -1548,15 +1604,17 @@ def _vendor_blas_matmul_sm100[
                     b_engine=type_of(b).Engine,
                 ]
                 ctx.enqueue_function[kernel](
+                    GridBlockLaunchConfig(
+                        grid_dim=grid_dim,
+                        block_dim=(BLOCK_DIM, BLOCK_DIM),
+                    ),
                     c,
                     a,
                     b,
                     Int32(m),
                     Int32(n),
                     Int32(k),
-                    host_arg=epilogue_fn,
-                    grid_dim=grid_dim,
-                    block_dim=(BLOCK_DIM, BLOCK_DIM),
+                    host_args=(epilogue_fn,),
                 )
             elif has_compute_fn:
                 comptime kernel = matmul_kernel_naive_compute_fn[
@@ -1574,15 +1632,17 @@ def _vendor_blas_matmul_sm100[
                     b_engine=type_of(b).Engine,
                 ]
                 ctx.enqueue_function[kernel](
+                    GridBlockLaunchConfig(
+                        grid_dim=grid_dim,
+                        block_dim=(BLOCK_DIM, BLOCK_DIM),
+                    ),
                     c,
                     a,
                     b,
                     Int32(m),
                     Int32(n),
                     Int32(k),
-                    host_arg=compute_fn,
-                    grid_dim=grid_dim,
-                    block_dim=(BLOCK_DIM, BLOCK_DIM),
+                    host_args=(compute_fn,),
                 )
             else:
                 comptime kernel = matmul_kernel_naive[
@@ -1599,14 +1659,16 @@ def _vendor_blas_matmul_sm100[
                     b_engine=type_of(b).Engine,
                 ]
                 ctx.enqueue_function[kernel](
+                    GridBlockLaunchConfig(
+                        grid_dim=grid_dim,
+                        block_dim=(BLOCK_DIM, BLOCK_DIM),
+                    ),
                     c,
                     a,
                     b,
                     Int32(m),
                     Int32(n),
                     Int32(k),
-                    grid_dim=grid_dim,
-                    block_dim=(BLOCK_DIM, BLOCK_DIM),
                 )
         return
 
@@ -1649,7 +1711,7 @@ def dispatch_sm100_batched_matmul[
     a_type: DType,
     b_type: DType,
     transpose_b: Bool,
-    pdl_level: PDLLevel = PDLLevel.OFF,
+    pdl_level: PDLLevel = PDLLevel.OVERLAP_AT_BEGINNING,
 ](
     c: TileTensor[mut=True, c_type, ...],
     a: TileTensor[mut=False, a_type, ...],
@@ -1667,7 +1729,7 @@ def dispatch_sm100_batched_matmul[
         b_type: Element type of the RHS operand `b`.
         transpose_b: Whether `b` is stored transposed.
         pdl_level: Programmatic dependent launch level for the dispatched
-            kernel (defaults to `PDLLevel.OFF`).
+            kernel (defaults to `PDLLevel.OVERLAP_AT_BEGINNING`).
     Args:
         c: Output batched matrix as a rank-3 mutable `TileTensor` of
             shape `[batch, M, N]`.
@@ -1831,6 +1893,7 @@ def sm100_heuristic_and_outliers_dispatch[
     EpilogueEngine: TensorEngine = DefaultEngine[element_width=1],
     has_epilogue_fn: Bool = False,
     has_compute_fn: Bool = True,
+    outliers_only: Bool = False,
 ](
     c: TileTensor[mut=True, c_type, ...],
     a: TileTensor[a_type, ...],
@@ -1864,7 +1927,7 @@ def sm100_heuristic_and_outliers_dispatch[
         transpose_b: Whether `b` is stored transposed (defaults to
             `True`).
         pdl_level: Programmatic dependent launch level for the
-            dispatched kernel (defaults to `PDLLevel()`).
+            dispatched kernel (defaults to `PDLLevel.OVERLAP_AT_BEGINNING`).
         has_epilogue_tensor: Whether an epilogue tensor is supplied for
             the TMA epilogue load path (defaults to `False`).
         epilogue_is_1d: Whether the epilogue tensor is treated as
@@ -1875,6 +1938,9 @@ def sm100_heuristic_and_outliers_dispatch[
             `has_epilogue_tensor` (defaults to `False`).
         has_compute_fn: Whether to apply `compute_fn`. When False,
             `compute_fn` is ignored (defaults to `True`).
+        outliers_only: Whether to return `DISPATCH_MISS` for a shape no
+            outlier row covers instead of trying the heuristic (defaults
+            to `False`).
     Args:
         c: Output matrix as a rank-2 mutable `TileTensor` of shape
             `[M, N]`.
@@ -1914,11 +1980,15 @@ def sm100_heuristic_and_outliers_dispatch[
             ]
         ],
     ) raises {var epilogue_fn, var compute_fn}:
+        comptime assert (
+            config.a_type == a_type
+            and config.b_type == b_type
+            and config.c_type == c_type
+            and config.transpose_b == transpose_b
+        ), "Selected matmul config must match the dispatched operands"
         _blackwell_matmul_with_epilogues[
-            transpose_b,
-            config=rebind[MatmulConfig[a_type, b_type, c_type, transpose_b]](
-                config
-            ),
+            config.transpose_b,
+            config=config,
             pdl_level=pdl_level,
             EpilogueEngine=EpilogueEngine,
             has_epilogue_fn=has_epilogue_fn,
@@ -1930,7 +2000,16 @@ def sm100_heuristic_and_outliers_dispatch[
             epilogue_fn,
             compute_fn,
             dispatch_ctx,
-            epilogue_tensor=dispatch_epilogue_tensor,
+            epilogue_tensor=rebind[
+                OptionalReg[
+                    TileTensor[
+                        config.c_type,
+                        RowMajorLayout[Int64, Int64],
+                        ImmutAnyOrigin,
+                        Engine=EpilogueEngine,
+                    ]
+                ]
+            ](dispatch_epilogue_tensor),
         )
 
     return select_and_launch_sm100_config[
@@ -1940,4 +2019,5 @@ def sm100_heuristic_and_outliers_dispatch[
         epilogue_is_1d=epilogue_is_1d,
         has_compute_fn=has_compute_fn,
         has_epilogue_fn=has_epilogue_fn,
+        outliers_only=outliers_only,
     ](launch_callback, c, a, b, ctx, epilogue_tensor)

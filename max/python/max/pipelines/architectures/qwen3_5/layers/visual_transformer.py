@@ -19,15 +19,30 @@ from that package so we have a single implementation.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
 from max import tree
 from max.dtype import DType
-from max.graph import DeviceRef, Graph, TensorType, TensorValue, Type, Value
+from max.graph import (
+    DeviceRef,
+    Graph,
+    ShardingStrategy,
+    TensorValue,
+    Type,
+    Value,
+    Weight,
+    ops,
+)
 from max.graph import Module as GraphModule
-from max.nn.comm import Signals
+from max.nn.legacy.graph_groups import (
+    VisionEmbeddings,
+    group_fields,
+    vision_outputs,
+)
+from max.nn.legacy.linear import linear
+from max.pipelines.architectures.qwen3vl_moe.model_config import VisionConfig
 from max.pipelines.architectures.qwen3vl_moe.nn.visual_transformer import (
     BilinearInterpolationPositionEmbedding,
     VisionBlock,
@@ -50,6 +65,56 @@ __all__ = [
 ]
 
 
+class Qwen3_5VisionPatchEmbed(VisionPatchEmbed):
+    """The patch embedding, holding the checkpoint's Conv3D weight.
+
+    The checkpoint stores the projection as ``[embed_dim, in_channels,
+    temporal_patch_size, patch_size, patch_size]``. The graph flattens it to
+    the linear weight it equals when the stride is the kernel, so the
+    checkpoint loads as stored.
+    """
+
+    def __init__(
+        self,
+        dtype: DType,
+        devices: Sequence[DeviceRef],
+        patch_size: int,
+        temporal_patch_size: int,
+        in_channels: int,
+        embed_dim: int,
+    ) -> None:
+        super().__init__(
+            dtype,
+            devices,
+            patch_size,
+            temporal_patch_size,
+            in_channels,
+            embed_dim,
+        )
+        self.proj.weight = Weight(
+            "weight",
+            dtype,
+            [
+                embed_dim,
+                in_channels,
+                temporal_patch_size,
+                patch_size,
+                patch_size,
+            ],
+            device=self.devices[0],
+        )
+
+    def __call__(self, x: TensorValue) -> TensorValue:
+        """Projects ``[n_patches, patch_dim]`` patches to the embedding."""
+        assert self.proj.bias is not None
+        weight = ops.reshape(
+            self.proj.weight.to(x.device), [self.embed_dim, self.patch_dim]
+        )
+        return linear(x.cast(weight.dtype), weight) + self.proj.bias.to(
+            x.device
+        )
+
+
 class Qwen3_5VisionTransformer(VisionTransformer):
     """The Qwen3VL vision transformer as the Qwen3.5 vision graph.
 
@@ -58,51 +123,20 @@ class Qwen3_5VisionTransformer(VisionTransformer):
     which is a Qwen3VL-MoE feature.
     """
 
-    def input_tree(self) -> OrderedDict[str, object]:
-        """Names the vision graph's inputs; its leaves are its inputs.
-
-        Each input but the signal buffers has one entry per device.
-
-        Returns:
-            The input types under :meth:`__call__`'s argument names, in
-            graph order.
-        """
-        devices: list[DeviceRef] = list(self.devices)
-
-        def per_device(
-            dtype: DType, shape: list[int | str], *, on_host: bool = False
-        ) -> tuple[TensorType, ...]:
-            return tuple(
-                TensorType(
-                    dtype, shape=shape, device=DeviceRef.CPU() if on_host else d
-                )
-                for d in devices
-            )
-
-        return OrderedDict(
-            pixel_values=per_device(
-                DType.float32, ["vision_seq_len", self.patch_embed.patch_dim]
-            ),
-            # The bilinear position grid is interpolated once per FRAME while
-            # pixels and rotary ids carry one row per temporal PATCH, so these
-            # two are sum(h * w) long against pixel_values' sum(t * h * w).
-            # Binding them to `vision_seq_len` would be an over-constraint
-            # that only holds for still images (t == 1) and rejects every
-            # clip.
-            weights=per_device(DType.float32, [4, "vision_pos_len", 1]),
-            idxs=per_device(DType.int64, [4, "vision_pos_len"]),
-            rot_pos_ids=per_device(DType.int32, ["vision_seq_len", 2]),
-            max_grid_size=per_device(DType.int32, [], on_host=True),
-            grid_thw=per_device(DType.int64, ["n_images", 3]),
-            cu_seqlens=per_device(DType.uint32, ["n_seqlens"]),
-            max_seqlen=per_device(DType.uint32, [1], on_host=True),
-            signal_buffers=tuple(Signals(devices=devices).input_types()),
+    def __init__(self, config: VisionConfig) -> None:
+        super().__init__(config)
+        self.patch_embed = Qwen3_5VisionPatchEmbed(
+            dtype=config.dtype,
+            devices=self.devices,
+            patch_size=config.patch_size,
+            temporal_patch_size=config.temporal_patch_size,
+            in_channels=config.in_channels,
+            embed_dim=config.hidden_size,
         )
-
-    def input_types(self) -> tuple[Type[Any], ...]:
-        """Returns the vision graph's input types: the leaves of
-        :meth:`input_tree`."""
-        return tuple(tree.leaves(self.input_tree()))
+        self.patch_embed.sharding_strategy = ShardingStrategy.replicate(
+            len(self.devices)
+        )
+        self.patch_embed_shards = self.patch_embed.shard(self.devices)
 
     def trace(
         self,
@@ -112,13 +146,15 @@ class Qwen3_5VisionTransformer(VisionTransformer):
         custom_extensions: Iterable[Path] = (),
         is_device_graph: bool = False,
     ) -> Graph:
-        """Traces the vision graph, whose inputs are :meth:`input_types`.
+        """Traces the vision graph, whose inputs are :meth:`input_tree`'s leaves.
 
         Groups the flat graph inputs into :meth:`__call__`'s per-device
-        arguments by :meth:`input_tree`, and outputs the image embeddings.
+        arguments by :meth:`input_tree`, and outputs the image embeddings
+        by name.
 
         Args:
-            *input_types: The graph's input types, :meth:`input_types`.
+            *input_types: The graph's input types, the leaves of
+                :meth:`input_tree`.
             name: The name of the graph. Defaults to the class's qualified
                 name.
             module: The MLIR module to add the graph to. Defaults to a new
@@ -132,25 +168,22 @@ class Qwen3_5VisionTransformer(VisionTransformer):
         """
         treedef = tree.flatten(self.input_tree())[1]
 
-        def forward(*inputs: Value[Any]) -> list[TensorValue]:
+        def forward(
+            *inputs: Value[Any],
+        ) -> OrderedDict[str, VisionEmbeddings]:
             named = tree.unflatten(treedef, iter(inputs))
             assert isinstance(named, OrderedDict)
-
-            def tensors(key: str) -> list[TensorValue]:
-                return [v.tensor for v in named[key]]
-
+            fields = group_fields(named)
+            tensors = {
+                key: [v.tensor for v in values]
+                for key, values in fields.items()
+                if key != "signal"
+            }
             image_embeddings, _ = self(
-                pixel_values=tensors("pixel_values"),
-                idxs=tensors("idxs"),
-                weights=tensors("weights"),
-                grid_thw=tensors("grid_thw"),
-                rot_pos_ids=tensors("rot_pos_ids"),
-                max_grid_size=tensors("max_grid_size"),
-                cu_seqlens=tensors("cu_seqlens"),
-                max_seqlen=tensors("max_seqlen"),
-                signal_buffers=[v.buffer for v in named["signal_buffers"]],
+                **tensors,
+                signal_buffers=[v.buffer for v in fields["signal"]],
             )
-            return image_embeddings
+            return vision_outputs(image_embeddings)
 
         return Graph(
             type(self).__qualname__ if name is None else name,

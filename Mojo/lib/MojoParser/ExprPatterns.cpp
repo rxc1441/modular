@@ -22,6 +22,7 @@
 #include "IREmitter.h"
 #include "Mojo/HLCFDialect/HLCFOps.h"
 #include "Mojo/KGENDialect/KGENAttrs.h"
+#include "Mojo/KGENDialect/KGENOps.h"
 #include "Mojo/KGENDialect/KGENUtils.h"
 #include "Mojo/MojoParser/ASTDecl.h"
 #include "Mojo/MojoParser/CallOperands.h"
@@ -120,6 +121,18 @@ void PatternPath::dump() const {
   llvm::errs() << "\n";
 }
 
+bool PatternCommand::hasVarBinding() const {
+  if (kind == Bind)
+    return bindData.declKind == PatternDeclKind::kVar;
+  if (kind != Or)
+    return false;
+  return llvm::any_of(orAlternatives, [](PatternCommandList alternative) {
+    return llvm::any_of(alternative, [](const PatternCommand *command) {
+      return command->hasVarBinding();
+    });
+  });
+}
+
 void PatternCommand::print(raw_ostream &os, unsigned indent) const {
   os.indent(indent);
   switch (kind) {
@@ -188,6 +201,14 @@ void PatternCommand::dump() const { print(llvm::errs()); }
 // Per-ExprNode Support for Matching.
 //===----------------------------------------------------------------------===//
 
+// Return true if this is a negated numeric literal, such as `-1.0`. We don't
+// want patterns to support arbitrary expressions, just "literals", so we don't
+// accept parenthesis, or unary plus.
+static bool isNegatedNumericLiteral(const ExprNode *expr) {
+  return expr->kind == ExprNode::kNeg && isa<IntLiteralNode, FloatLiteralNode>(
+                                             cast<UnaryOpNode>(expr)->subExpr);
+}
+
 LogicalResult
 ExprNode::buildCheckList(PatternMatchBuilder &builder, CValue subject,
                          const PatternPath *path,
@@ -210,6 +231,15 @@ StringRef ExprNode::getLiteralSpelling() const { return {}; }
 StringRef IntLiteralNode::getLiteralSpelling() const { return spelling; }
 
 StringRef FloatLiteralNode::getLiteralSpelling() const { return spelling; }
+
+StringRef UnaryOpNode::getLiteralSpelling() const {
+  if (isNegatedNumericLiteral(this)) {
+    const char *startPos = opLoc.getPointer();
+    const char *lastPos = subExpr->getLiteralSpelling().end();
+    return StringRef(startPos, lastPos - startPos);
+  }
+  return {};
+}
 
 StringRef BoolLiteralNode::getLiteralSpelling() const {
   return value ? "True" : "False";
@@ -261,7 +291,86 @@ LogicalResult StringLiteralNode::buildCheckList(
 LogicalResult SetInitLiteralNode::buildCheckList(
     PatternMatchBuilder &builder, CValue subject, const PatternPath *path,
     SmallVectorImpl<const PatternCommand *> &out) const {
-  out.push_back(builder.createEqual(path, this));
+  if (values.empty())
+    return ExprNode::buildCheckList(builder, subject, path, out);
+
+  ASTType subjectType = path->type;
+  auto structType =
+      dyn_cast<StructType>(SugarAttr::strip(subjectType.mlirType));
+  auto *structDecl =
+      dyn_cast_or_null<StructASTDecl>(subjectType.getDecl(builder.shared));
+  if (!structType || !structDecl) {
+    builder.emitError(
+        getLoc(), "initializer-list patterns require a struct subject, got ")
+        << subjectType << getRange();
+    return failure();
+  }
+
+  SmallVector<StructFieldOp, 8> fields;
+  llvm::append_range(fields, structDecl->getOp().getFieldDecls());
+
+  bool hasPositionalElement =
+      llvm::any_of(values, [](const auto &element) { return !element.first; });
+  if (hasPositionalElement) {
+    auto diag = builder.emitError(
+        getLoc(), "initializer-list patterns require field names");
+    diag << getRange();
+    for (auto [index, element] : llvm::enumerate(values)) {
+      if (!element.first && index < fields.size())
+        diag << FixIt::insertBeforeToken(
+            element.second->getRangeStart(),
+            fields[index].getNameAttr().getValue() + "=");
+    }
+    return failure();
+  }
+
+  llvm::SmallPtrSet<Attribute, 8> seenFields;
+  for (auto [keyExpr, valueExpr] : values) {
+    auto *fieldNameExpr = dyn_cast<DeclRefNode>(keyExpr);
+    if (!fieldNameExpr) {
+      builder.emitError(keyExpr->getLoc(),
+                        "expected a field name in initializer-list pattern")
+          << keyExpr->getRange();
+      return failure();
+    }
+
+    StringAttr fieldName =
+        StringAttr::get(builder.shared.getContext(), fieldNameExpr->spelling);
+    LookupResult lookup = builder.shared.lookupAndResolveDecl(
+        fieldName.getValue(), keyExpr->getLoc(), *structDecl,
+        /*searchParentScopes=*/false);
+    if (lookup.isErroneous())
+      return failure();
+    if (!lookup.isSuccess() || lookup.getIfSuccess().size() != 1) {
+      builder.emitError(keyExpr->getLoc(), "'")
+          << fieldName.getValue() << "' is not a field of " << subjectType
+          << keyExpr->getRange();
+      return failure();
+    }
+
+    auto *fieldDecl =
+        dyn_cast<StructFieldASTDecl>(lookup.getIfSuccess().front());
+    if (!fieldDecl) {
+      builder.emitError(keyExpr->getLoc(), "'")
+          << fieldName.getValue() << "' is not a stored field of "
+          << subjectType << keyExpr->getRange();
+      return failure();
+    }
+    if (!seenFields.insert(fieldName).second) {
+      builder.emitError(keyExpr->getLoc(), "duplicate field '")
+          << fieldName.getValue() << "' in initializer-list pattern"
+          << keyExpr->getRange();
+      return failure();
+    }
+
+    StructFieldOp fieldOp = fieldDecl->getOp();
+    ASTType fieldType = fieldOp.getReboundType(
+        structType, &builder.shared.getEvaluationContext());
+    const PatternPath *fieldPath =
+        builder.getStructField(path, fieldName, fieldType);
+    if (failed(valueExpr->buildCheckList(builder, CValue(), fieldPath, out)))
+      return failure();
+  }
   return success();
 }
 
@@ -363,12 +472,18 @@ LogicalResult UnaryOpNode::buildCheckList(
   if (kind == kPrefixEQ) {
     const ExprNode *value = subExpr->getWithoutParens();
     if (isa<BoolLiteralNode, IntLiteralNode, FloatLiteralNode,
-            StringLiteralNode, SetInitLiteralNode>(value)) {
+            StringLiteralNode>(value) ||
+        isNegatedNumericLiteral(value)) {
       builder.emitWarning(getLoc())
           << "'==' is redundant when matching a literal; remove it"
           << FixIt::remove(getLoc());
     }
     out.push_back(builder.createEqual(path, this->subExpr));
+    return success();
+  }
+
+  if (isNegatedNumericLiteral(this)) {
+    out.push_back(builder.createEqual(path, this));
     return success();
   }
 
@@ -392,8 +507,10 @@ TupleNode::buildCheckList(PatternMatchBuilder &builder, CValue subject,
                           const PatternPath *path,
                           SmallVectorImpl<const PatternCommand *> &out) const {
   ASTType subjectType = path->type;
+  // TODO: kill `getWithoutParameters` as well.
   ASTType tupleType =
-      builder.shared.lookupBuiltinType("Tuple", builder.declScope, getLoc());
+      builder.shared.lookupBuiltinType("Tuple", builder.declScope, getLoc())
+          .getWithoutParameters(builder.shared);
 
   if (!tupleType.isEqualCanon(
           subjectType.getWithoutParameters(builder.shared))) {
@@ -477,7 +594,7 @@ CallNode::buildCheckList(PatternMatchBuilder &builder, CValue subject,
     return buildEnumCheckList(builder, subject, path, out);
 
   IREmitter emitter = builder.getParamEmitter();
-  ASTType patternType = emitter.emitExprType(callee);
+  ASTType patternType = emitter.emitExprType(callee, TypeStrictness::kConcrete);
   if (!patternType)
     return failure();
 
@@ -609,7 +726,8 @@ static TriBool getEnumIsExhaustive(IREmitter &emitter, ASTType subjectType,
 static LogicalResult checkEnumCaseTypeBase(IREmitter &emitter, CValue subject,
                                            const ExprNode *typeBase,
                                            const ExprNode *expr) {
-  ASTType baseType = emitter.emitExprType(typeBase, /*allowUnbound=*/true);
+  ASTType baseType =
+      emitter.emitExprType(typeBase, TypeStrictness::kIncomplete);
   if (!baseType)
     return failure();
   ASTType baseNominal = baseType.getWithoutParameters(emitter.shared);
@@ -647,8 +765,10 @@ static std::optional<size_t> lookupEnumCaseIndex(IREmitter &emitter,
   return std::nullopt;
 }
 
-/// Return the payload type for case `caseIndex` from `_enum_case_types`. This
-/// returns null if an error is emitted.
+/// Return the payload type of case `caseIndex` of `subjectType`, as
+/// `_enum_case_types` lists it. The payload type must be a `Tuple` (`Tuple[]`
+/// for a case without a payload). If it is not, or `_enum_case_types` lists no
+/// type for the case, an error is emitted and null is returned.
 static ASTType getEnumCasePayloadType(IREmitter &emitter, ASTType subjectType,
                                       size_t caseIndex, const ExprNode *expr) {
   SyntheticNode typeNode(expr->getLoc(), PValue(subjectType));
@@ -673,20 +793,28 @@ static ASTType getEnumCasePayloadType(IREmitter &emitter, ASTType subjectType,
         << expr->getRange();
     return {};
   }
-  return ASTType(payloadAttr);
+  ASTType payloadType(payloadAttr);
+  ASTType tupleType = emitter.shared.lookupBuiltinType(
+      "Tuple", emitter.getDeclScope(), expr->getLoc());
+  ArrayRef<TypedAttr> bindings = payloadType.getParamBindings();
+  if (tupleType &&
+      tupleType.getWithoutParameters(emitter.shared)
+          .isEqualCanon(payloadType.getWithoutParameters(emitter.shared)) &&
+      !bindings.empty() && isa<ParamListType>(bindings.front().getType()))
+    return payloadType;
+  auto names = getEnumCaseNames(emitter, subjectType, expr->getLoc());
+  auto name = names ? dyn_cast<StringAttr>((*names)[caseIndex]) : StringAttr();
+  emitter.emitError(expr->getLoc(), "payload type for case '")
+      << (name ? name.getValue() : StringRef()) << "' must be a 'Tuple', found "
+      << payloadType << expr->getRange();
+  return {};
 }
 
-/// True when the case payload is Mojo `NoneType` (no associated value).
-static bool isEnumCaseWithoutPayload(IREmitter &emitter, ASTType payloadType,
-                                     const ExprNode *expr) {
-  if (payloadType.isNoneType())
-    return true;
-  ASTType noneType = emitter.shared.lookupBuiltinType(
-      "NoneType", emitter.getDeclScope(), expr->getLoc());
-  if (!noneType)
-    return false;
-  return payloadType.getWithoutParameters(emitter.shared)
-      .isEqualCanon(noneType.getWithoutParameters(emitter.shared));
+/// Return the element types of `payloadType`, a `Tuple`, when they are known
+/// here, or null for the symbolic element types of a `Tuple[*Ts]`.
+static ParamListAttr getKnownEnumPayloadElementTypes(ASTType payloadType) {
+  return sugarDynCast<ParamListAttr>(
+      UpcastAttr::strip(payloadType.getParamBindings().front()));
 }
 
 /// Given a value of EnumLike type, extract the discriminant from it.
@@ -734,8 +862,9 @@ LogicalResult CallNode::buildEnumCheckList(
       getEnumCasePayloadType(emitter, subjectType, *caseIndex, this);
   if (!payloadType)
     return failure();
+  ParamListAttr elementTypes = getKnownEnumPayloadElementTypes(payloadType);
 
-  if (isEnumCaseWithoutPayload(emitter, payloadType, this)) {
+  if (elementTypes && elementTypes.getValues().empty()) {
     builder.emitError(getLoc(), "enum case '")
         << caseName << "' has no associated value" << getParenRange();
     return failure();
@@ -763,18 +892,36 @@ LogicalResult CallNode::buildEnumCheckList(
     }
   }
 
-  if (operands.size() != 1) {
-    builder.emitError(operands[1].getLoc(),
-                      "enum case patterns currently support at most one "
-                      "payload subpattern")
-        << operands[1].expr->getRange();
+  // TODO(rmorel): Support payload subpatterns on a `Tuple[*Ts]` payload, whose
+  // element count is known only when the code is instantiated.
+  if (!elementTypes) {
+    builder.emitError(operands[0].getLoc(),
+                      "cannot match the payload of case '")
+        << caseName << "': its element count is a compile-time parameter"
+        << operands[0].expr->getRange();
     return failure();
   }
 
+  // A case's subpatterns match the elements of its `Tuple` payload, as a
+  // constructor's arguments do.
+  ArrayRef<TypedAttr> elements = elementTypes.getValues();
+  if (operands.size() != elements.size()) {
+    builder.emitError(getLoc(), "expected ")
+        << elements.size() << " subpattern" << plural(elements.size())
+        << " for enum case '" << caseName << "', found " << operands.size()
+        << getParenRange();
+    return failure();
+  }
   out.push_back(builder.createEnumTag(path, this, *caseIndex));
   const PatternPath *payloadPath =
       builder.getEnumPayload(path, *caseIndex, payloadType);
-  return operands[0].expr->buildCheckList(builder, CValue(), payloadPath, out);
+  for (auto [index, operand] : llvm::enumerate(operands)) {
+    const PatternPath *eltPath =
+        builder.getTupleElement(payloadPath, index, ASTType(elements[index]));
+    if (failed(operand.expr->buildCheckList(builder, CValue(), eltPath, out)))
+      return failure();
+  }
+  return success();
 }
 
 LogicalResult AttributeRefNode::buildCheckList(
@@ -817,19 +964,49 @@ LogicalResult InferredAttributeRefNode::buildCheckList(
 // PatternCommandList emission
 //===----------------------------------------------------------------------===//
 
+/// Return element `index`, of type `elementType`, of `payload`, a `Tuple`
+/// payload in memory, projected as `Tuple.__getitem_param__` does.
+static CValue emitEnumPayloadElement(IREmitter &emitter, CValue payload,
+                                     size_t index, ASTType elementType,
+                                     const ExprNode *expr) {
+  SyntheticNode payloadNode(expr->getLoc(), payload);
+  AttributeRefNode storageRef(&payloadNode, expr->getLoc(), "_mlir_value");
+  CValue storage = emitter.emitExprCValue(&storageRef, EC_AttributeRefBase);
+  if (!storage)
+    return {};
+  Location loc = expr->getLocation(emitter);
+  Value storagePtr = RefToPointerOp::create(*emitter.builder, loc,
+                                            storage.getMValueReference());
+  Value eltPtr =
+      KGEN::StructGEPOp::create(*emitter.builder, loc, storagePtr, index);
+  auto eltRefType = cast<RefType>(payload.getMValueReference().getType())
+                        .getWithElement(elementType.mlirType);
+  Value eltRef =
+      RefFromKgenPtrOp::create(*emitter.builder, loc, eltRefType, eltPtr);
+  if (payload.getIfMLValue())
+    return MLValue(eltRef);
+  if (payload.getIfMBPValue())
+    return MBPValue(eltRef);
+  return MBValue(eltRef);
+}
+
 CValue PatternEmitState::getPathValue(IREmitter &emitter,
                                       const PatternPath *path,
-                                      const ExprNode *expr) {
+                                      const ExprNode *expr, bool consume) {
   assert(path && "null pattern path");
-  if (auto it = pathValues.find(path); it != pathValues.end())
-    return it->second;
+  if (!consume) {
+    if (auto it = pathValues.find(path); it != pathValues.end())
+      return it->second;
+  }
 
   if (path->kind == PatternPath::Root) {
     assert(path == rootPath && "unexpected root path");
+    if (consume)
+      return rootSubject;
     return pathValues[path] = rootSubject;
   }
 
-  CValue parent = getPathValue(emitter, path->parent, expr);
+  CValue parent = getPathValue(emitter, path->parent, expr, consume);
   if (!parent)
     return {};
 
@@ -837,6 +1014,18 @@ CValue PatternEmitState::getPathValue(IREmitter &emitter,
   case PatternPath::Root:
     llvm_unreachable("handled above");
   case PatternPath::TupleElement: {
+    // No call for an element of an enum payload: in a consuming match, the
+    // lifetime checker takes a call on the payload as a use of the
+    // uninitialized owners that `getConsumedBindingValues` creates later at
+    // the elements' addresses.
+    // TODO(MOCO-5269): Call `Tuple.__getitem_param__` here once a consumed
+    // payload's bindings are projections of the subject, not owners of their
+    // own.
+    if (path->parent->kind == PatternPath::EnumPayload &&
+        (parent.getIfMLValue() || parent.getIfMBValue() ||
+         parent.getIfMBPValue()))
+      return pathValues[path] = emitEnumPayloadElement(
+                 emitter, parent, path->index, path->type, expr);
     // Emit `parent[idx]` as a subscript expression.
     CValue intIndex =
         emitter.emitInt(path->index, expr->getLoc(), EC_CallParamValue);
@@ -880,6 +1069,31 @@ CValue PatternEmitState::getPathValue(IREmitter &emitter,
     CValue payload = emitter.emitExprCValue(&payloadCall, EC_MatchSubject);
     if (!payload)
       return {};
+
+    // If we are allowed to consume the subject and it is an RValue, we do a
+    // little dance to mark the enum as destroyed while keeping the reference
+    // we got back from _unsafe_get_enum_payload alive.  This allows us to bind
+    // var patterns to enum payloads without them even needing to be movable.
+    if (consume && parent.getIfMRValue()) {
+      auto parentRef = parent.getMValueReference();
+      auto payloadRef = payload.getMValueReference();
+      assert(payloadRef && "enum payload projection requires memory values");
+      Location loc = expr->getLocation(emitter);
+      Value payloadPtr =
+          RefToPointerOp::create(*emitter.builder, loc, payloadRef);
+      // Propagate the origin, but transfer ownership to the new value.
+      auto origin = cast<RefType>(parentRef.getType()).getOrigin();
+      StringAttr name = StringAttr::get(emitter.getContext(), "(enum payload)");
+      // The new value will own the original value, but define the start of a
+      // new live range.
+      Value ownedPayload = RefFromPointerOp::create(
+          *emitter.builder, loc, payloadPtr, origin, name,
+          /*startsUninit=*/false, /*endsUninit=*/true);
+      // Make the parent subject look consumed here on after.
+      OwnershipMarkDestroyedOp::create(*emitter.builder, loc, parentRef);
+      return MRValue(ownedPayload);
+    }
+
     return pathValues[path] = payload;
   }
   case PatternPath::ListElement:
@@ -1041,6 +1255,135 @@ RValue PatternEmitState::emitListLengthTest(IREmitter &emitter,
 
 /// Given an Equal/EnumTag command, emit the subject and (if an enum) extract
 /// the discriminant.
+LogicalResult
+PatternEmitState::getConsumedBindingValues(IREmitter &emitter,
+                                           ArrayRef<PatternBoundName> bindings,
+                                           SmallVectorImpl<CValue> &values) {
+  // Pattern tests must borrow the subject: a failed case can still fall
+  // through.  Once an unguarded arm commits, however, its var bindings may
+  // transfer ownership out of an rvalue aggregate.
+  values.clear();
+  for (const PatternBoundName &binding : bindings)
+    values.push_back(binding.value);
+  if (!rootSubject.getIfMRValue() || bindings.empty())
+    return success();
+
+  const ExprNode *expr = bindings.front().expr;
+  if (!expr)
+    return success();
+
+  bool hasVarBinding = llvm::any_of(bindings, [](const PatternBoundName &b) {
+    return b.bindingKind == PatternDeclKind::kVar && b.path &&
+           b.path->parent != nullptr;
+  });
+  if (!hasVarBinding)
+    return success();
+
+  SmallVector<PatternPath, 4> children;
+  ASTType rootType = rootPath->type;
+  auto tupleElements =
+      rootType.getParamBindings().size() == 2
+          ? sugarDynCastIfPresent<ParamListAttr>(rootType.getParamBindings()[0])
+          : ParamListAttr();
+  // The children's paths hang off `ownerParent`: the subject for a tuple, its
+  // payload for an enum.
+  const PatternPath *ownerParent = rootPath;
+  SmallVector<CValue, 4> ownedChildren;
+  if (tupleElements) {
+    // Wildcards do not have binding paths, but they still need to be projected
+    // and owned so that their destructors run after the tuple is disarmed.
+    for (auto [index, type] : llvm::enumerate(tupleElements.getValues())) {
+      PatternPath child{};
+      child.kind = PatternPath::TupleElement;
+      child.parent = rootPath;
+      child.type = ASTType(type);
+      child.index = index;
+      children.push_back(child);
+    }
+    if (failed(TupleNode::getConsumedElements(rootSubject, expr, emitter,
+                                              ownedChildren)))
+      return failure();
+  } else {
+    // An enum subject's `var` bindings take the elements of its payload, each
+    // its own owner.
+    auto element =
+        llvm::find_if(bindings, [&](const PatternBoundName &binding) {
+          const PatternPath *path = binding.path;
+          return binding.bindingKind == PatternDeclKind::kVar && path &&
+                 path->kind == PatternPath::TupleElement &&
+                 path->parent->kind == PatternPath::EnumPayload &&
+                 path->parent->parent == rootPath;
+        });
+    if (element == bindings.end())
+      return success();
+    ownerParent = element->path->parent;
+    ParamListAttr elementTypes =
+        getKnownEnumPayloadElementTypes(ownerParent->type);
+    assert(elementTypes &&
+           "a payload subpattern on a `Tuple[*Ts]` payload is rejected when "
+           "the pattern is built");
+    // TODO(MOCO-5256): Move the elements of a multi-element payload too, once
+    // the transfer no longer destroys them with the subject. Until then they
+    // are copied, as the elements of a tuple subpattern are.
+    if (elementTypes.getValues().size() > 1)
+      return success();
+    for (auto [index, type] : llvm::enumerate(elementTypes.getValues())) {
+      PatternPath child{};
+      child.kind = PatternPath::TupleElement;
+      child.parent = ownerParent;
+      child.type = ASTType(type);
+      child.index = index;
+      children.push_back(child);
+    }
+  }
+
+  auto rootRef = rootSubject.getMValueReference();
+  if (!rootRef)
+    return success();
+  Location loc = expr->getLocation(emitter);
+  if (!tupleElements) {
+    for (const PatternPath &childPath : children) {
+      CValue child = getPathValue(emitter, &childPath, expr);
+      auto childRef = child.getMValueReference();
+      if (!childRef)
+        return failure();
+      Value pointer = RefToPointerOp::create(*emitter.builder, loc, childRef);
+      Value owned = RefFromPointerOp::create(
+          *emitter.builder, loc, pointer,
+          cast<RefType>(rootRef.getType()).getOrigin(),
+          StringAttr::get(emitter.getContext(), "(pattern child)"),
+          /*startsUninit=*/false, /*endsUninit=*/true);
+      ownedChildren.push_back(MRValue(owned));
+    }
+    OwnershipMarkDestroyedOp::create(*emitter.builder, loc, rootRef);
+  }
+
+  for (auto [childIndex, childPath] : llvm::enumerate(children)) {
+    auto binding =
+        llvm::find_if(bindings, [&](const PatternBoundName &binding) {
+          return binding.bindingKind == PatternDeclKind::kVar && binding.path &&
+                 binding.path->kind == childPath.kind &&
+                 binding.path->parent == ownerParent &&
+                 binding.path->index == childPath.index;
+        });
+    if (binding != bindings.end()) {
+      values[std::distance(bindings.begin(), binding)] =
+          ownedChildren[childIndex];
+      continue;
+    }
+    // Keep unbound children live in a synthesized slot. Lifetime lowering will
+    // emit their destructors at the end of the successful arm.
+    VarDeclOp cleanup = emitter.emitVarDecl("anonymous*", childPath.type, loc,
+                                            VarDeclKind::Synthesized);
+    if (!cleanup)
+      return failure();
+    ExprDest cleanupDest(MLValue(cleanup), EC_MatchSubject);
+    if (!emitter.emitCResult(ownedChildren[childIndex], expr, cleanupDest))
+      return failure();
+  }
+  return success();
+}
+
 CValue PatternEmitState::emitTestableValue(IREmitter &emitter,
                                            const PatternCommand *command) {
   assert(command->kind == PatternCommand::Equal ||
@@ -1189,8 +1532,8 @@ FailureOr<TypedAttr> PatternEmitState::emitComptimeCondition(
       CValue subject = getPathValue(emitter, cmd->path, cmd->expr);
       if (!subject)
         return failure();
-      bindings.push_back(
-          {cmd->bindData.bindName, subject, cmd->bindData.declKind});
+      bindings.push_back({cmd->bindData.bindName, subject,
+                          cmd->bindData.declKind, cmd->path, cmd->expr});
       continue;
     }
     case PatternCommand::Or: {
@@ -1311,8 +1654,8 @@ PatternEmitState::emitCommands(OpBuilder &builder,
       CValue subject = getPathValue(emitter, cmd->path, cmd->expr);
       if (!subject)
         return failure();
-      bindings.push_back(
-          {cmd->bindData.bindName, subject, cmd->bindData.declKind});
+      bindings.push_back({cmd->bindData.bindName, subject,
+                          cmd->bindData.declKind, cmd->path, cmd->expr});
       break;
     }
     case PatternCommand::Or:
@@ -1456,7 +1799,8 @@ initOrBindings(const OpBuilder &builder, HLCF::MatchOp matchOp, SMLoc loc,
 
     CValue slot =
         isRefOrBind ? CValue(RLValue(varDecl)) : CValue(MLValue(varDecl));
-    aggregateBindings.push_back({bn.name, slot, bn.bindingKind, varDecl});
+    aggregateBindings.push_back(
+        {bn.name, slot, bn.bindingKind, nullptr, nullptr, varDecl});
   }
   return success();
 }
@@ -1515,7 +1859,7 @@ static LogicalResult checkOrBindings(
       assert(rl && "aggregate or-pattern bindings are ML/RLValues");
       destLV = LValue(rl);
     }
-    ExprDest storeDest(destLV, EC_VarInit);
+    ExprDest storeDest(destLV, EC_VarInitMatchBinding);
     SyntheticNode locExpr(loc);
     IREmitter emitter(curDeclScope, builder);
     CValue caseValue = caseBN.value;
@@ -1609,8 +1953,8 @@ PatternEmitState::emitOr(OpBuilder &builder, const PatternCommand &cmd,
       Value refVal = RefLoadOp::create(builder, loc, rl);
       resultBinding = CValue::getMValueForRef(refVal);
     }
-    bindings.push_back(
-        {bn.name, resultBinding, bn.bindingKind, bn.declaration});
+    bindings.push_back({bn.name, resultBinding, bn.bindingKind, nullptr,
+                        nullptr, bn.declaration});
   }
   return success();
 }
@@ -1646,8 +1990,8 @@ struct CoveredLiteralNode {
 /// `False,False` as total. Applies to tuples and structs of EnumLike fields.
 ///
 /// LiteralSet tracks root Equal spellings (`4`, `"foo"`) for duplicate /
-/// unreachability only — the domain is open, so covering literals never
-/// proves exhaustivity (only a catch-all closes the space).
+/// unreachability. The domain is open, so covering literals never proves
+/// exhaustivity; only a catch-all closes the space.
 struct MatchCoveringSpace {
   enum class Kind : uint8_t {
     Opaque,
@@ -1759,7 +2103,8 @@ static bool isTupleType(PatternMatchBuilder &builder, ASTType type, SMLoc loc) {
       builder.shared.lookupBuiltinType("Tuple", builder.declScope, loc);
   if (!tupleType)
     return false;
-  return tupleType.isEqualCanon(type.getWithoutParameters(builder.shared));
+  return tupleType.getWithoutParameters(builder.shared)
+      .isEqualCanon(type.getWithoutParameters(builder.shared));
 }
 
 /// Append EnumLike leaf dimensions under `path`. Returns false if any leaf is
@@ -1885,7 +2230,8 @@ static MatchCoveringSpace *createRootCoveringSpace(PatternMatchBuilder &builder,
   }
 
   // Everything else: open Equal-literal universe (Int, String, …). Track
-  // covered spellings for duplicate / unreachability; never prove exhaustivity.
+  // covered spellings for duplicate / unreachability; only a catch-all can
+  // prove exhaustivity.
   space->kind = MatchCoveringSpace::Kind::LiteralSet;
   return space;
 }
@@ -2425,11 +2771,12 @@ std::string PatternMatchBuilder::checkCaseExhaustivityAndUnreachability(
     SMLoc matchLoc, bool offerMissingCases) {
   // Covering model (see MatchCoveringSpace):
   //   - Closed EnumLike root → FiniteCtors bitset.
-  //   - Open EnumLike root → OpenCtors bitset for duplicate detection.
+  //   - Open EnumLike root → OpenCtors bitset for duplicate detection and
+  //     require a catch-all because additional constructors may exist.
   //   - Tuple/struct of EnumLike leaves → flattened Product cell bitset.
   //   - Product larger than kMaxProductCells → TooComplex (needs `_`).
-  //   - Else LiteralSet: track root Equal spellings for duplicates only
-  //     (no exhaustivity — Int/String/… are open universes).
+  //   - Else LiteralSet: track root Equal spellings for duplicates and require
+  //     a catch-all because Int/String/… are open universes.
   //   - Irrefutable unguarded cases close the space.
   //   - Or patterns expand to a union of alternatives; each is covered
   //     independently (guards never shrink the remaining space).
@@ -2511,6 +2858,15 @@ std::string PatternMatchBuilder::checkCaseExhaustivityAndUnreachability(
     // A catch-all would have closed the space via alwaysMatches().
     emitWarning(matchLoc, "'match' is too complex to check for exhaustivity; "
                           "add a '_' case");
+    return {};
+  }
+
+  if (space->kind == MatchCoveringSpace::Kind::OpenCtors ||
+      space->kind == MatchCoveringSpace::Kind::LiteralSet) {
+    emitWarning(matchLoc, "'match' is not exhaustive; add a '_' case");
+    if (offerMissingCases)
+      return formatCaseArms({"_"}, caseEntries.back().caseIndent,
+                            caseEntries.back().bodyIndent);
     return {};
   }
 

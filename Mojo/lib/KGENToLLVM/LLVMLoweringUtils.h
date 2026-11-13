@@ -16,6 +16,7 @@
 
 #include "Mojo/Interpreter/InterpreterAttrs.h"
 #include "Mojo/POPDialect/POPOps.h"
+#include "Support/Compiler/DirectConversion.h"
 #include "Support/DebugInfoDialect/Transforms/Conversion.h"
 #include "Support/LLVMCompilerForwardDecls.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
@@ -163,13 +164,6 @@ struct LLVMBuilder : public ImplicitLocOpBuilder,
   using ImplicitLocOpBuilder::getContext;
   using POPToLLVMTypeConverter::getIndexType;
 
-  /// Create an `LLVMFuncOp` with the target info attributes.
-  template <typename... Args>
-  auto createFunc(Args &&...args) {
-    return createLLVMFunc(*this, getTarget(), getLoc(),
-                          std::forward<Args>(args)...);
-  }
-
   /// Create an `unrealized_conversion_cast` operation.
   Value createConversion(Type type, Value src) {
     if (src.getType() == type)
@@ -181,11 +175,6 @@ struct LLVMBuilder : public ImplicitLocOpBuilder,
     if (Type type = convertType(src.getType()))
       return createConversion(type, src);
     return {};
-  }
-
-  /// Get the pointer width in bytes.
-  size_t getPointerByteWidth() {
-    return llvm::divideCeil(getIndexTypeBitwidth(), CHAR_BIT);
   }
 };
 
@@ -383,15 +372,35 @@ private:
 // ConvertPOPToLLVMPattern
 //===----------------------------------------------------------------------===//
 
+/// Direct-conversion analogue of mlir::ConvertOpToLLVMPattern: an eager,
+/// single-visit pattern with the LLVM type-converter helper surface.
+template <typename OpT>
+struct DirectOpToLLVMPattern : public M::DirectOpConversionPattern<OpT> {
+  explicit DirectOpToLLVMPattern(const mlir::LLVMTypeConverter &typeConverter,
+                                 mlir::PatternBenefit benefit = 1)
+      : M::DirectOpConversionPattern<OpT>(
+            typeConverter, &typeConverter.getContext(), benefit) {}
+
+  const mlir::LLVMTypeConverter *getTypeConverter() const {
+    return static_cast<const mlir::LLVMTypeConverter *>(this->typeConverter);
+  }
+
+  Type getIndexType() const { return getTypeConverter()->getIndexType(); }
+
+  Type getVoidType() const {
+    return mlir::LLVM::LLVMVoidType::get(&getTypeConverter()->getContext());
+  }
+};
+
 /// This is a templated instance of the wrapper class to rewrite a specific op.
 template <typename OpT>
-struct ConvertPOPToLLVMPattern : public mlir::ConvertOpToLLVMPattern<OpT> {
-  using mlir::ConvertOpToLLVMPattern<OpT>::ConvertOpToLLVMPattern;
+struct ConvertPOPToLLVMPattern : public DirectOpToLLVMPattern<OpT> {
+  using DirectOpToLLVMPattern<OpT>::DirectOpToLLVMPattern;
 
   /// Get the type converter.
   const POPToLLVMTypeConverter *getTypeConverter() const {
     return static_cast<const POPToLLVMTypeConverter *>(
-        mlir::ConvertOpToLLVMPattern<OpT>::getTypeConverter());
+        DirectOpToLLVMPattern<OpT>::getTypeConverter());
   }
 
   /// Convert a type. Return null if the type conversion failed.
@@ -401,7 +410,7 @@ struct ConvertPOPToLLVMPattern : public mlir::ConvertOpToLLVMPattern<OpT> {
 
   /// Builds an LLVM inline-asm op (ATT dialect, no side effects).
   mlir::LLVM::InlineAsmOp
-  createInlineAsm(mlir::ConversionPatternRewriter &rewriter, mlir::Location loc,
+  createInlineAsm(M::DirectRewriter &rewriter, mlir::Location loc,
                   llvm::StringRef asmStr, llvm::StringRef asmConstraints,
                   Type resultType, llvm::SmallVector<Value> operands) const {
     const auto asmDialectAttr = mlir::LLVM::AsmDialectAttr::get(
@@ -419,23 +428,22 @@ struct ConvertPOPToLLVMPattern : public mlir::ConvertOpToLLVMPattern<OpT> {
 
   /// Creates a signless integer constant sized like `intType`.
   template <typename intType>
-  Value createConstant(mlir::ConversionPatternRewriter &rewriter,
-                       mlir::Location loc, uint64_t value) const {
+  Value createConstant(M::DirectRewriter &rewriter, mlir::Location loc,
+                       uint64_t value) const {
     return mlir::LLVM::ConstantOp::create(
         rewriter, loc, rewriter.getIntegerType(sizeof(intType) * 8), value);
   }
 
   /// Creates an f32 floating-point constant.
-  Value createConstant(mlir::ConversionPatternRewriter &rewriter,
-                       mlir::Location loc, llvm::APFloat value) const {
+  Value createConstant(M::DirectRewriter &rewriter, mlir::Location loc,
+                       llvm::APFloat value) const {
     return mlir::LLVM::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
                                           value);
   }
 
   /// Extracts element `index` of a vector `value`.
-  Value extractElement(mlir::ConversionPatternRewriter &rewriter,
-                       mlir::Location loc, Type resType, Value value,
-                       unsigned index) const {
+  Value extractElement(M::DirectRewriter &rewriter, mlir::Location loc,
+                       Type resType, Value value, unsigned index) const {
     return mlir::LLVM::ExtractElementOp::create(
         rewriter, loc, resType, value,
         createConstant<uint32_t>(rewriter, loc, index));
@@ -472,7 +480,7 @@ struct OneToOneFloatOrIntConversion : public ConvertPOPToLLVMPattern<Op> {
 
   mlir::LogicalResult
   matchAndRewrite(Op op, typename Op::Adaptor adaptor,
-                  mlir::ConversionPatternRewriter &rewriter) const override {
+                  M::DirectRewriter &rewriter) const override {
     KGENDType dtype = *op.getType().getResolvedDType();
     Type type = this->convertType(op.getType());
 

@@ -253,7 +253,7 @@ def test_variadic_and_kw_only_params_indirect[x: Int,
 
 # CHECK-LABEL: lit.fn @"initialize_in_addrspace
 def initialize_in_addrspace(
-    ptr: UnsafePointer[ExampleRegPassable, AnyOrigin[mut=True], address_space=AddressSpace(1)]
+    ptr: Pointer[ExampleRegPassable, AnyOrigin[mut=True], address_space=AddressSpace(1)]
 ):
 
     # Get !lit.ref in addr space #1
@@ -281,7 +281,7 @@ def test_param_refitem[a: SomeRefItemStruct]():
 # CHECK-LABEL: lit.fn @"mutate_in_addrspace
 def mutate_in_addrspace(
     a: ExampleRegPassable,
-    ptr: UnsafePointer[ExampleRegPassable, AnyOrigin[mut=True], address_space=AddressSpace(1)],
+    ptr: Pointer[ExampleRegPassable, AnyOrigin[mut=True], address_space=AddressSpace(1)],
 ):
     # Get !lit.ref in addr space #1
     # CHECK-NEXT: [[PTRREF:%.*]] = lit.call {{.*}}@Pointer::@"__getitem__{{.*}}(%ptr)
@@ -331,7 +331,7 @@ def partialBind(mut C: Matrix[1, 2]) raises:
     # CHECK-NEXT: lit.call {{.*}}::@"test_matrix_equal{{.*}}"[mut *"C`{{.*}}", mut *"__error__`{{.*}}", mut *"exp`{{.*}}"]
     # CHECK-SAME: <:!lit.generator<<?, ".rows`2x": !Int, ".cols`2x1": !Int>[1](!lit.ref<!lit.struct<#Matrix <:!Int *(0,0), :!Int *(0,1)>>, mut *[0,0]> mut, |) -> !kgen.none>
     # CHECK-SAME: rebind(:!lit.generator<<?, "C.rows`": !Int, "C.cols`1": !Int>[1]("C": !lit.ref<!lit.struct<#Matrix <:!Int *(0,0), :!Int *(0,1)>>, mut *[0,0]> mut) -> !kgen.none>
-    # CHECK-SAME: @{{.*}}::@"matmul_unrolled{{.*}}"<:!Int {:scalar<index> 0}, :!Int ?, :!Int ?>), :!Int {:scalar<index> 1}, :!Int {:scalar<index> 2}>(%C, %__error__, %exp)
+    # CHECK-SAME: @{{.*}}::@"matmul_unrolled{{.*}}"<:!Int {:scalar<index> 0}, :!Int *(0,0), :!Int *(0,1)>), :!Int {:scalar<index> 1}, :!Int {:scalar<index> 2}>(%C, %__error__, %exp)
     var exp = test_matrix_equal[matmul_unrolled[0]](C)
 
 
@@ -398,13 +398,11 @@ def test_byref_slot_with_references():
 
 # CHECK-LABEL: lit.fn @"test_byref_slot_closure_capture
 def test_byref_slot_closure_capture(var x: String):
-    # CHECK: lit.fn *"capture
-    @__parameter
-    def capture() -> String:
+    def capture() {imm} -> String:
         return x
 
-    # CHECK: %__call_result_tmp__
-    # CHECK-NEXT: lit.call[{{.*}}: *"capture{{.*}}(%__call_result_tmp__)
+    # CHECK: %__call_result_tmp__ = lit.var.decl
+    # CHECK-NEXT: lit.call {{.*}}capture::__storage"::@"__call__{{.*}}(%{{.*}}, %__call_result_tmp__)
     x = capture()
     # CHECK-NEXT: lit.call {{.*}}@String::@"__init__{{.*}}"{{.*}}(%__call_result_tmp__, %x){{.*}}*, "move"
 
@@ -450,7 +448,7 @@ struct ThingWithParam[X: Int](Movable where False):
 
 def test_cond_conformance(exclude: Bool):
     comptime local_alias = 42
-    var ptr : UnsafePointer[ThingWithParam[local_alias], AnyOrigin[mut=True]]
+    var ptr : Pointer[ThingWithParam[local_alias], AnyOrigin[mut=True]]
     ptr[] = exclude
 
 

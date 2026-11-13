@@ -29,6 +29,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/xxhash.h"
 
 using namespace M;
@@ -153,7 +154,7 @@ static int64_t getUnionPayloadSize(const LLVMDataLayout &dl,
 
 /// The type heading the lowered struct, chosen to carry the union's alignment.
 /// It is sized independently of the payload: whatever it does not cover is
-/// made up by the trailing byte array.
+/// made up by the trailing storage array.
 static Type getUnionReprType(const LLVMDataLayout &dl, TargetInfoAttr target,
                              POP::UnionType unionType,
                              ArrayRef<UnionMember> members) {
@@ -296,13 +297,7 @@ POPToLLVMTypeConverter::POPToLLVMTypeConverter(TargetInfoAttr target)
   });
 
   addConversion([this](FuncType signatureType) -> std::optional<Type> {
-    MLIRContext *ctx = signatureType.getContext();
-    if (signatureType.isCapturing()) {
-      auto pointerTy = LLVM::LLVMPointerType::get(ctx);
-      return LLVM::LLVMStructType::getLiteral(ctx, {pointerTy, pointerTy});
-    } else {
-      return convertType(signatureType.getValues());
-    }
+    return convertType(signatureType.getValues());
   });
 
   // TODO(MOCO-1253): GeneratorType should not be allowed during LLVM lowering.
@@ -450,9 +445,6 @@ POPToLLVMTypeConverter::POPToLLVMTypeConverter(TargetInfoAttr target)
     // They are resolved during monomorphization in the KGEN elaboration pass.
     assert(unionType.isResolved() &&
            "cannot lower unresolved union type to LLVM");
-    // TODO: The generated assembly is sensitive to the content type of the
-    // union type. This needs to be optimized. For now, use an array of
-    // word-size integers.
     SmallVector<UnionMember> members;
     members.reserve(unionType.getNumTypes());
     for (Type memberType : unionType.getTypes()) {
@@ -466,9 +458,8 @@ POPToLLVMTypeConverter::POPToLLVMTypeConverter(TargetInfoAttr target)
     if (payloadSize == 0)
       return LLVM::LLVMStructType::getLiteral(&getContext(), {});
 
-    // Lower union to {repr, [(payloadSize - sizeof(repr)) x i8]}. The
-    // representative gives the whole structure its alignment, the trailing
-    // array covers the payload it does not span.
+    // Lower union to {repr, tail}. The representative gives the structure its
+    // alignment, and the trailing array covers the payload it does not span.
     Type reprType = getUnionReprType(*this, getTarget(), unionType, members);
 
     SmallVector<Type, 2> structElemTp;
@@ -476,8 +467,23 @@ POPToLLVMTypeConverter::POPToLLVMTypeConverter(TargetInfoAttr target)
 
     if (int64_t tailLen = payloadSize - getTypeAllocSize(reprType);
         tailLen != 0) {
-      structElemTp.push_back(LLVM::LLVMArrayType::get(
-          IntegerType::get(&getContext(), 8), tailLen));
+      // Choose integer storage that preserves the tail's size, offset, and
+      // alignment, falling back to bytes when necessary. Cap the element width
+      // at the pointer width to avoid introducing i64 tails on 32-bit targets.
+      // LLVM's SROA may scalarize byte arrays into individual byte accesses,
+      // making large union copies expensive to optimize and select.
+      unsigned tailBitWidth = std::min<unsigned>(
+          64, getTarget().getDataLayout().getPointerBitWidth());
+      Type tailType = IntegerType::get(&getContext(), tailBitWidth);
+      int64_t elementSize = getTypeAllocSize(tailType);
+      if (tailLen % elementSize != 0 ||
+          getTypeABIAlign(tailType) > getTypeABIAlign(reprType) ||
+          getTypeStoreSize(tailType) != elementSize) {
+        tailType = IntegerType::get(&getContext(), 8);
+        elementSize = 1;
+      }
+      structElemTp.push_back(
+          LLVM::LLVMArrayType::get(tailType, tailLen / elementSize));
     }
 
     auto ret = LLVM::LLVMStructType::getLiteral(&getContext(), structElemTp);
@@ -772,10 +778,12 @@ static void materializeVectorStores(int64_t idx, int64_t size, Value ptr,
   Value gep =
       LLVM::GEPOp::create(b, ptrType, b.getI8Type(), ptr, LLVM::GEPArg(idx),
                           LLVM::GEPNoWrapFlags::inbounds);
+  uint64_t storeAlign = llvm::MinAlign(align, idx);
   // Emit a scalar store.
   if (size == 1) {
-    LLVM::StoreOp::create(
-        b, LLVM::ConstantOp::create(b, b.getI8Type(), data[idx]), gep, align);
+    LLVM::StoreOp::create(b,
+                          LLVM::ConstantOp::create(b, b.getI8Type(), data[idx]),
+                          gep, storeAlign);
     return;
   }
 
@@ -786,7 +794,7 @@ static void materializeVectorStores(int64_t idx, int64_t size, Value ptr,
   ArrayRef<uint8_t> slice((const uint8_t *)data + idx, curSize);
   auto value =
       ArrayElementsAttr::get(slice, VectorType::get(curSize, b.getI8Type()));
-  LLVM::StoreOp::create(b, LLVM::ConstantOp::create(b, value), gep, align);
+  LLVM::StoreOp::create(b, LLVM::ConstantOp::create(b, value), gep, storeAlign);
   materializeVectorStores(idx + curSize, remaining, ptr, data, b, ptrType,
                           align);
 }
@@ -971,7 +979,7 @@ InterpreterMemoryConverter::MaterializationScope::getOrMaterialize(
         auto [_, index, offset] = *ptrIt++;
         LLVM::StoreOp::create(
             b, getBlobPointer(b, ptrType, materialized[index], index, offset),
-            gep, hdl.getAlign());
+            gep, llvm::MinAlign(hdl.getAlign(), i));
         i += pointerSize;
         continue;
       }
@@ -1231,12 +1239,17 @@ ErrorOr<Value> KGEN::convertParameterToLLVM(
   }
 
   if (auto callable = dyn_cast<CallableSymbolAttrInterface>(attr)) {
-    if (cast<FuncTypeGeneratorType>(callable.getType()).getBody().isCapturing())
-      return Error("TODO: capturing closures cannot be materialized as runtime "
-                   "values");
     return LLVM::AddressOfOp::create(
         b, tc.convertType(callable.getType()),
         cast<FlatSymbolRefAttr>(callable.getSymbol()));
+  }
+  // TODO: we won't be needing this function after fully migration (hopefully),
+  // the call-like ops should all take FuncType-d callee, and we will see a
+  // plain FuncSymbolAttr that implements `CallableSymbolAttrInterface`.
+  if (auto generator = FuncSymbolGenerator::dynCast(attr)) {
+    return LLVM::AddressOfOp::create(
+        b, tc.convertType(generator.getType()),
+        cast<FlatSymbolRefAttr>(generator.getSymbol()));
   }
 
   //===--------------------------------------------------------------------===//

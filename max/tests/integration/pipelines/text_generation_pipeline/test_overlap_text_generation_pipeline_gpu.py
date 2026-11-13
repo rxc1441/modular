@@ -39,7 +39,7 @@ from max.graph import (
     TensorType,
     ops,
 )
-from max.nn import kernels
+from max.nn import _graph_ops as kernels
 from max.nn.kv_cache import KVCacheInputs, KVCacheParams
 from max.pipelines.context import (
     EOSTracker,

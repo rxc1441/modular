@@ -53,8 +53,10 @@ class JSONSchemaFormat(BaseModel):
         "qwen_xml",
         "minimax_xml",
         "deepseek_xml",
+        "deepseek_v41_xml",
         "glm_xml",
         "minimax_m3_xml",
+        "hy_v4_xml",
     ] = "json"
     """How to parse the content. Valid values:
 
@@ -66,10 +68,15 @@ class JSONSchemaFormat(BaseModel):
       style name for MiniMax M2 models.
     - ``"deepseek_xml"`` — DeepSeek XML (no MAX architecture selects this style today):
       ``<{dsml_token}parameter name="key" string="true|false">value</{dsml_token}parameter>``.
+    - ``"deepseek_v41_xml"`` — DeepSeek-V4.1 XML:
+      ``<{dsml_token} parameter name="key" string="true|false">value</{dsml_token} parameter>``.
     - ``"glm_xml"`` — GLM 5 / 5.1 / 5.2 XML:
       ``<arg_key>key</arg_key><arg_value>value</arg_value>``.
     - ``"minimax_m3_xml"`` — MiniMax M3 tag-prefixed XML:
       ``prefix<key>value prefix</key>``.
+    - ``"hy_v4_xml"`` — Hy4 XML, GLM's pairs with ``:opensource`` tags and no
+      framing whitespace:
+      ``<arg_key:opensource>key</arg_key:opensource><arg_value:opensource>value</arg_value:opensource>``.
     """
     any_order: bool = False
     """Allow object properties to appear in any order."""

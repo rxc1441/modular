@@ -47,7 +47,9 @@ Submodules
    pipelines.kv_cache
    pipelines.lib
    pipelines.lib.arch_lookup
+   pipelines.lib.auto_processor
    pipelines.lib.generate
+   pipelines.lib.generate_images
    pipelines.lib.interfaces
    pipelines.lib.log_probabilities
    pipelines.lib.registry
@@ -87,6 +89,7 @@ In-process generation
 
    AutoModel
    AutoPipeline
+   AutoProcessor
    AutoTokenizer
 
 Pipelines
@@ -110,7 +113,6 @@ Model interface
    :toctree: generated
    :template: autosummary/class.rst
 
-   MemoryEstimator
    ModelInputs
    ModelOutputs
    PipelineModel

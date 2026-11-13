@@ -28,7 +28,7 @@ from max.algorithm.functional import elementwise
 
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
 from std.collections import Optional
-from max.gpu.host import DeviceBuffer, DeviceContext, get_gpu_target
+from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.host.info import is_cpu
 from max.gpu.host.info import is_gpu as _is_gpu
 from std.math import ceil, fma
@@ -45,8 +45,6 @@ from max.runtime.tracing import trace_arg
 from layout import (
     Coord,
     CoordLike,
-    IntTuple,
-    Layout,
     TileTensor,
     coord_to_index_list,
 )
@@ -55,9 +53,10 @@ from layout.coord import (
     _IntToComptimeInt,
     crd2idx,
 )
-from layout.int_tuple import _IntTupleToCoordLike, coord_to_int_tuple
 from layout.tile_io import TileCopier
-from layout.tile_layout import Layout as TileLayout, TensorLayout, _RowMajor
+from layout.layout import Layout, TensorLayout, _RowMajor
+
+from .tensor_arg_traits import Output, Storable, Tensor, TileTensorable
 
 
 # ===----------------------------------------------------------------------=== #
@@ -164,7 +163,7 @@ def _dot_prod[rank: Int](x: IndexList[rank], y: IndexList[rank]) -> Int:
 
 
 # ===----------------------------------------------------------------------=== #
-# TileLayout helper aliases
+# Layout helper aliases
 # ===----------------------------------------------------------------------=== #
 
 comptime _AllScalar[rank: Int] = TypeList.splat[
@@ -172,20 +171,20 @@ comptime _AllScalar[rank: Int] = TypeList.splat[
 ]()
 """A variadic of `rank` Scalar types."""
 
-comptime _UnknownTileLayout[rank: Int] = TileLayout[
+comptime _UnknownTileLayout[rank: Int] = Layout[
     shape_types=_AllScalar[rank],
     stride_types=_AllScalar[rank],
 ]
-"""A fully-dynamic TileLayout where all shape and stride dims are Scalar."""
+"""A fully-dynamic Layout where all shape and stride dims are Scalar."""
 
 
 comptime _RowMajorTileLayout[
     shape_types: TypeList[Trait=CoordLike, ...]
-] = TileLayout[
+] = Layout[
     shape_types=shape_types,
     stride_types=_RowMajor[*shape_types],
 ]
-"""A TileLayout with row-major strides derived from the given shape types."""
+"""A Layout with row-major strides derived from the given shape types."""
 
 comptime _IndexListToCoordLikeTabulator[
     list: IndexList,
@@ -203,29 +202,27 @@ comptime _IndexListToCoordLike[list: IndexList] = TypeList.tabulate[
 Negative values become Scalar, non-negative become ComptimeInt."""
 
 
-comptime _IndexListToTileLayout[
-    shape: IndexList, strides: IndexList
-] = TileLayout[
+comptime _IndexListToTileLayout[shape: IndexList, strides: IndexList] = Layout[
     shape_types=_IndexListToCoordLike[shape],
     stride_types=_IndexListToCoordLike[strides],
 ]
-"""Convert a pair of compile-time IndexLists to a TileLayout.
+"""Convert a pair of compile-time IndexLists to a Layout.
 Negative values (-1) become Scalar, non-negative become ComptimeInt."""
 
 
-comptime _RowMajorIntTupleTileLayout[
-    shape: IntTuple,
-] = _RowMajorTileLayout[_IntTupleToCoordLike[.int, shape]]
-"""A TileLayout with row-major strides derived from an IntTuple shape."""
+comptime _RowMajorCoordTileLayout[
+    shape: Coord,
+] = _RowMajorTileLayout[shape.element_types]
+"""A Layout with row-major strides derived from a Coord shape."""
 
 
-comptime _IntTupleShapeIndexListStridesToTileLayout[
-    shape: IntTuple, strides: IndexList
-] = TileLayout[
-    shape_types=_IntTupleToCoordLike[.int, shape],
+comptime _CoordShapeIndexListStridesToTileLayout[
+    shape: Coord, strides: IndexList
+] = Layout[
+    shape_types=shape.element_types,
     stride_types=_IndexListToCoordLike[strides],
 ]
-"""Convert an IntTuple shape and IndexList strides to a TileLayout."""
+"""Convert a Coord shape and IndexList strides to a Layout."""
 
 
 def get_row_major_tensor_spec_static[
@@ -501,6 +498,20 @@ trait ElementwiseFusionTile(TrivialRegisterPassable):
         ...
 
 
+def _coord_sentinel_value[*element_types: CoordLike]() -> Coord[*element_types]:
+    """A `Coord` of these types with each dynamic component set to -1.
+
+    Static components carry their compile-time values; a `Scalar` component
+    (a dynamic dim) carries -1, the raw-dims encoding of an unknown dimension,
+    so value consumers see the same sentinel they always have.
+    """
+    var result = Coord[*element_types]()
+    comptime for i in range(Coord[*element_types].rank):
+        comptime if not element_types[i].is_static_value:
+            result[i] = rebind[type_of(result[i])](-1)
+    return result
+
+
 # Compile time Tensor information
 struct StaticTensorSpec[
     dtype: DType,
@@ -520,13 +531,14 @@ struct StaticTensorSpec[
     `ManagedTensorSlice` instances parameterized by a `StaticTensorSpec`.
     """
 
-    # IntTuple aliases for static shape/strides.
-    comptime shape_tuple = coord_to_int_tuple[
-        *Self.static_layout._shape_types
-    ]()
-    comptime strides_tuple = coord_to_int_tuple[
-        *Self.static_layout._stride_types
-    ]()
+    # Coord aliases for static shape/strides: static dims carry their
+    # compile-time values, dynamic dims the -1 unknown-dim sentinel.
+    comptime shape_tuple: Coord[*Self.static_layout._shape_types] = (
+        _coord_sentinel_value[*Self.static_layout._shape_types]()
+    )
+    comptime strides_tuple: Coord[*Self.static_layout._stride_types] = (
+        _coord_sentinel_value[*Self.static_layout._stride_types]()
+    )
 
     var alignment: Int
     var address_space: AddressSpace
@@ -662,14 +674,14 @@ struct StaticTensorSpec[
         }
 
     @inline(.always)
-    def with_int_tuple_layout[
-        new_rank: Int, new_shape: IntTuple, new_strides: IndexList
+    def with_coord_layout[
+        new_rank: Int, new_shape: Coord, new_strides: IndexList
     ](
         self,
     ) -> StaticTensorSpec[
         Self.dtype,
         new_rank,
-        static_layout=_IntTupleShapeIndexListStridesToTileLayout[
+        static_layout=_CoordShapeIndexListStridesToTileLayout[
             new_shape, new_strides
         ],
     ]:
@@ -679,12 +691,12 @@ struct StaticTensorSpec[
         }
 
     @inline(.always)
-    def with_int_tuple_layout_and_alignment[
-        new_rank: Int, new_shape: IntTuple, new_strides: IndexList
+    def with_coord_layout_and_alignment[
+        new_rank: Int, new_shape: Coord, new_strides: IndexList
     ](self, new_alignment: Int) -> StaticTensorSpec[
         Self.dtype,
         new_rank,
-        static_layout=_IntTupleShapeIndexListStridesToTileLayout[
+        static_layout=_CoordShapeIndexListStridesToTileLayout[
             new_shape, new_strides
         ],
     ]:
@@ -694,14 +706,14 @@ struct StaticTensorSpec[
         }
 
     @inline(.always)
-    def with_row_major_int_tuple_layout[
-        new_rank: Int, new_shape: IntTuple
+    def with_row_major_coord_layout[
+        new_rank: Int, new_shape: Coord
     ](
         self,
     ) -> StaticTensorSpec[
         Self.dtype,
         new_rank,
-        static_layout=_RowMajorIntTupleTileLayout[new_shape],
+        static_layout=_RowMajorCoordTileLayout[new_shape],
     ]:
         return {
             self.alignment,
@@ -798,17 +810,13 @@ struct StaticTensorSpec[
             self.address_space,
         }
 
-    @inline(.always)
-    def to_layout(self) -> Layout:
-        return Layout(
-            coord_to_int_tuple[*Self.static_layout._shape_types](),
-            coord_to_int_tuple[*Self.static_layout._stride_types](),
-        )
-
-    comptime static_size: Int = Layout(
-        coord_to_int_tuple[*Self.static_layout._shape_types](),
-        coord_to_int_tuple[*Self.static_layout._stride_types](),
-    ).size()
+    # -1 (UNKNOWN_VALUE) when any dim is dynamic, rather than multiplying the
+    # dynamic dims' -1 through.
+    comptime static_size: Int = (
+        Self.static_layout.static_product if Coord[
+            *Self.static_layout._shape_types
+        ].all_dims_known else -1
+    )
 
     def get_internals(self) -> StaticTensorSpecInternal[Self.dtype, Self.rank]:
         """
@@ -939,7 +947,7 @@ def simd_store_into_tensor_pointer[
     simd_width: SIMDLength,
     element_alignment: Int = 1,
 ](
-    ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+    ptr: MutPointer[Scalar[dtype], _],
     shape: IndexList[rank],
     strides: IndexList[rank],
     indices: IndexList[rank],
@@ -987,7 +995,7 @@ def simd_load_from_tensor_pointer[
     simd_width: Int,
     element_alignment: Int = 1,
 ](
-    ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+    ptr: MutPointer[Scalar[dtype], _],
     shape: IndexList[rank],
     strides: IndexList[rank],
     indices: IndexList[rank],
@@ -1021,6 +1029,13 @@ def simd_load_from_tensor_pointer[
     return simd_load_from_managed_tensor_slice[
         simd_width=simd_width, element_alignment=element_alignment
     ](tensor, indices)
+
+
+def _strided_lanes_mask[width: Int, stride: Int]() -> IndexList[width]:
+    var mask = IndexList[width]()
+    for i in range(width):
+        mask[i] = i * stride
+    return mask
 
 
 @doc_hidden
@@ -1096,6 +1111,52 @@ def simd_load_from_managed_tensor_slice[
             case 1:
                 return load_stride1()
             case _:
+                # `strided_load` lowers to a gather on CPU, which is slow for
+                # the small strides that permute views produce (e.g. NHWC ->
+                # NCHW has an innermost stride of C). Load one contiguous
+                # window covering all lanes and shuffle the lanes out instead.
+                # Gated to CPU: the GPU path is unmeasured.
+                comptime if (
+                    not is_gpu()
+                    and dtype != .bool
+                    and simd_width > 1
+                    and _last_stride_value > 1
+                    and _last_stride_value <= 8
+                ):
+                    # Round the stride up to a power of two to keep the window
+                    # width a power of two. Lane `i` sits at `i * stride`, so
+                    # the last lane stays inside the window.
+                    comptime window_stride = (
+                        2 if _last_stride_value
+                        <= 2 else (4 if _last_stride_value <= 4 else 8)
+                    )
+                    comptime window = window_stride * simd_width
+
+                    # Highest offset the view addresses. Negative strides
+                    # contribute 0, as their maximum is at index 0. Every
+                    # offset between `flat_index` and `last` is inside the
+                    # underlying buffer, so a window ending at or before
+                    # `last` cannot read out of bounds.
+                    var last = 0
+                    comptime for d in range(rank):
+                        last += max(
+                            0,
+                            (tensor.dim_size[d]() - 1)
+                            * tensor.stride_length[d](),
+                        )
+
+                    if flat_index + window - 1 <= last:
+                        # The lanes between the strided ones are loaded and
+                        # discarded, which is harmless since this is a read.
+                        var v = tensor._ptr.unsafe_load[
+                            width=window, invariant=invariant
+                        ](flat_index)
+                        comptime mask = _strided_lanes_mask[
+                            simd_width, _last_stride_value
+                        ]()
+                        return v._shuffle_list[
+                            simd_width, mask.as_index_tuple()
+                        ](v)
                 return load_strided(_last_stride_value)
 
 
@@ -1211,21 +1272,16 @@ struct ManagedTensorSlice[
 
     @staticmethod
     def get_type_name() -> String:
-        return (
-            "ManagedTensorSlice[mut = "
-            + String(Self.mut)
-            + ", dtype = "
-            + String(Self.dtype)
-            + ", rank = "
-            + String(Self.rank)
-            + ", static_spec (as Layout) = "
-            + String(Self.static_spec.to_layout())
-            + "]"
+        return String(
+            t"ManagedTensorSlice[mut = {Self.mut}, dtype = {Self.dtype},"
+            t" rank = {Self.rank}, static_spec (shape, strides) ="
+            t" ({Self.static_spec.shape_tuple},"
+            t" {Self.static_spec.strides_tuple})]"
         )
 
     comptime address_space = Self.static_spec.address_space
     comptime alignment = Self.static_spec.alignment
-    # IntTuple aliases for static shape/strides.
+    # Coord aliases for static shape/strides.
     comptime _static_shape_tuple = Self.static_spec.shape_tuple
     comptime _static_strides_tuple = Self.static_spec.strides_tuple
 
@@ -1247,7 +1303,7 @@ struct ManagedTensorSlice[
         Self.OutFusionTile != _NoOutputFusionTile
     )
 
-    comptime RuntimeLayout = TileLayout[
+    comptime RuntimeLayout = Layout[
         shape_types=Self.static_spec.static_layout._shape_types,
         stride_types=Self.static_spec.static_layout._stride_types,
     ]
@@ -1492,7 +1548,7 @@ struct ManagedTensorSlice[
         var result = IndexList[Self.rank]()
 
         comptime for i in range(Self.rank):
-            result[i] = Int(self._runtime_layout.shape[i]().value())
+            result[i] = Int(self._runtime_layout.shape[i]())
 
         return result
 
@@ -1572,7 +1628,7 @@ struct ManagedTensorSlice[
             t" {Self.rank}]"
         )
 
-        return Int(self._runtime_layout.shape[index]().value())
+        return Int(self._runtime_layout.shape[index]())
 
     @inline(.always)
     def strides(self) -> IndexList[Self.rank]:
@@ -1584,7 +1640,7 @@ struct ManagedTensorSlice[
         var result = IndexList[Self.rank]()
 
         comptime for i in range(Self.rank):
-            result[i] = Int(self._runtime_layout.stride[i]().value())
+            result[i] = Int(self._runtime_layout.stride[i]())
 
         return result
 
@@ -1618,7 +1674,7 @@ struct ManagedTensorSlice[
             t" [0, {Self.rank}]"
         )
 
-        return Int(self._runtime_layout.stride[index]().value())
+        return Int(self._runtime_layout.stride[index]())
 
     @inline(.always)
     def size(self) -> Int:
@@ -1824,9 +1880,9 @@ struct ManagedTensorSlice[
             AddressSpace.LOCAL,
             AddressSpace.CONSTANT,
         ):
-            return Int(crd2idx[out_type=DType.int32](index, shape, strides))
+            return Int(crd2idx[out_type=.int32](index, shape, strides))
 
-        return Int(crd2idx[out_type=DType.int](index, shape, strides))
+        return Int(crd2idx[out_type=.int](index, shape, strides))
 
     @__allow_legacy_custom_self_type
     @inline(.always)
@@ -2051,7 +2107,9 @@ struct ManagedTensorSlice[
         self,
         new_runtime_shape: IndexList[new_layout.rank],
         new_runtime_strides: IndexList[new_layout.rank],
-        offset_ptr: Optional[Pointer[Scalar[Self.dtype], MutAnyOrigin]] = None,
+        offset_ptr: Optional[
+            Pointer[Scalar[Self.dtype], MutUntrackedOrigin]
+        ] = None,
         out result: ManagedTensorSlice[
             rank=new_layout.rank,
             io_spec=Self.io_spec,
@@ -2059,7 +2117,7 @@ struct ManagedTensorSlice[
         ],
     ):
         return type_of(result)(
-            offset_ptr.or_else(self._ptr.as_unsafe_any_origin()),
+            offset_ptr.or_else(self._ptr),
             new_runtime_shape,
             new_runtime_strides,
         )
@@ -2292,13 +2350,8 @@ struct ManagedTensorSlice[
         for i in range(Self.rank):
             shape.append(self.shape()[i])
 
-        # Pin the argument to a concrete-origin optional pointer so this call
-        # stays origin-exact across the `_serialize` safe-Pointer flip.
-        var serialize_ptr = OptionalPointer[Scalar[Self.dtype], ImmutAnyOrigin](
-            self._ptr.as_imm().unsafe_origin_cast[ImmutAnyOrigin]()
-        )
         # TODO(1937): make this work with all valid strides
-        _serialize[serialize_end_line=False](serialize_ptr, shape, serialize)
+        _serialize[serialize_end_line=False](self._ptr, shape, serialize)
 
         writer.write("){")
         writer.write("static_shape = ", self._static_shape_tuple)
@@ -2671,24 +2724,22 @@ struct _FusedOutputVariadicTensors[
 
 
 @doc_hidden
-def get_kernel_simd_width[dtype: DType, target: StaticString]() -> Int:
+def get_kernel_simd_width[dtype: DType, target: CompilationTarget]() -> Int:
     """Get the simd width used in lambda functions.
 
     For non-simd arch like GPU, this is the width in terms of number of elements
     used per load/store instruction.
     """
 
-    comptime if _is_gpu[target]():
+    comptime if target.is_gpu():
         # We hardcode simd width to 16B for Nvidia GPUs but >= sm_100
         # arch support 32B load/store to global memory, see KERN-2037.
-        comptime if CompilationTarget.default_accelerator()._is_arch[
-            "sm_100a"
-        ]():
+        comptime if target.is_nvidia_gpu["sm_100a"]():
             return 32 // size_of[dtype]()
 
-        return simd_width_of[dtype, target=get_gpu_target()]()
+        return simd_width_of[dtype, target=target]()
 
-    return simd_width_of[dtype]()
+    return simd_width_of[dtype, target=target]()
 
 
 @doc_hidden
@@ -2714,18 +2765,18 @@ def get_kernel_tile_shape[dtype: DType, target: StaticString]() -> IndexList[2]:
 def foreach[
     dtype: DType,
     rank: Int,
+    ctx_target: CompilationTarget,
     //,
     FuncType: ImplicitlyCopyable
     & RegisterPassable
     & (def[width: Int](Coord) -> SIMD[dtype, width]),
     *,
-    target: StaticString = "cpu",
-    simd_width: Int = get_kernel_simd_width[dtype, target](),
+    simd_width: Int = get_kernel_simd_width[dtype, ctx_target](),
     _trace_name: StaticString = "mogg.for_each",
 ](
     var func: FuncType,
     tensor: ManagedTensorSlice[mut=True, dtype=dtype, rank=rank, ...],
-    ctx: DeviceContext,
+    ctx: DeviceContext[ctx_target],
 ) raises:
     """Apply a `RegisterPassable` body to each element of the tensor slice.
 
@@ -2742,8 +2793,8 @@ def foreach[
     Parameters:
         dtype: The data type of the elements in the tensor slice.
         rank: The rank of the tensor slice.
+        ctx_target: The compilation target of `ctx` (inferred).
         FuncType: The type of the per-element body closure.
-        target: Indicates the type of the target device (e.g. "cpu", "gpu").
         simd_width: The SIMD width for the target (usually leave this as its default value).
         _trace_name: Name of the executed operation displayed in the trace_description.
 
@@ -2761,9 +2812,75 @@ def foreach[
 
     elementwise[
         simd_width=simd_width,
-        target=target,
         _trace_description=_trace_name,
     ](wrapper, tensor.shape_coord(), ctx)
+
+
+def foreach[
+    Z: Output & Tensor,
+    ctx_target: CompilationTarget,
+    FuncType: ImplicitlyCopyable
+    & RegisterPassable
+    & (def[width: Int](Coord) -> SIMD[Z.dtype, width]),
+    //,
+    *,
+    simd_width: Int = get_kernel_simd_width[Z.dtype, ctx_target](),
+    _trace_name: StaticString = "mogg.for_each",
+](var func: FuncType, z: Z, ctx: DeviceContext[ctx_target]) raises:
+    """Apply a `RegisterPassable` body to each element of a tensor-trait output.
+
+    Tensor-trait twin of the `ManagedTensorSlice` overload above. A dense
+    output stores through its `TileTensor` projection. A fused output stores
+    through `Storable.store`, which runs the fused consumer epilogue.
+
+    Constraints:
+        `Z` conforms to `TileTensorable`, or to `Storable` and
+        `TrivialRegisterPassable`. A fused output runs only on the CPU, because
+        its host proxy cannot store on a device.
+
+    Parameters:
+        Z: The type of the output tensor argument.
+        ctx_target: The compilation target of `ctx` (inferred).
+        FuncType: The type of the per-element body closure.
+        simd_width: The SIMD width for the target (usually leave this as its default value).
+        _trace_name: Name of the executed operation displayed in the trace_description.
+
+    Args:
+        func: The function to apply to each element of the output.
+        z: The output tensor argument which receives the return values from `func`.
+        ctx: The call context (forward this from the custom operation).
+    """
+    comptime if conforms_to(Z, TileTensorable):
+        var zt = z.to_tile_tensor()
+
+        def wrapper[
+            width: Int, alignment: Int = 1
+        ](idx: Coord) {var func^, var zt}:
+            zt.store[
+                width=width,
+                alignment=min(Z.alignment, alignment * align_of[Z.dtype]()),
+            ](idx, rebind[SIMD[zt.dtype, width]](func[width](idx)))
+
+        elementwise[simd_width=simd_width, _trace_description=_trace_name](
+            wrapper, z.shape(), ctx
+        )
+    else:
+        comptime assert ctx_target.is_cpu(), (
+            "foreach: a fused output that is not TileTensorable runs only on"
+            " the CPU"
+        )
+        comptime assert conforms_to(Z, Storable & TrivialRegisterPassable)
+
+        def fused_wrapper[
+            width: Int, alignment: Int = 1
+        ](idx: Coord) {var func^, var z}:
+            z.store[width=width, element_alignment=alignment](
+                idx, func[width](idx)
+            )
+
+        elementwise[simd_width=simd_width, _trace_description=_trace_name](
+            fused_wrapper, z.shape(), ctx
+        )
 
 
 def _shape_types_compatible[

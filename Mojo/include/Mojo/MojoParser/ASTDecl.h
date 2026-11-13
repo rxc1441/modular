@@ -25,12 +25,12 @@
 #include "Mojo/LITDialect/LITOps.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TinyPtrVector.h"
+#include <string>
 
 namespace M::KGEN::LIT {
+class ConformanceASTDecl;
 class DocString;
 class TypeScopeASTDecl;
-
-using DeclIRValue = SmartVariant<Operation *, CValue, std::nullopt_t>;
 
 struct UnresolvedWildcardImport {
   ImportPathAttr moduleName;
@@ -62,12 +62,14 @@ class ASTDecl {
 public:
   enum class Kind : uint8_t {
     Base,
+    IR,
     OtherOp,
     Var,
     Alias,
     Conformance,
     Extension,
     Def,
+    FnSignature,
     EnumCase,
     Import,
     TopLevelModule,
@@ -77,6 +79,7 @@ public:
     StructField,
     Trait,
     Witness,
+    ConformanceMember,
   };
 
   virtual ~ASTDecl();
@@ -99,18 +102,62 @@ public:
   SharedState &getShared() const { return shared; }
   MLIRContext *getContext() const { return shared.getContext(); }
 
-  CValue getIfIRValue() const { return dyn_cast<CValue>(irValue); }
+  /// Return tooling information for this declaration.
+  ASTType getToolingType();
+  StringRef getToolingKindName();
+  std::optional<StringRef> getName();
+  std::optional<StringRef> getDeprecationWarning();
 
-  /// If the IRValue is an Operation*, return it, otherwise return null.
-  /// This is used for things like Module, StructDecl, Func, or ParamDecl.
-  Operation *getIfOperation() const { return dyn_cast<Operation *>(irValue); }
-  void setIRValue(DeclIRValue value) { irValue = value; }
+  virtual CValue getIfIRValue() const { return {}; }
+
+  /// Returns this function argument's number, or -1 for a non-argument.
+  virtual ssize_t getArgNumber() const { return -1; }
+
+  /// Returns this parameter's number, or -1 for a non-parameter.
+  virtual ssize_t getParamNumber() const { return -1; }
+
+  /// Return true if this declaration represents a function argument.
+  bool isArgumentDecl() const;
+
+  /// Return true if this declaration represents a compile-time parameter
+  /// declaration on a function or struct.
+  bool isParameterDecl() const;
+
+  /// Return true if this parameter appears in the user-visible signature.
+  bool isUserParameterDecl() const;
+
+  /// Return true if this declaration represents a variable.
+  bool isVariableDecl() const;
+
+  /// Returns this argument's effective ABI convention, including any variadic
+  /// convention. Asserts if this is not an argument declaration.
+  ArgConvention getArgConvention() const;
+
+  /// Return the POG metadata for this argument or parameter declaration.
+  PogMetadataAttr getPogMetadata() const;
+
+  /// Return the variadic kind for this argument or parameter declaration.
+  VariadicKind getPogVariadicKind() const;
+
+  /// Return the default value for this argument or parameter, if present.
+  std::optional<TypedAttr> getPogDefault() const;
+
+  /// Returns whether this argument appears in the user-visible signature.  This
+  /// filters out implicitly declared error slots and result slots, but keeps
+  /// user-declared "out" argument slots.
+  bool isUserArgument() const;
+
+  /// Return the operation backing this decl, or null if it does not have one.
+  /// Callers that know the decl kind should downcast and use the typed
+  /// getOp() accessors instead.
+  virtual Operation *getIfOperation() const { return nullptr; }
 
   /// Return true if this decl is callable: a `FnOp`, or a witness for one.
   bool isCallableDecl() const;
 
-  /// Return the full signature of this callable decl.
-  FnTypeGeneratorType getDeclFullSignature() const;
+  /// Return the full signature of this callable decl. `contextualType` is the
+  /// type the decl is referenced through (e.g. the type of `x` in `x.foo`).
+  FnTypeGeneratorType getDeclFullSignature(ASTType contextualType = {}) const;
 
   /// Return true if this decl is a static method.
   bool isStaticMethodDecl() const;
@@ -135,14 +182,15 @@ public:
     return parentDecl;
   }
 
-  /// Get the nearest decl backed by one of the given operations. This can
-  /// return itself, a parent decl, or null if no such decl is found.
-  template <typename... OpTs>
-  ASTDecl *getNearestDeclOfType() {
-    ASTDecl *cur = this;
-    while (cur && !isa_and_nonnull<OpTs...>(cur->getIfOperation()))
-      cur = cur->getParentDecl();
-    return cur;
+  /// Get the nearest declaration of the given AST declaration class. This can
+  /// return itself, a parent declaration, or null if no matching declaration
+  /// is found.
+  template <typename DeclT>
+  DeclT *getNearestDeclOfType() {
+    for (ASTDecl *cur = this; cur; cur = cur->getParentDecl())
+      if (auto *decl = dyn_cast<DeclT>(cur))
+        return decl;
+    return nullptr;
   }
 
   /// Return the indentation of the introducer token or -1 if it wasn't on the
@@ -155,9 +203,14 @@ public:
   /// the colon.
   LexerCursor &getCursor() { return cursor; }
 
+  /// Return the position where this declaration's signature parsing begins.
+  LexerCursor getDeclStartCursor() const { return declStartCursor; }
+
   /// Set the parse cursor and matching end-cursor together. Used when a decl's
   /// source is materialized after the decl is created.
   void setParseCursor(const LexerCursor &cursor, const LexerCursor &endCursor) {
+    if (this->declStartCursor.isInvalid())
+      this->declStartCursor = cursor;
     this->cursor = cursor;
     this->endCursorState = endCursor.getState();
   }
@@ -168,18 +221,13 @@ public:
     return endCursorState == cursor.getState();
   }
 
+  /// Return the raw end-cursor position recorded by `setParseCursor`.
+  const char *getEndCursorState() const { return endCursorState; }
+
   /// Return the SymbolRefAttr for a declaration, including all scoping that may
   /// be needed, making it unique for every declaration.  This returns null for
   /// named values that do not have a declaration.
   SymbolRefAttr getSymbolRef() const;
-
-  /// Return the builder at the end of the region that the decl contains.
-  OpBuilder getDeclEndBuilder() {
-    Operation *op = getIfOperation();
-    assert(op && op->getNumRegions() == 1 &&
-           "can't get builder for this ASTDecl");
-    return OpBuilder::atBlockEnd(&op->getRegion(0).front());
-  }
 
   /// Add an unresolved wild card import into this scope.
   void addUnresolvedWildcardImport(UnresolvedWildcardImport unresolvedImport);
@@ -209,6 +257,13 @@ public:
 
   /// Return the parsed `DocString` for this decl if available.
   std::optional<DocString> getParsedDocString() const;
+
+  /// Return the docstring summary, or an empty string when absent.
+  std::string getDocumentationSummary() const;
+
+  /// Return the formatted docstring description, or an empty string when
+  /// absent.
+  std::string getDocumentationDescription() const;
 
   /// Given a decl for a struct or trait type, check if this type conforms
   /// to the specified trait type. Returns a 3-state result:
@@ -250,6 +305,9 @@ public:
 
   /// Whether this decl was loaded from bytecode.
   bool isLoadedFromBytecode() const { return loadedFromBytecode; }
+
+  /// Whether this decl has been erased from the module and retired.
+  bool isRetired() const { return retired; }
 
   //===--------------------------------------------------------------------===//
   // Name lookup
@@ -319,11 +377,6 @@ public:
   /// resolved.
   void takeDecls(ASTDecl &src);
 
-  /// Append the children decls of `src` into this scope (updating their
-  /// `parentDecl`), without replacing existing names already in this scope.
-  /// Used when promoting temporary pattern-binding scopes into a case scope.
-  void mergeDeclsFrom(ASTDecl &src);
-
   /// Anonymous origins, closure impl structs, and potentially other names are
   /// uniqued to avoid collisions. This returns an ID that is unique to this
   /// ASTDecl instance and help generate such names.
@@ -361,24 +414,18 @@ private:
   friend class DeclResolver;
   friend class ModuleLoader;
   friend class SharedState;
-  ASTDecl(SharedState &shared, DeclIRValue irValue, llvm::SMLoc loc,
-          ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
-          ssize_t indentation);
+  ASTDecl(SharedState &shared, llvm::SMLoc loc, ASTDecl *parentDecl,
+          LexerCursor cursor, LexerCursor endCursor, ssize_t indentation);
   ASTDecl(const ASTDecl &) = delete;
   ASTDecl &operator=(const ASTDecl &) = delete;
 
 protected:
-  ASTDecl(Kind declKind, SharedState &shared, DeclIRValue irValue,
-          llvm::SMLoc loc, ASTDecl *parentDecl, LexerCursor cursor,
-          LexerCursor endCursor, ssize_t indentation);
+  ASTDecl(Kind declKind, SharedState &shared, llvm::SMLoc loc,
+          ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
+          ssize_t indentation);
 
   /// The Mojo shared state this decl is associated with.
   SharedState &shared;
-
-private:
-  /// This is the IRValue or MLIR operation that this decl corresponds to if it
-  /// has one.
-  DeclIRValue irValue;
 
   /// This is the source location of the declaration, used for diagnostics and
   /// debug information.
@@ -390,6 +437,10 @@ private:
   /// This is the cursor that points to the next part of declaration to continue
   /// parsing as the declaration is progressively resolved.
   LexerCursor cursor;
+
+  /// Snapshot of `cursor` when first established: where this decl's signature
+  /// parsing begins.
+  LexerCursor declStartCursor;
 
   /// This is the lexer cursor state for the first token /after/ the
   /// declaration.  This is used to make sure that bits of a declaration are not
@@ -435,6 +486,11 @@ private:
   /// scope by `mangleParamName` even though its IR value isn't a
   /// `DeclInterface` op
   bool isExplicitParamScope : 1;
+
+  /// True once this decl has been erased from the module and moved to
+  /// retiredDeclList. Set by DeclResolver so a liveness check is O(1) instead
+  /// of scanning parsedDeclList.
+  bool retired : 1;
 
   /// The counter to allow the generation of unique IDs for this ASTDecl.
   unsigned counter = 0;
@@ -489,21 +545,120 @@ private:
   std::unique_ptr<llvm::SetVector<ConstraintAttr>> knownAssumptions;
 };
 
+/// An AST declaration backed by an MLIR operation through shared storage.
+///
+/// Function signatures keep their `FnOp` in `DefASTDecl` so function types can
+/// share their declaration-list base without pretending to have an operation.
+class OpASTDecl : public ASTDecl {
+public:
+  static bool classof(const ASTDecl *decl) {
+    switch (decl->getKind()) {
+    case Kind::OtherOp:
+    case Kind::Var:
+    case Kind::Alias:
+    case Kind::Conformance:
+    case Kind::Extension:
+    case Kind::EnumCase:
+    case Kind::Import:
+    case Kind::TopLevelModule:
+    case Kind::FileModule:
+    case Kind::Package:
+    case Kind::Struct:
+    case Kind::StructField:
+    case Kind::Trait:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  Operation *getIfOperation() const final { return operation; }
+  Operation &getOperation() const {
+    assert(operation && "OpASTDecl must have an operation");
+    return *operation;
+  }
+
+  /// Return the builder at the end of the operation's sole region.
+  OpBuilder getDeclEndBuilder() {
+    assert(getOperation().getNumRegions() == 1 &&
+           "can't get builder for this OpASTDecl");
+    return OpBuilder::atBlockEnd(&getOperation().getRegion(0).front());
+  }
+
+protected:
+  OpASTDecl(Kind kind, SharedState &shared, Operation &operation,
+            llvm::SMLoc loc, ASTDecl *parentDecl, LexerCursor cursor,
+            LexerCursor endCursor, ssize_t indentation);
+
+  void setOperation(Operation &newOperation) { operation = &newOperation; }
+
+private:
+  Operation *operation;
+};
+
+/// An AST declaration backed by a compile-time or runtime IR value.
+class IRASTDecl final : public ASTDecl {
+public:
+  static bool classof(const ASTDecl *decl) {
+    return decl->getKind() == Kind::IR;
+  }
+
+  CValue getIfIRValue() const override { return value; }
+
+  /// Returns this function argument's number, or -1 for a non-argument.
+  ssize_t getArgNumber() const override {
+    if (isParameter)
+      return -1;
+    return argOrParamNumber;
+  }
+
+  /// Returns this parameter's number, or -1 for a non-parameter.
+  ssize_t getParamNumber() const override {
+    if (!isParameter)
+      return -1;
+    return argOrParamNumber;
+  }
+
+  void setArgOrParamNumber(ssize_t argOrParamNumber, bool isParameter) {
+    this->argOrParamNumber = argOrParamNumber;
+    this->isParameter = isParameter;
+  }
+  StringAttr getCapturedName() const { return capturedName; }
+  void setCapturedName(StringAttr newCapturedName) {
+    assert(newCapturedName && "captured declarations require a name");
+    capturedName = newCapturedName;
+  }
+  void setValue(CValue newValue) { value = std::move(newValue); }
+
+private:
+  friend class M::BumpAllocator;
+  friend class DeclResolver;
+
+  IRASTDecl(SharedState &shared, CValue value, llvm::SMLoc loc,
+            ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
+            ssize_t indentation);
+
+  CValue value;
+  ssize_t argOrParamNumber;
+  bool isParameter;
+  StringAttr capturedName;
+};
+
 /// An AST declaration backed by an operation without dedicated declaration
 /// semantics. This is intended for the long tail of operations that are
 /// uncommonly used but are represented by an Operation.
-class OtherOpASTDecl final : public ASTDecl {
+class OtherOpASTDecl final : public OpASTDecl {
 public:
   static bool classof(const ASTDecl *decl) {
     return decl->getKind() == Kind::OtherOp;
   }
 
-  Operation *getOp() const { return getIfOperation(); }
+  Operation &getOp() const { return getOperation(); }
   ParamAssertOp getIfParamAssertOp() const {
-    return dyn_cast_if_present<ParamAssertOp>(getOp());
+    return dyn_cast<ParamAssertOp>(getOp());
   }
   UnboundRegionOp getIfUnboundRegionOp() const {
-    return dyn_cast_if_present<UnboundRegionOp>(getOp());
+    return dyn_cast<UnboundRegionOp>(getOp());
   }
   bool isParamAssert() const { return bool(getIfParamAssertOp()); }
   bool isUnboundRegion() const { return bool(getIfUnboundRegionOp()); }
@@ -512,24 +667,31 @@ private:
   friend class M::BumpAllocator;
   friend class DeclResolver;
 
-  OtherOpASTDecl(SharedState &shared, Operation *op, llvm::SMLoc loc,
+  OtherOpASTDecl(SharedState &shared, Operation &op, llvm::SMLoc loc,
                  ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
                  ssize_t indentation);
 };
 
 /// The AST representation of a variable declaration.
-class VarASTDecl final : public ASTDecl {
+class VarASTDecl final : public OpASTDecl {
 public:
   static bool classof(const ASTDecl *decl) {
     return decl->getKind() == Kind::Var;
   }
 
-  VarDeclOp getOp() const {
-    return dyn_cast_if_present<VarDeclOp>(getIfOperation());
-  }
+  VarDeclOp getOp() const { return cast<VarDeclOp>(getOperation()); }
+  ssize_t getArgNumber() const override { return argNumber; }
   bool isArgument() const {
-    VarDeclOp op = getOp();
-    return op && op.getKind() == VarDeclKind::Arg;
+    VarDeclKind kind = getOp().getKind();
+    return argNumber >= 0 || kind == VarDeclKind::Arg ||
+           kind == VarDeclKind::InitOutArg;
+  }
+  void setArgNumber(ssize_t newArgNumber) { argNumber = newArgNumber; }
+  CValue getIfIRValue() const override {
+    VarDeclKind kind = getOp().getKind();
+    if (kind == VarDeclKind::Arg || kind == VarDeclKind::InitOutArg)
+      return MLValue(getOp());
+    return {};
   }
 
 private:
@@ -539,10 +701,12 @@ private:
   VarASTDecl(SharedState &shared, VarDeclOp varOp, llvm::SMLoc loc,
              ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
              ssize_t indentation);
+
+  ssize_t argNumber;
 };
 
 /// Base class for top-level, file, and package module declarations.
-class ModuleASTDecl : public ASTDecl {
+class ModuleASTDecl : public OpASTDecl {
 public:
   static bool classof(const ASTDecl *decl) {
     return decl->getKind() >= Kind::TopLevelModule &&
@@ -554,12 +718,16 @@ public:
   LogicalResult resolveBody(Lexer &lexer) override;
   LogicalResult resolveSyntheticBody() override;
 
+  /// Return the module operation backing this decl. Subclasses shadow this
+  /// with a typed version.
+  Operation *getOp() const { return &getOperation(); }
+
   /// Return the absolute import path for this module, or null if it has no
   /// symbol.
   ImportPathAttr getAbsoluteModuleName() const;
 
 protected:
-  ModuleASTDecl(Kind kind, SharedState &shared, Operation *moduleOp,
+  ModuleASTDecl(Kind kind, SharedState &shared, Operation &moduleOp,
                 llvm::SMLoc loc, ASTDecl *parentDecl, LexerCursor cursor,
                 LexerCursor endCursor, ssize_t indentation);
 };
@@ -571,7 +739,7 @@ public:
     return decl->getKind() == Kind::TopLevelModule;
   }
 
-  ModuleOp getOp() const { return cast<ModuleOp>(getIfOperation()); }
+  ModuleOp getOp() const { return cast<ModuleOp>(getOperation()); }
 
 private:
   friend class M::BumpAllocator;
@@ -589,7 +757,7 @@ public:
     return decl->getKind() == Kind::FileModule;
   }
 
-  FileModuleOp getOp() const { return cast<FileModuleOp>(getIfOperation()); }
+  FileModuleOp getOp() const { return cast<FileModuleOp>(getOperation()); }
   LogicalResult resolveBody(Lexer &lexer) override;
 
 private:
@@ -608,9 +776,9 @@ public:
     return decl->getKind() == Kind::Package;
   }
 
-  PackageOp getOp() const { return cast<PackageOp>(getIfOperation()); }
+  PackageOp getOp() const { return cast<PackageOp>(getOperation()); }
   /// Resolve and return the package's __init__ module, if present.
-  FailureOr<ASTDecl *> resolveInitModule(llvm::SMLoc loc);
+  FailureOr<ModuleASTDecl *> resolveInitModule(llvm::SMLoc loc);
   LogicalResult resolveBody(Lexer &lexer) override;
   LogicalResult resolveSyntheticBody() override;
 
@@ -625,16 +793,63 @@ private:
                  ssize_t indentation);
 };
 
+/// Base class for declarations that own a function signature: this is
+/// DefASTNode and FunctionTypeASTNode.
+class FnSignatureASTDecl : public ASTDecl {
+public:
+  static bool classof(const ASTDecl *decl) {
+    return decl->getKind() == Kind::Def || decl->getKind() == Kind::FnSignature;
+  }
+
+  virtual FnTypeGeneratorType getSignature() const = 0;
+
+  ArrayRef<ASTDecl *> getParamDecls() const { return paramDecls; }
+  ArrayRef<ASTDecl *> getArgDecls() const { return argDecls; }
+
+  /// Return the source-visible parameter declarations in signature order.
+  SmallVector<ASTDecl *> getUserParamDecls() const;
+
+  /// Return a list of user-declared argument declarations that we'd want to
+  /// show in document generation, for example.  This filters out implicitly
+  /// declared error slots and result slots, but keeps user-declared "out"
+  /// argument slots.
+  SmallVector<ASTDecl *> getUserArgDecls() const;
+
+protected:
+  FnSignatureASTDecl(Kind kind, SharedState &shared, llvm::SMLoc loc,
+                     ASTDecl *parentDecl, LexerCursor cursor,
+                     LexerCursor endCursor, ssize_t indentation);
+
+  /// Copies parameter declarations into persistent AST storage.
+  void setParamDecls(ArrayRef<ASTDecl *> decls);
+
+  /// Copies argument declarations into persistent AST storage.
+  void setArgDecls(ArrayRef<ASTDecl *> decls);
+
+private:
+  ArrayRef<ASTDecl *> paramDecls;
+  ArrayRef<ASTDecl *> argDecls;
+};
+
 /// The AST representation of a function declaration.
-class DefASTDecl final : public ASTDecl {
+class DefASTDecl final : public FnSignatureASTDecl {
 public:
   static bool classof(const ASTDecl *decl) {
     return decl->getKind() == Kind::Def;
   }
 
-  /// Return the function operation, or null after a nested function has been
-  /// replaced by its captured function value during closure lowering.
-  FnOp getOp() const { return dyn_cast_if_present<FnOp>(getIfOperation()); }
+  FnOp getOp() const {
+    assert(operation && "DefASTDecl must have an operation");
+    return operation;
+  }
+  void setOp(FnOp op) { operation = op; }
+  Operation *getIfOperation() const override {
+    return operation ? const_cast<FnOp &>(operation).getOperation() : nullptr;
+  }
+
+  FnTypeGeneratorType getSignature() const override {
+    return getOp().getFuncTypeGenerator();
+  }
 
   LogicalResult resolveSignature(Lexer &lexer) override;
   LogicalResult resolveSyntheticSignature() override;
@@ -644,17 +859,49 @@ public:
   /// If this is a method of a struct, trait, or extension, return its parent.
   TypeScopeASTDecl *tryGetMethodParentDecl() const;
 
+  /// Create unlisted declarations for the parameters and arguments represented
+  /// only by this function's IR signature.
+  void createIRSignatureDecls(DeclResolver &resolver);
+
 private:
   friend class M::BumpAllocator;
   friend class DeclResolver;
+  friend class ClosureEmitter;
 
   DefASTDecl(SharedState &shared, FnOp fnOp, llvm::SMLoc loc,
              ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
              ssize_t indentation);
+
+  FnOp operation;
+};
+
+/// The AST representation of an anonymous function type.
+class FunctionTypeASTDecl final : public FnSignatureASTDecl {
+public:
+  static bool classof(const ASTDecl *decl) {
+    return decl->getKind() == Kind::FnSignature;
+  }
+
+  FnTypeGeneratorType getSignature() const override { return signature; }
+
+  /// Stores the completed signature and copies its declarations into
+  /// persistent AST storage.
+  void setSignature(FnTypeGeneratorType signature, ArrayRef<ASTDecl *> params,
+                    ArrayRef<ASTDecl *> args);
+
+private:
+  friend class M::BumpAllocator;
+  friend class DeclResolver;
+
+  FunctionTypeASTDecl(SharedState &shared, llvm::SMLoc loc, ASTDecl *parentDecl,
+                      LexerCursor cursor, LexerCursor endCursor,
+                      ssize_t indentation);
+
+  FnTypeGeneratorType signature;
 };
 
 /// An AST declaration that provides a `Self` type to its members.
-class TypeScopeASTDecl : public ASTDecl {
+class TypeScopeASTDecl : public OpASTDecl {
 public:
   static bool classof(const ASTDecl *decl) {
     return decl->getKind() == Kind::Extension ||
@@ -676,9 +923,10 @@ public:
   /// inherits from it.
   DenseMap<TraitSymbolAttr, std::pair<TraitSymbolAttr, SMLoc>> *
   getTraitConformanceLineage(bool createIfMissing = false);
+  LogicalResult resolveSyntheticBody() override { return success(); }
 
 protected:
-  TypeScopeASTDecl(Kind kind, SharedState &shared, Operation *op,
+  TypeScopeASTDecl(Kind kind, SharedState &shared, Operation &op,
                    llvm::SMLoc loc, ASTDecl *parentDecl, LexerCursor cursor,
                    LexerCursor endCursor, ssize_t indentation);
 
@@ -698,7 +946,7 @@ public:
   }
 
 protected:
-  TypeASTDecl(Kind kind, SharedState &shared, Operation *op, llvm::SMLoc loc,
+  TypeASTDecl(Kind kind, SharedState &shared, Operation &op, llvm::SMLoc loc,
               ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
               ssize_t indentation);
 };
@@ -711,7 +959,7 @@ public:
   }
 
   ExtensionDeclOp getOp() const {
-    return cast<ExtensionDeclOp>(getIfOperation());
+    return cast<ExtensionDeclOp>(getOperation());
   }
   LogicalResult resolveSignature(Lexer &lexer) override;
   LogicalResult resolveBody(Lexer &lexer) override;
@@ -732,20 +980,39 @@ public:
     return decl->getKind() == Kind::Struct;
   }
 
-  StructDeclOp getOp() const { return cast<StructDeclOp>(getIfOperation()); }
+  StructDeclOp getOp() const { return cast<StructDeclOp>(getOperation()); }
   LogicalResult resolveSignature(Lexer &lexer) override;
   LogicalResult resolveBody(Lexer &lexer) override;
 
-  /// Compute the `Self` type represented by a struct declaration operation.
-  static Type computeSelfType(StructDeclOp structOp);
+  /// Compute the `Self` type represented by this struct declaration.
+  Type computeSelfType() const;
+
+  /// Return this struct's parameter declarations in signature order.
+  ArrayRef<ASTDecl *> getParamDecls() const { return paramDecls; }
+
+  /// Return the source-visible parameter declarations in signature order.
+  SmallVector<ASTDecl *> getUserParamDecls() const;
+
+  /// Return the parameter declaration with the given internal name, if any.
+  ASTDecl *getParamByName(StringAttr name) const;
+
+  /// Return this struct's conformance to `traitSymbol`, or null when it
+  /// declares none.
+  ConformanceASTDecl *lookupConformance(TraitSymbolAttr traitSymbol) const;
 
 private:
   friend class M::BumpAllocator;
   friend class DeclResolver;
+  friend class SharedState;
+
+  /// Copies parameter declarations into persistent AST storage.
+  void setParamDecls(ArrayRef<ASTDecl *> decls);
 
   StructASTDecl(SharedState &shared, StructDeclOp structOp, llvm::SMLoc loc,
                 ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
                 ssize_t indentation);
+
+  ArrayRef<ASTDecl *> paramDecls;
 };
 
 /// The AST representation of a trait declaration.
@@ -755,7 +1022,7 @@ public:
     return decl->getKind() == Kind::Trait;
   }
 
-  TraitDeclOp getOp() const { return cast<TraitDeclOp>(getIfOperation()); }
+  TraitDeclOp getOp() const { return cast<TraitDeclOp>(getOperation()); }
   LogicalResult resolveSignature(Lexer &lexer) override;
   LogicalResult resolveBody(Lexer &lexer) override;
 
@@ -772,17 +1039,24 @@ private:
 };
 
 /// An AST declaration backed by an alias declaration operation.
-class AliasASTDecl final : public ASTDecl {
+class AliasASTDecl final : public OpASTDecl {
 public:
   static bool classof(const ASTDecl *decl) {
     return decl->getKind() == Kind::Alias;
   }
 
   /// Return the alias operation represented by this declaration.
-  AliasDeclOp getOp() const { return cast<AliasDeclOp>(getIfOperation()); }
+  AliasDeclOp getOp() const { return cast<AliasDeclOp>(getOperation()); }
+  void setOp(AliasDeclOp op) { setOperation(*op.getOperation()); }
+  std::string getToolingValue();
+
+  /// Return the source-visible parameter declarations in signature order.
+  SmallVector<ASTDecl *> getUserParamDecls() const;
+
   LogicalResult resolveSignature(Lexer &lexer) override;
   LogicalResult resolveSyntheticSignature() override;
   LogicalResult resolveBody(Lexer &lexer) override;
+  LogicalResult resolveSyntheticBody() override { return success(); }
 
 private:
   friend class M::BumpAllocator;
@@ -794,16 +1068,23 @@ private:
 };
 
 /// The AST representation of a trait conformance declaration.
-class ConformanceASTDecl final : public ASTDecl {
+class ConformanceASTDecl final : public OpASTDecl {
 public:
   static bool classof(const ASTDecl *decl) {
     return decl->getKind() == Kind::Conformance;
   }
 
-  ConformanceOp getOp() const { return cast<ConformanceOp>(getIfOperation()); }
+  ConformanceOp getOp() const { return cast<ConformanceOp>(getOperation()); }
   StructASTDecl &getStructDecl() const;
+  TraitASTDecl &getTraitDecl() const;
   LogicalResult resolveBody(Lexer &lexer) override;
   LogicalResult resolveSyntheticBody() override;
+
+  /// Extensions that may provide witnesses, found when the conformance is body
+  /// resolved.
+  ArrayRef<ASTDecl *> getRelevantExtensions() const {
+    return relevantExtensions;
+  }
 
 private:
   friend class M::BumpAllocator;
@@ -811,13 +1092,15 @@ private:
 
   LogicalResult resolveConformance();
 
+  SmallVector<ASTDecl *, 2> relevantExtensions;
+
   ConformanceASTDecl(SharedState &shared, ConformanceOp conformanceOp,
                      llvm::SMLoc loc, ASTDecl *parentDecl, LexerCursor cursor,
                      LexerCursor endCursor, ssize_t indentation);
 };
 
 /// The AST representation of an import declaration.
-class ImportASTDecl final : public ASTDecl {
+class ImportASTDecl final : public OpASTDecl {
 public:
   static bool classof(const ASTDecl *decl) {
     return decl->getKind() == Kind::Import;
@@ -829,13 +1112,9 @@ public:
   UnresolvedImportOp getIfUnresolvedOp() const {
     return dyn_cast_if_present<UnresolvedImportOp>(getIfOperation());
   }
-  UnresolvedWildcardImportOp getIfWildcardOp() const {
-    return dyn_cast_if_present<UnresolvedWildcardImportOp>(getIfOperation());
-  }
   bool isResolved() const { return bool(getIfResolvedOp()); }
   bool isUnresolved() const { return bool(getIfUnresolvedOp()); }
-  bool isWildcard() const { return bool(getIfWildcardOp()); }
-  void setResolvedOp(ImportOp op) { setIRValue(op.getOperation()); }
+  void setResolvedOp(ImportOp op) { setOperation(*op.getOperation()); }
 
   LogicalResult resolveSignature(Lexer &lexer) override;
   LogicalResult resolveSignature(bool resolveTarget);
@@ -847,19 +1126,19 @@ private:
   friend class M::BumpAllocator;
   friend class DeclResolver;
 
-  ImportASTDecl(SharedState &shared, Operation *importOp, llvm::SMLoc loc,
+  ImportASTDecl(SharedState &shared, Operation &importOp, llvm::SMLoc loc,
                 ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
                 ssize_t indentation);
 };
 
 /// The AST representation of an enum case declaration.
-class EnumCaseASTDecl final : public ASTDecl {
+class EnumCaseASTDecl final : public OpASTDecl {
 public:
   static bool classof(const ASTDecl *decl) {
     return decl->getKind() == Kind::EnumCase;
   }
 
-  EnumCaseOp getOp() const { return cast<EnumCaseOp>(getIfOperation()); }
+  EnumCaseOp getOp() const { return cast<EnumCaseOp>(getOperation()); }
   StructASTDecl &getEnumDecl() const {
     return cast<StructASTDecl>(*getParentDecl());
   }
@@ -867,6 +1146,7 @@ public:
   resolveAndCheckRedefinition(EnumCaseASTDecl *previousDefinition);
   LogicalResult resolveSignature(Lexer &lexer) override;
   LogicalResult resolveBody(Lexer &lexer) override;
+  LogicalResult resolveSyntheticBody() override { return success(); }
 
 private:
   friend class M::BumpAllocator;
@@ -878,18 +1158,19 @@ private:
 };
 
 /// The AST representation of a stored struct field declaration.
-class StructFieldASTDecl final : public ASTDecl {
+class StructFieldASTDecl final : public OpASTDecl {
 public:
   static bool classof(const ASTDecl *decl) {
     return decl->getKind() == Kind::StructField;
   }
 
-  StructFieldOp getOp() const { return cast<StructFieldOp>(getIfOperation()); }
+  StructFieldOp getOp() const { return cast<StructFieldOp>(getOperation()); }
   StructASTDecl &getStructDecl() const {
     return cast<StructASTDecl>(*getParentDecl());
   }
   LogicalResult resolveSignature(Lexer &lexer) override;
   LogicalResult resolveBody(Lexer &lexer) override;
+  LogicalResult resolveSyntheticBody() override { return success(); }
 
 private:
   friend class M::BumpAllocator;
@@ -944,6 +1225,41 @@ private:
                  TraitSymbolAttr traitSymbol, llvm::SMLoc loc,
                  ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
                  ssize_t indentation);
+};
+
+/// One witness of a conformance declaration.
+class ConformanceWitnessASTDecl final : public ASTDecl {
+public:
+  static bool classof(const ASTDecl *decl) {
+    return decl->getKind() == Kind::ConformanceMember;
+  }
+
+  ConformanceASTDecl &getConformanceDecl() const {
+    return cast<ConformanceASTDecl>(*getParentDecl());
+  }
+  /// The trait requirement this witness satisfies.
+  ASTDecl &getTraitMember() const { return traitMember; }
+  /// The name of the `WitnessOp` this member installs: the mangled symbol of
+  /// a method requirement, the declared name of an alias requirement.
+  StringAttr getWitnessName() const { return witnessName; }
+  /// The installed `WitnessOp`, null until the requirement is checked.
+  WitnessOp getWitness() const { return witness; }
+  void setWitness(WitnessOp op) { witness = op; }
+
+  LogicalResult resolveSyntheticSignature() override { return success(); }
+  LogicalResult resolveSyntheticBody() override;
+
+private:
+  friend class M::BumpAllocator;
+  friend class DeclResolver;
+
+  ConformanceWitnessASTDecl(SharedState &shared, ASTDecl &traitMember,
+                            StringAttr witnessName,
+                            ConformanceASTDecl &conformanceDecl);
+
+  ASTDecl &traitMember;
+  StringAttr witnessName;
+  WitnessOp witness;
 };
 
 } // namespace M::KGEN::LIT

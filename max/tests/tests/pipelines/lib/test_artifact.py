@@ -15,25 +15,58 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import huggingface_hub
 import pytest
 from max import _core
-from max.pipelines.lib.artifact import (
+from max._artifact import (
+    ArtifactComponent,
     ArtifactError,
     ArtifactFile,
     ArtifactType,
     HuggingFaceRef,
-    ModelArtifact,
-    deserialize,
-    serialize,
 )
-from max.pipelines.lib.artifact.codec import encode
-from max.pipelines.lib.artifact.metadata import ARTIFACT_VERSION
-from max.pipelines.lib.artifact.types import sha256_file
+from max._artifact.batch_processor import BatchProcessorDims
+from max._artifact.codec import encode, prefix_files
+from max._artifact.engine_config import (
+    EngineConfig,
+    EngineSamplingConfig,
+    EngineSpeculativeConfig,
+)
+from max._artifact.format_spec import FormatSpec
+from max._artifact.kv_cache import (
+    KVCacheLayout,
+    KVPoolLeaf,
+    MHAKVCache,
+    MLAKVCache,
+    MSAKVCache,
+    RecurrentStateCache,
+    StateRegion,
+)
+from max._artifact.metadata import ARTIFACT_VERSION
+from max._artifact.model_artifact import ModelArtifact
+from max._artifact.pipeline_modules import PipelineModules
+from max._artifact.sampling_defaults import SamplingDefaults
+from max._artifact.serialization import deserialize, serialize
+from max._artifact.tokenizer import Tokenizer
+from max._artifact.value_types import sha256_file
+from max._artifact.vision import VisionMetadata
+from max.driver import DeviceSpec
+from max.dtype import DType
+from max.pipelines.lib import (
+    CheckpointRole,
+    Ignore,
+    WeightEntry,
+    WeightNaming,
+    WeightRenaming,
+    WeightTransform,
+)
 from typing_extensions import Self
 
 MODEL_REVISION = "a" * 40
@@ -98,26 +131,33 @@ class FailingComponent(FakeComponent):
         raise RuntimeError("boom")
 
 
+# The serializer tests write to a slot of their own, so they don't depend on
+# which of ModelArtifact's slots have a concrete component type.
 @dataclass(frozen=True)
 class FakeArtifact(ModelArtifact):
-    model: FakeComponent | None = None
-    tokenizer: FakeComponent | None = None
+    scratch: FakeComponent | None = None
+    extra: FakeComponent | None = None
 
 
 @dataclass(frozen=True)
 class FailingArtifact(ModelArtifact):
-    model: FailingComponent | None = None
+    scratch: FailingComponent | None = None
 
 
 @dataclass(frozen=True)
 class AmbiguousArtifact(ModelArtifact):
-    model: FakeComponent | FailingComponent | None = None
+    scratch: FakeComponent | FailingComponent | None = None
+
+
+@dataclass(frozen=True)
+class ProtocolArtifact(ModelArtifact):
+    scratch: ArtifactComponent | None = None
 
 
 def _artifact(**components: FakeComponent) -> FakeArtifact:
     return FakeArtifact(
-        model=components.get("model"),
-        tokenizer=components.get("tokenizer"),
+        scratch=components.get("scratch"),
+        extra=components.get("extra"),
     )
 
 
@@ -135,9 +175,7 @@ def test_round_trip(tmp_path: Path) -> None:
     )
     tokenizer = FakeComponent({"files": TOKENIZER_REF})
 
-    dest = serialize(
-        _artifact(model=model, tokenizer=tokenizer), tmp_path / "a"
-    )
+    dest = serialize(_artifact(scratch=model, extra=tokenizer), tmp_path / "a")
     assert dest == tmp_path / "a.m"
     assert (dest / "model.mef").read_bytes() == b"\x00mef"
     assert (dest / "graph/graph.rmo.mlir").read_text() == "module {}"
@@ -156,11 +194,15 @@ def test_round_trip(tmp_path: Path) -> None:
 
     loaded = deserialize(dest, FakeArtifact)
     assert isinstance(loaded, FakeArtifact)
-    assert loaded.model_sources() == (DRAFT_REF, MODEL_REF, TOKENIZER_REF)
-    assert loaded.tokenizer == tokenizer
+    assert loaded.model_sources() == (
+        DRAFT_REF,
+        MODEL_REF,
+        TOKENIZER_REF,
+    )
+    assert loaded.extra == tokenizer
     assert loaded.format_spec is None
-    assert isinstance(loaded.model, FakeComponent)
-    value = loaded.model.value
+    assert isinstance(loaded.scratch, FakeComponent)
+    value = loaded.scratch.value
     assert value["engine_model"] == ArtifactFile(
         "model.mef", dest / "model.mef"
     )
@@ -179,7 +221,7 @@ def test_round_trip(tmp_path: Path) -> None:
 
 def test_metadata(tmp_path: Path) -> None:
     dest = serialize(
-        _artifact(model=FakeComponent({"f": ArtifactFile("x.txt", "x")})),
+        _artifact(scratch=FakeComponent({"f": ArtifactFile("x.txt", "x")})),
         tmp_path / "a.m",
     )
     assert dest == tmp_path / "a.m"
@@ -192,7 +234,26 @@ def test_metadata(tmp_path: Path) -> None:
         "x.txt": sha256_file(dest / "x.txt"),
     }
     sections = json.loads((dest / "artifact.json").read_text())
-    assert sections == {"model": {"f": {"$file": "x.txt"}}}
+    assert sections == {"scratch": {"f": {"$file": "x.txt"}}}
+
+
+def test_weight_naming_round_trip(tmp_path: Path) -> None:
+    target = WeightEntry(
+        CheckpointRole.TARGET,
+        WeightTransform(
+            [
+                Ignore(r"_scale$", reason="unused"),
+                WeightRenaming(r"^model\.", ""),
+            ]
+        ),
+    )
+    naming = WeightNaming(
+        {"spec_decoder": [target.with_prefix("target.")], "vision": [target]}
+    )
+    dest = serialize(ModelArtifact(weight_loader=naming), tmp_path / "a")
+    sections = json.loads((dest / "artifact.json").read_text())
+    assert sections == {"weight_loader": naming.__serialize__()}
+    assert deserialize(dest).weight_loader == naming
 
 
 def test_existing_destination_rejected(tmp_path: Path) -> None:
@@ -205,11 +266,11 @@ def test_failed_export_leaves_nothing(tmp_path: Path) -> None:
     ok = FakeComponent({"f": ArtifactFile("x.txt", "x")})
     bad = FakeComponent({"f": ArtifactFile("x.txt", Path("/nonexistent"))})
     with pytest.raises(ArtifactError):
-        serialize(_artifact(model=ok, tokenizer=bad), tmp_path / "a")
-    with pytest.raises(FileNotFoundError):
-        serialize(_artifact(model=bad), tmp_path / "a")
+        serialize(_artifact(scratch=ok, extra=bad), tmp_path / "a")
+    with pytest.raises(ArtifactError, match="does not exist"):
+        serialize(_artifact(scratch=bad), tmp_path / "a")
     with pytest.raises(RuntimeError):
-        serialize(_artifact(model=FailingComponent()), tmp_path / "a")
+        serialize(_artifact(scratch=FailingComponent()), tmp_path / "a")
     assert list(tmp_path.iterdir()) == []
 
 
@@ -217,7 +278,8 @@ def test_identical_files_deduplicated(tmp_path: Path) -> None:
     f = ArtifactFile("x.txt", "x")
     dest = serialize(
         _artifact(
-            model=FakeComponent({"f": f}), tokenizer=FakeComponent({"f": f})
+            scratch=FakeComponent({"f": f}),
+            extra=FakeComponent({"f": f}),
         ),
         tmp_path / "a",
     )
@@ -237,7 +299,7 @@ def test_corrupt_artifact_rejected(
     tmp_path: Path, corrupt: Callable[[Path], object]
 ) -> None:
     dest = serialize(
-        _artifact(model=FakeComponent({"f": ArtifactFile("x.txt", "x")})),
+        _artifact(scratch=FakeComponent({"f": ArtifactFile("x.txt", "x")})),
         tmp_path / "a",
     )
     corrupt(dest)
@@ -255,25 +317,30 @@ def test_requires_m_suffix(tmp_path: Path) -> None:
 
 
 def test_missing_component_type(tmp_path: Path) -> None:
-    dest = serialize(_artifact(model=FakeComponent()), tmp_path / "a")
+    dest = serialize(_artifact(scratch=FakeComponent()), tmp_path / "a")
     with pytest.raises(ArtifactError, match="no concrete component type"):
-        deserialize(dest)
+        deserialize(dest, ProtocolArtifact)
 
 
 def test_component_deserialize_error_wrapped(tmp_path: Path) -> None:
-    dest = serialize(_artifact(model=FakeComponent()), tmp_path / "a")
+    dest = serialize(_artifact(scratch=FakeComponent()), tmp_path / "a")
     with pytest.raises(ArtifactError, match="re-export"):
         deserialize(dest, FailingArtifact)
 
 
-def test_unknown_slot_rejected(tmp_path: Path) -> None:
-    dest = serialize(_artifact(), tmp_path / "a")
-    # Rewrite artifact.json and its checksum so only the slot check can fail.
-    (dest / "artifact.json").write_text(json.dumps({"bogus": {}}))
+def _rewrite_sections(dest: Path, sections: Mapping[str, Any]) -> None:
+    """Rewrites artifact.json and its checksum, so only what reads the
+    sections can fail."""
+    (dest / "artifact.json").write_text(json.dumps(sections))
     metadata_path = dest / "metadata.json"
     metadata = json.loads(metadata_path.read_text())
     metadata["files"]["artifact.json"] = sha256_file(dest / "artifact.json")
     metadata_path.write_text(json.dumps(metadata))
+
+
+def test_unknown_slot_rejected(tmp_path: Path) -> None:
+    dest = serialize(_artifact(), tmp_path / "a")
+    _rewrite_sections(dest, {"bogus": {}})
     with pytest.raises(ArtifactError, match="unknown component 'bogus'"):
         deserialize(dest, FakeArtifact)
 
@@ -293,7 +360,7 @@ def test_invalid_values_rejected(
     tmp_path: Path, value: Mapping[str, ArtifactType], match: str
 ) -> None:
     with pytest.raises(ArtifactError, match=match):
-        serialize(_artifact(model=FakeComponent(value)), tmp_path / "a")
+        serialize(_artifact(scratch=FakeComponent(value)), tmp_path / "a")
 
 
 @pytest.mark.parametrize(
@@ -337,16 +404,16 @@ def test_uncached_hf_repo_warns(
     tmp_path: Path, ref: HuggingFaceRef, caplog: pytest.LogCaptureFixture
 ) -> None:
     model = FakeComponent({"ref": ref})
-    dest = serialize(_artifact(model=model), tmp_path / "a")
+    dest = serialize(_artifact(scratch=model), tmp_path / "a")
     with caplog.at_level("WARNING", logger="max.pipelines"):
-        assert deserialize(dest, FakeArtifact).model == model
+        assert deserialize(dest, FakeArtifact).scratch == model
     assert f"{ref.repo_id}@{ref.revision} is not in the local" in caplog.text
 
 
 def test_missing_path_in_cached_snapshot_rejected(tmp_path: Path) -> None:
     ref = HuggingFaceRef("org/model", MODEL_REVISION, "missing.json")
     dest = serialize(
-        _artifact(model=FakeComponent({"ref": ref})), tmp_path / "a"
+        _artifact(scratch=FakeComponent({"ref": ref})), tmp_path / "a"
     )
     with pytest.raises(ArtifactError, match=r"missing\.json from org/model"):
         deserialize(dest, FakeArtifact)
@@ -358,7 +425,7 @@ def test_local_repo_source(tmp_path: Path) -> None:
     (repo / "config.json").write_text("{}")
     ref = HuggingFaceRef(str(repo), "main", "config.json")
     dest = serialize(
-        _artifact(model=FakeComponent({"ref": ref})), tmp_path / "a"
+        _artifact(scratch=FakeComponent({"ref": ref})), tmp_path / "a"
     )
     assert deserialize(dest, FakeArtifact).model_sources() == (ref,)
 
@@ -376,7 +443,7 @@ def test_same_bytes_in_different_forms_deduplicated(tmp_path: Path) -> None:
             "other_path": ArtifactFile("x.txt", src / "b.txt"),
         }
     )
-    dest = serialize(_artifact(model=model), tmp_path / "a")
+    dest = serialize(_artifact(scratch=model), tmp_path / "a")
     assert (dest / "x.txt").read_text() == "x"
 
 
@@ -389,7 +456,7 @@ def test_different_bytes_rejected(tmp_path: Path) -> None:
             {"a": ArtifactFile("x.txt", "x"), "b": ArtifactFile("x.txt", other)}
         )
         with pytest.raises(ArtifactError, match="different content"):
-            serialize(_artifact(model=model), tmp_path / "a")
+            serialize(_artifact(scratch=model), tmp_path / "a")
 
 
 @pytest.mark.parametrize(
@@ -407,23 +474,420 @@ def test_colliding_names_rejected(
     model = FakeComponent({"a": ArtifactFile(first, "a")})
     tokenizer = FakeComponent({"b": ArtifactFile(second, "b")})
     with pytest.raises(ArtifactError, match=match):
-        serialize(_artifact(model=model, tokenizer=tokenizer), tmp_path / "a")
+        serialize(_artifact(scratch=model, extra=tokenizer), tmp_path / "a")
     assert list(tmp_path.iterdir()) == []
 
 
 def test_component_types() -> None:
     # Resolving the real ModelArtifact guards against slot annotations that
     # can't be loaded.
-    assert ModelArtifact.component_types() == dict.fromkeys(
-        ModelArtifact.component_slots()
-    )
+    assert ModelArtifact.component_types() == {
+        **dict.fromkeys(ModelArtifact.component_slots()),
+        "model": PipelineModules,
+        "format_spec": FormatSpec,
+        "tokenizer": Tokenizer,
+        "batch_processor": BatchProcessorDims,
+        "engine_config": EngineConfig,
+        "kv_cache": KVCacheLayout,
+        "weight_loader": WeightNaming,
+        "vision": VisionMetadata,
+        "sampling_defaults": SamplingDefaults,
+    }
     assert FakeArtifact.component_types() == {
         **dict.fromkeys(ModelArtifact.component_slots()),
-        "model": FakeComponent,
-        "tokenizer": FakeComponent,
+        "model": PipelineModules,
+        "format_spec": FormatSpec,
+        "tokenizer": Tokenizer,
+        "batch_processor": BatchProcessorDims,
+        "engine_config": EngineConfig,
+        "kv_cache": KVCacheLayout,
+        "weight_loader": WeightNaming,
+        "vision": VisionMetadata,
+        "sampling_defaults": SamplingDefaults,
+        "scratch": FakeComponent,
+        "extra": FakeComponent,
     }
 
 
 def test_ambiguous_slot_rejected() -> None:
     with pytest.raises(ArtifactError, match="exactly one class"):
         AmbiguousArtifact.component_types()
+
+
+def test_from_components_checks_slot_types() -> None:
+    with pytest.raises(ArtifactError, match="expects PipelineModules"):
+        ModelArtifact.from_components({"model": FakeComponent()})
+    with pytest.raises(ArtifactError, match="no slot 'bogus'"):
+        ModelArtifact.from_components({"bogus": FakeComponent()})
+    artifact = FakeArtifact.from_components({"extra": FakeComponent()})
+    assert artifact.extra == FakeComponent()
+
+
+def test_artifact_dir_respects_umask(tmp_path: Path) -> None:
+    previous = os.umask(0o022)
+    try:
+        dest = serialize(_artifact(), tmp_path / "a")
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o755
+
+
+def test_prefix_files_moves_every_file() -> None:
+    value: ArtifactType = {
+        "mef": ArtifactFile("model.mef", b"mef"),
+        "nested": [{"graph": ArtifactFile("graph.mlir", "graph")}, 1],
+    }
+    assert prefix_files(value, "decoder") == {
+        "mef": ArtifactFile("decoder/model.mef", b"mef"),
+        "nested": [{"graph": ArtifactFile("decoder/graph.mlir", "graph")}, 1],
+    }
+
+
+def test_batch_processor_dims_round_trip(tmp_path: Path) -> None:
+    dims = BatchProcessorDims(
+        {"total_seq_len": 8192, "replica_0_batch_size": 64}
+    )
+    dest = serialize(ModelArtifact(batch_processor=dims), tmp_path / "a")
+    sections = json.loads((dest / "artifact.json").read_text())
+    assert sections["batch_processor"] == {
+        "dims": {"replica_0_batch_size": 64, "total_seq_len": 8192}
+    }
+    assert deserialize(dest).batch_processor == dims
+
+
+@pytest.mark.parametrize("size", [0, -1, True, 1.5, "8"])
+def test_batch_processor_dims_must_be_positive_integers(
+    size: ArtifactType,
+) -> None:
+    with pytest.raises(ArtifactError, match="total_seq_len"):
+        BatchProcessorDims.__deserialize__({"dims": {"total_seq_len": size}})
+
+
+ENGINE_CONFIG = EngineConfig(
+    max_batch_size=16,
+    max_length=4096,
+    max_batch_input_tokens=8192,
+    max_batch_total_tokens=None,
+    devices=(DeviceSpec.accelerator(0), DeviceSpec.accelerator(1)),
+    data_parallel_degree=1,
+    ep_size=1,
+    sampling=EngineSamplingConfig(
+        needs_bitmask_constraints=True,
+        enable_variable_logits=False,
+        enable_penalties=False,
+    ),
+    speculative=EngineSpeculativeConfig(
+        speculative_method="mtp",
+        num_speculative_tokens=3,
+        draft_proposal="argmax",
+        reasoning_parser="gemma4",
+    ),
+)
+
+
+def test_engine_config_round_trip(tmp_path: Path) -> None:
+    dest = serialize(ModelArtifact(engine_config=ENGINE_CONFIG), tmp_path / "a")
+    # The layout the engine reads.
+    assert json.loads((dest / "artifact.json").read_text()) == {
+        "engine_config": {
+            "max_batch_size": 16,
+            "max_length": 4096,
+            "max_batch_input_tokens": 8192,
+            "max_batch_total_tokens": None,
+            "devices": [{"type": "gpu", "id": 0}, {"type": "gpu", "id": 1}],
+            "data_parallel_degree": 1,
+            "ep_size": 1,
+            "sampling": {
+                "needs_bitmask_constraints": True,
+                "enable_variable_logits": False,
+                "enable_penalties": False,
+            },
+            "speculative": {
+                "speculative_method": "mtp",
+                "num_speculative_tokens": 3,
+                "draft_proposal": "argmax",
+                "reasoning_parser": "gemma4",
+            },
+        }
+    }
+    assert deserialize(dest).engine_config == ENGINE_CONFIG
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda section: section.update(bogus=1),
+        lambda section: section.pop("ep_size"),
+        lambda section: section["sampling"].update(enable_penalties=1),
+        lambda section: section["devices"].append({"type": "tpu", "id": 0}),
+    ],
+)
+def test_malformed_engine_config_rejected(
+    tmp_path: Path, edit: Callable[[dict[str, Any]], object]
+) -> None:
+    dest = serialize(ModelArtifact(engine_config=ENGINE_CONFIG), tmp_path / "a")
+    sections = json.loads((dest / "artifact.json").read_text())
+    edit(sections["engine_config"])
+    _rewrite_sections(dest, sections)
+    with pytest.raises(ArtifactError, match="component 'engine_config'"):
+        deserialize(dest)
+
+
+def _attention_fields(name: str, group: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "dtype": DType.bfloat16,
+        "num_layers": 2,
+        "head_dim": 128,
+        "v_head_dim": None,
+        "window_size": None,
+        "slots_per_page": 128,
+        "stride_alignment": None,
+        "scratch": False,
+        "kvcache_quant_config": None,
+        "speculative_method": None,
+        "num_draft_tokens": 0,
+        "leaves": (
+            KVPoolLeaf(
+                leaf_id=f"{name}.{group}",
+                group="full",
+                window_size=None,
+                bytes_per_page=131072,
+                stride_alignment=None,
+            ),
+        ),
+    }
+
+
+KV_CACHE = KVCacheLayout(
+    page_size=128,
+    caches=(
+        MHAKVCache(
+            **_attention_fields("attention", "full_group")
+            | {"speculative_method": "mtp", "num_draft_tokens": 3},
+            n_kv_heads=4,
+            allow_kv_head_replication=False,
+        ),
+        MSAKVCache(
+            **_attention_fields("indexer", "full_group"),
+            n_kv_heads=1,
+            allow_kv_head_replication=False,
+        ),
+        MLAKVCache(
+            **_attention_fields("latent", "full_group"),
+            num_q_heads=16,
+            sparse_indices_stride=2048,
+        ),
+        RecurrentStateCache(
+            name="state",
+            regions=(
+                StateRegion(
+                    leaf_id="conv",
+                    num_layers=2,
+                    row_shape=(4, 8),
+                    dtype=DType.float32,
+                    scratch=False,
+                ),
+            ),
+            leaves=(
+                KVPoolLeaf(
+                    leaf_id="conv",
+                    group="recurrent",
+                    window_size=None,
+                    bytes_per_page=256,
+                    stride_alignment=None,
+                ),
+            ),
+        ),
+    ),
+)
+
+
+def test_kv_cache_round_trip(tmp_path: Path) -> None:
+    dest = serialize(ModelArtifact(kv_cache=KV_CACHE), tmp_path / "a")
+    # The layout the engine reads: caches in graph-input order, each with its
+    # kind and the pool leaves it occupies.
+    caches = json.loads((dest / "artifact.json").read_text())["kv_cache"][
+        "caches"
+    ]
+    assert [(cache["name"], cache["kind"]) for cache in caches] == [
+        ("attention", "mha"),
+        ("indexer", "msa"),
+        ("latent", "mla"),
+        ("state", "recurrent"),
+    ]
+    assert caches[0] == {
+        "name": "attention",
+        "kind": "mha",
+        "dtype": "bfloat16",
+        "num_layers": 2,
+        "n_kv_heads": 4,
+        "head_dim": 128,
+        "v_head_dim": None,
+        "window_size": None,
+        "allow_kv_head_replication": False,
+        "slots_per_page": 128,
+        "stride_alignment": None,
+        "scratch": False,
+        "kvcache_quant_config": None,
+        "speculative_method": "mtp",
+        "num_draft_tokens": 3,
+        "leaves": [
+            {
+                "leaf_id": "attention.full_group",
+                "group": "full",
+                "window_size": None,
+                "bytes_per_page": 131072,
+                "stride_alignment": None,
+            }
+        ],
+    }
+    assert deserialize(dest).kv_cache == KV_CACHE
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda section: section["caches"][0].update(kind="ssm"),
+        lambda section: section["caches"][0].pop("kind"),
+        lambda section: section["caches"][1].update(dtype="bfloat17"),
+        lambda section: section["caches"][1].update(bogus=1),
+        lambda section: section["caches"][2]["leaves"][0].update(group="lru"),
+        lambda section: section["caches"][3]["regions"][0].pop("row_shape"),
+    ],
+)
+def test_malformed_kv_cache_rejected(
+    tmp_path: Path, edit: Callable[[dict[str, Any]], object]
+) -> None:
+    dest = serialize(ModelArtifact(kv_cache=KV_CACHE), tmp_path / "a")
+    sections = json.loads((dest / "artifact.json").read_text())
+    edit(sections["kv_cache"])
+    _rewrite_sections(dest, sections)
+    with pytest.raises(ArtifactError, match="component 'kv_cache'"):
+        deserialize(dest)
+
+
+def test_format_spec_stored_unchanged(tmp_path: Path) -> None:
+    document = tmp_path / "spec.json"
+    document.write_text('{"format": "formatspec.spec", "spec_version": 1}\n')
+    dest = serialize(
+        ModelArtifact(format_spec=FormatSpec(document)), tmp_path / "a"
+    )
+    sections = json.loads((dest / "artifact.json").read_text())
+    assert sections["format_spec"] == {
+        "document": {"$file": "format_spec.json"}
+    }
+    assert (dest / "format_spec.json").read_bytes() == document.read_bytes()
+    assert deserialize(dest).format_spec == FormatSpec(
+        dest / "format_spec.json"
+    )
+
+
+def test_format_spec_document_must_be_a_file() -> None:
+    with pytest.raises(ArtifactError, match=r"format_spec\.document"):
+        FormatSpec.__deserialize__({"document": "spec.json"})
+
+
+def test_tokenizer_round_trip(tmp_path: Path) -> None:
+    tokenizer = Tokenizer(
+        family="gemma4",
+        flavor="thinking",
+        files={"tokenizer.json": TOKENIZER_REF},
+        chat_templates={"default": "{{ messages }}"},
+        vocab_size=262144,
+        sampleable_vocab_size=262144,
+        eos_token_ids=(1, 106),
+    )
+    dest = serialize(ModelArtifact(tokenizer=tokenizer), tmp_path / "a")
+    sections = json.loads((dest / "artifact.json").read_text())
+    assert sections["tokenizer"] == {
+        "family": "gemma4",
+        "flavor": "thinking",
+        "files": {
+            "tokenizer.json": {
+                "$hf": {
+                    "repo_id": "org/model",
+                    "revision": MODEL_REVISION,
+                    "path": "tokenizer.json",
+                }
+            }
+        },
+        "chat_templates": {
+            "default": {"$file": "tokenizer/chat_templates/default.jinja"}
+        },
+        "vocab_size": 262144,
+        "sampleable_vocab_size": 262144,
+        "eos_token_ids": [1, 106],
+    }
+    metadata = json.loads((dest / "metadata.json").read_text())
+    assert "tokenizer/chat_templates/default.jinja" in metadata["files"]
+    assert not any(
+        name.startswith("tokenizer/tokenizer") for name in metadata["files"]
+    )
+    assert deserialize(dest).tokenizer == Tokenizer(
+        family="gemma4",
+        flavor="thinking",
+        files={"tokenizer.json": TOKENIZER_REF},
+        chat_templates={
+            "default": dest / "tokenizer/chat_templates/default.jinja"
+        },
+        vocab_size=262144,
+        sampleable_vocab_size=262144,
+        eos_token_ids=(1, 106),
+    )
+
+
+def test_sampling_defaults_round_trip(tmp_path: Path) -> None:
+    defaults = SamplingDefaults(
+        temperature=1.0, top_k=None, top_p=0.95, repetition_penalty=1.05
+    )
+    dest = serialize(ModelArtifact(sampling_defaults=defaults), tmp_path / "a")
+    sections = json.loads((dest / "artifact.json").read_text())
+    assert sections["sampling_defaults"] == {
+        "temperature": 1.0,
+        "top_k": None,
+        "top_p": 0.95,
+        "repetition_penalty": 1.05,
+    }
+    assert deserialize(dest).sampling_defaults == defaults
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"temperature": 1.0, "top_k": None, "top_p": 1.0},
+        {
+            "temperature": "1",
+            "top_k": None,
+            "top_p": 1.0,
+            "repetition_penalty": 1.0,
+        },
+        {
+            "temperature": 1.0,
+            "top_k": 1.5,
+            "top_p": 1.0,
+            "repetition_penalty": 1.0,
+        },
+        {
+            "temperature": 1.0,
+            "top_k": None,
+            "top_p": 1.0,
+            "repetition_penalty": 1.0,
+            "min_p": 0.1,
+        },
+    ],
+)
+def test_malformed_sampling_defaults_rejected(value: dict[str, Any]) -> None:
+    with pytest.raises(ArtifactError):
+        SamplingDefaults.__deserialize__(value)
+
+
+def test_malformed_tokenizer_rejected(tmp_path: Path) -> None:
+    tokenizer = Tokenizer(None, None, {}, {}, 8, 8, (7,))
+    dest = serialize(ModelArtifact(tokenizer=tokenizer), tmp_path / "a")
+    assert deserialize(dest).tokenizer == tokenizer
+    sections = json.loads((dest / "artifact.json").read_text())
+    sections["tokenizer"]["eos_token_ids"] = ["7"]
+    _rewrite_sections(dest, sections)
+    with pytest.raises(ArtifactError, match="component 'tokenizer'"):
+        deserialize(dest)

@@ -71,7 +71,7 @@ def _launch_norm[
     out_ptr: MutPointer[Scalar[in_dtype], MutAnyOrigin],
     gamma_ptr: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
     local_rows: Int,
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
 ) raises:
     """Launch a standalone RMSNorm over `[local_rows, num_cols]`.
 
@@ -83,29 +83,23 @@ def _launch_norm[
     var out_buf = TileTensor(out_ptr, row_major(Coord(local_rows, num_cols)))
 
     @inline(.always)
-    @__copy_capture(in_buf)
-    @__parameter
-    def input_fn[width: Int](coords: Coord) -> SIMD[in_dtype, width]:
-        return in_buf.raw_load[width=width](in_buf.layout(coords))
+    def input_fn[
+        width: Int
+    ](coords: Coord) {var in_buf} -> SIMD[in_dtype, width]:
+        return in_buf.load[width=width](coords)
 
     @inline(.always)
-    @__copy_capture(out_buf)
-    @__parameter
     def output_fn[
         width: SIMDLength, alignment: Int
-    ](coords: Coord, val: SIMD[in_dtype, width]) -> None:
-        out_buf.raw_store[width=width, alignment=alignment](
-            out_buf.layout(coords), val
-        )
+    ](coords: Coord, val: SIMD[in_dtype, width]) {var out_buf} -> None:
+        out_buf.store[alignment=alignment](coords, val)
 
     rms_norm_gpu[
         2,
-        input_fn,
-        output_fn,
         epsilon=epsilon,
         weight_offset=weight_offset,
         multiply_before_cast=True,
-    ](Coord(local_rows, num_cols), gamma, ctx)
+    ](input_fn, output_fn, Coord(local_rows, num_cols), gamma, ctx)
 
 
 def _verify_results[
@@ -116,7 +110,7 @@ def _verify_results[
     weight_offset_f32: Float32,
 ](
     num_rows: Int,
-    list_of_ctx: List[DeviceContext],
+    list_of_ctx: List[DeviceContext[]],
     signal_buffers: List[DeviceBuffer[.uint8]],
     cb_inputs: List[CacheBustingBuffer[in_dtype]],
     rank_sigs: Array[MutPointer[Signal, MutAnyOrigin], ngpus],
@@ -385,25 +379,14 @@ def _verify_results[
     # bf16 rounding of the ~1010 peer sum shifts 1-2 ULP on ~24% of elements, so
     # an exact-rate<=3% gate false-fails. A real bug is large (>>4 ULP).
     print(
-        (
-            "TIGHT (GPU two-launch vs host bf16-rounded ref, same algorithm):"
-            " exact-match ="
-        ),
-        (1.0 - rate_bf) * 100.0,
-        "%, max_ulp =",
-        max_ulp_bf,
-        ", fraction>1ULP =",
-        frac_gt1_bf * 100.0,
-        "%, mean_ulp =",
-        mean_ulp_bf,
+        t"TIGHT (GPU two-launch vs host bf16-rounded ref, same algorithm):"
+        t" exact-match = {(1.0 - rate_bf) * 100.0} %, max_ulp = {max_ulp_bf} ,"
+        t" fraction>1ULP = {frac_gt1_bf * 100.0} %, mean_ulp = {mean_ulp_bf}"
     )
     print(
-        "LOOSE (GPU two-launch vs host f32 ref): exact-mismatch =",
-        rate_f * 100.0,
-        "% [fusion-accuracy headroom], max_ulp =",
-        max_ulp_f,
-        ", mean_ulp =",
-        mean_ulp_f,
+        t"LOOSE (GPU two-launch vs host f32 ref): exact-mismatch ="
+        t" {rate_f * 100.0} % [fusion-accuracy headroom], max_ulp ="
+        t" {max_ulp_f} , mean_ulp = {mean_ulp_f}"
     )
 
     # Tight gate: same algorithm, bit-equal apart from block-reduce vs
@@ -433,14 +416,10 @@ def _verify_results[
         fused_max_ulp_bf,
     )
     print(
-        "FUSED LOOSE (kernel vs host f32 ref): exact-mismatch =",
-        fused_rate_f * 100.0,
-        "% [mid-way rounding divergence], max_ulp =",
-        fused_max_ulp_f,
-        "| sum_out mismatches =",
-        fused_sum_mismatch,
-        ", max_ulp =",
-        fused_sum_max_ulp,
+        t"FUSED LOOSE (kernel vs host f32 ref): exact-mismatch ="
+        t" {fused_rate_f * 100.0} % [mid-way rounding divergence], max_ulp ="
+        t" {fused_max_ulp_f} | sum_out mismatches = {fused_sum_mismatch} ,"
+        t" max_ulp = {fused_sum_max_ulp}"
     )
     if fused_frac_gt1_bf > 0.01 or fused_max_ulp_bf > 4:
         raise Error(
@@ -499,7 +478,7 @@ def bench_reducescatter_rmsnorm[
     quantize: Bool = False,
     cache_busting: Bool = True,
     verify: Bool = True,
-](num_rows: Int, mut b: Bench, list_of_ctx: List[DeviceContext]) raises:
+](num_rows: Int, mut b: Bench, list_of_ctx: List[DeviceContext[]]) raises:
     # This baseline is bf16-only; there is no FP8 / scale machinery here.
     comptime assert (
         not quantize
@@ -692,11 +671,11 @@ def bench_reducescatter_rmsnorm[
     # ===== Variant 1: reduce-scatter only -> t_RS =====
     @inline(.always)
     def bench_rs_iter(
-        mut bench: Bencher, ctx: DeviceContext, ctx_idx: Int
+        mut bench: Bencher, ctx: DeviceContext[], ctx_idx: Int
     ) raises {mut in_bufs, imm}:
         @inline(.always)
         def call_fn(
-            ctx_inner: DeviceContext, cache_iter: Int
+            ctx_inner: DeviceContext[], cache_iter: Int
         ) raises {mut in_bufs, imm}:
             comptime for _j in range(ngpus):
                 in_bufs[_j] = InTensorType(
@@ -722,12 +701,12 @@ def bench_reducescatter_rmsnorm[
     # ===== Variant 2: standalone RMSNorm on a cold shard -> t_norm(shard) =====
     @inline(.always)
     def bench_norm_cold_iter(
-        mut bench: Bencher, ctx: DeviceContext, ctx_idx: Int
+        mut bench: Bencher, ctx: DeviceContext[], ctx_idx: Int
     ) raises {imm}:
         var local_rows = config.rank_units(ctx_idx)
 
         @inline(.always)
-        def call_fn(ctx_inner: DeviceContext, cache_iter: Int) raises {imm}:
+        def call_fn(ctx_inner: DeviceContext[], cache_iter: Int) raises {imm}:
             if local_rows > 0:
                 _launch_norm[in_dtype, num_cols, epsilon, weight_offset_f32](
                     cold_ptrs[ctx_idx],
@@ -750,13 +729,13 @@ def bench_reducescatter_rmsnorm[
     # ===== Variant 3: RS then RMSNorm on the live RS output -> t_chained =====
     @inline(.always)
     def bench_chained_iter(
-        mut bench: Bencher, ctx: DeviceContext, ctx_idx: Int
+        mut bench: Bencher, ctx: DeviceContext[], ctx_idx: Int
     ) raises {mut in_bufs, imm}:
         var local_rows = config.rank_units(ctx_idx)
 
         @inline(.always)
         def call_fn(
-            ctx_inner: DeviceContext, cache_iter: Int
+            ctx_inner: DeviceContext[], cache_iter: Int
         ) raises {mut in_bufs, imm}:
             comptime for _j in range(ngpus):
                 in_bufs[_j] = InTensorType(
@@ -792,11 +771,11 @@ def bench_reducescatter_rmsnorm[
     # ===== Variant 4: fused reduce-scatter + RMSNorm kernel -> t_fused =====
     @inline(.always)
     def bench_fused_iter(
-        mut bench: Bencher, ctx: DeviceContext, ctx_idx: Int
+        mut bench: Bencher, ctx: DeviceContext[], ctx_idx: Int
     ) raises {mut in_bufs, imm}:
         @inline(.always)
         def call_fn(
-            ctx_inner: DeviceContext, cache_iter: Int
+            ctx_inner: DeviceContext[], cache_iter: Int
         ) raises {mut in_bufs, imm}:
             comptime for _j in range(ngpus):
                 in_bufs[_j] = InTensorType(
@@ -832,12 +811,12 @@ def bench_reducescatter_rmsnorm[
     # `RS_NORM_FUSE_THRESHOLD`, two-launch above).
     @inline(.always)
     def bench_dispatch_iter(
-        mut bench: Bencher, ctx: DeviceContext, ctx_idx: Int
+        mut bench: Bencher, ctx: DeviceContext[], ctx_idx: Int
     ) raises {imm}:
         var local_rows = config.rank_units(ctx_idx)
 
         @inline(.always)
-        def call_fn(ctx_inner: DeviceContext, cache_iter: Int) raises {imm}:
+        def call_fn(ctx_inner: DeviceContext[], cache_iter: Int) raises {imm}:
             # Local views: `{var}` cannot copy `Array[TileTensor, …]`, and
             # `{imm}` nested under `{mut in_bufs}` aliases.
             var in_bufs = Array[InTensorType, ngpus](uninitialized=True)
@@ -924,9 +903,7 @@ def main() raises:
 
     var num_devices = DeviceContext.number_of_devices()
     if num_devices < num_gpus:
-        print(
-            "Need", num_gpus, "GPUs but only found", num_devices, "- skipping."
-        )
+        print(t"Need {num_gpus} GPUs but only found {num_devices} - skipping.")
         return
 
     # Enable P2P between all GPU pairs before the read-only status check.
@@ -935,19 +912,13 @@ def main() raises:
         print("P2P not enabled, skipping benchmark.")
         return
 
-    var list_of_ctx = List[DeviceContext]()
+    var list_of_ctx = List[DeviceContext[]]()
     for i in range(num_gpus):
         list_of_ctx.append(DeviceContext(device_id=i))
 
     print(
-        "Benchmarking reduce-scatter + RMSNorm (no quant):",
-        num_gpus,
-        "GPUs,",
-        in_dtype,
-        ",",
-        num_rows,
-        "x",
-        num_cols,
+        t"Benchmarking reduce-scatter + RMSNorm (no quant): {num_gpus} GPUs,"
+        t" {in_dtype} , {num_rows} x {num_cols}"
     )
 
     var m = Bench(BenchConfig(num_repetitions=1))

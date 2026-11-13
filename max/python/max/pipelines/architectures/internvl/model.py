@@ -11,6 +11,8 @@
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
 
+"""InternVL pipeline model: inputs, weight loading, and graph specs."""
+
 from __future__ import annotations
 
 import logging
@@ -27,7 +29,7 @@ from max.graph.weights import (
     Weights,
     WeightsAdapter,
 )
-from max.nn.transformer import ReturnLogits
+from max.nn.outputs import ReturnLogits
 from max.pipelines.context import TextAndVisionContext
 from max.pipelines.lib import (
     AlwaysSignalBuffersMixin,
@@ -38,7 +40,8 @@ from max.pipelines.lib import (
     PipelineModelWithKVCache,
 )
 from max.pipelines.lib.graph_specs import GraphRole, GraphSpec
-from max.pipelines.lib.memory_estimation import MemoryPlan
+from max.pipelines.lib.log_probabilities import LogProbabilitiesMixin
+from max.pipelines.lib.memory_plan import MemoryPlan
 
 from .batch_processor import InternVLBatchProcessor
 from .internvl import InternVLLanguageModel, InternVLVisionModel
@@ -89,6 +92,11 @@ class InternVLInputs(ModelInputs):
 def assert_image_embeddings_invariant(
     image_embeddings: Sequence[Buffer], image_token_indices: Sequence[Buffer]
 ) -> None:
+    """Asserts each device's embedding count matches its index count.
+
+    A mismatch makes the scatter run out of bounds, so the counts are logged
+    before the assertion.
+    """
     # Check for shape mismatch that causes scatter_nd OOB access.
     for i, (embed, indices) in enumerate(
         zip(image_embeddings, image_token_indices, strict=True)
@@ -107,6 +115,7 @@ def assert_image_embeddings_invariant(
 
 
 class InternVLModel(
+    LogProbabilitiesMixin,
     AlwaysSignalBuffersMixin,
     PipelineModelWithKVCache[TextAndVisionContext, InternVLConfig, Model],
 ):
@@ -133,6 +142,12 @@ class InternVLModel(
         return_logits: ReturnLogits = ReturnLogits.LAST_TOKEN,
         max_batch_size: int = 1,
     ) -> None:
+        """Builds the pipeline model and compiles its two graphs.
+
+        ``load_graphs`` fills ``_models`` with the vision encoder and the
+        decoder, which :attr:`vision_model` and :attr:`language_model` read
+        back.
+        """
         super().__init__(
             pipeline_config,
             session,
@@ -235,7 +250,7 @@ class InternVLModel(
         return GraphSpec(
             language_model,
             "internvl_language",
-            tuple(tree.leaves(language_model.input_tree(self.kv_params))),
+            language_model.input_tree(self.kv_params),
             weights=language_model.state_dict(),
             group=_COMPILE_GROUP,
         )

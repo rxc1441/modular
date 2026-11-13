@@ -41,14 +41,8 @@ from max.graph import (
     ops,
 )
 from max.graph import Module as GraphModule
-from max.nn.attention.attention_with_rope import _compute_shard_range
-from max.nn.comm.allreduce import Allreduce
-from max.nn.embedding import VocabParallelEmbedding
-from max.nn.kernels import (
-    MHAMaskVariant,
-    flash_attention_ragged,
-    rope_split_store_ragged,
-)
+from max.nn._graph_ops import flash_attention_ragged, rope_split_store_ragged
+from max.nn.attention_mask import MHAMaskVariant
 from max.nn.kv_cache import (
     KVCacheInputsPerDevice,
     KVCacheParamInterface,
@@ -56,16 +50,21 @@ from max.nn.kv_cache import (
     MHAKVCacheParams,
     PagedCacheValues,
 )
-from max.nn.layer import LayerList, Module, Shardable
-from max.nn.linear import MLP, ColumnParallelLinear, Linear
-from max.nn.norm import RMSNorm
-from max.nn.quant_config import QuantConfig
-from max.nn.rotary_embedding import Llama3RotaryEmbedding
-from max.nn.transformer.distributed_transformer import (
+from max.nn.legacy.attention.attention_with_rope import _compute_shard_range
+from max.nn.legacy.comm.allreduce import Allreduce
+from max.nn.legacy.embedding import VocabParallelEmbedding
+from max.nn.legacy.graph_groups import MRoPEPositions
+from max.nn.legacy.layer import LayerList, Module, Shardable
+from max.nn.legacy.linear import MLP, ColumnParallelLinear, Linear
+from max.nn.legacy.norm import RMSNorm
+from max.nn.legacy.rotary_embedding import Llama3RotaryEmbedding
+from max.nn.legacy.transformer import DecoderOutputs
+from max.nn.legacy.transformer.distributed_transformer import (
     DistributedLogitsPostprocessMixin,
     ShardableCallable,
     forward_sharded_layers,
 )
+from max.nn.quant_config import QuantConfig
 from max.pipelines.architectures.llama3.model_config import Llama3Config
 from max.pipelines.lib.interfaces.batch_processor import (
     ragged_batch_inputs,
@@ -120,8 +119,9 @@ class Qwen25VLDecoderAttentionWithRope(Module, Shardable):
             linear_cls: Linear class to use for the outputs dense layer.
             scale: Value used to scale the results of the attention output.
             has_bias: Whether to use an attention bias.
+            quant_config: The quantization to apply to the linear layers, or
+                none to keep them unquantized.
         """
-
         super().__init__()
         self.rope = rope
         self.n_heads = num_attention_heads
@@ -178,7 +178,6 @@ class Qwen25VLDecoderAttentionWithRope(Module, Shardable):
     @property
     def wqkv(self) -> TensorValue:
         """The concatenation of q, k, and v weight vectors."""
-
         wq: TensorValue = self.q_proj.weight
         wk: TensorValue = self.k_proj.weight
         wv: TensorValue = self.v_proj.weight
@@ -210,6 +209,7 @@ class Qwen25VLDecoderAttentionWithRope(Module, Shardable):
         position_ids: TensorValue,
         mrope_section: list[int],
     ) -> TensorValue:
+        """Runs the attention over ``x``, reading and updating the KV cache."""
         # Keep attention stack in BF16.
         total_seq_len = x.shape[0]
         self.kv_params.dtype = DType.bfloat16
@@ -283,6 +283,7 @@ class Qwen25VLDecoderAttentionWithRope(Module, Shardable):
 
     @property
     def sharding_strategy(self) -> ShardingStrategy | None:
+        """How the attention weights are split across devices."""
         return self._sharding_strategy
 
     @sharding_strategy.setter
@@ -434,6 +435,7 @@ class Qwen25VLDecoderTransformerBlock(Module):
         mrope_section: list[int],
         signal_buffers: list[BufferValue],
     ) -> list[TensorValue]:
+        """Runs the block's attention, then its MLP."""
         norm_xs = forward_sharded_layers(self.input_layernorm_shards, xs)
 
         attn_out = [
@@ -613,18 +615,15 @@ class Qwen25VLDecoder(DistributedLogitsPostprocessMixin, Module):
             kv_params: The KV cache parameters.
 
         Returns:
-            The input types under ``batch``, ``row_offsets``, ``vision``,
-            ``position_ids``, ``signals`` and ``kv``, in graph order.
+            The input types under ``batch`` (whose ``row_offsets`` are one
+            per device), ``vision``, ``mrope``, ``signals`` and ``kv``, in
+            graph order.
         """
         return OrderedDict(
             batch=ragged_batch_inputs(
-                self.devices[0], ("tokens", "return_n_logits")
-            ),
-            row_offsets=tuple(
-                TensorType(
-                    DType.uint32, shape=["input_row_offsets_len"], device=device
-                )
-                for device in self.devices
+                self.devices[0],
+                ("tokens", "return_n_logits", "row_offsets"),
+                row_offsets_devices=self.devices,
             ),
             vision=vision_merge_inputs(
                 self.devices,
@@ -632,10 +631,12 @@ class Qwen25VLDecoder(DistributedLogitsPostprocessMixin, Module):
                 self.dim,
                 rows_dim="vision_seq_len",
             ),
-            position_ids=TensorType(
-                DType.uint32,
-                shape=[len(self.mrope_section), "total_seq_len"],
-                device=self.devices[0],
+            mrope=MRoPEPositions(
+                position_ids=TensorType(
+                    DType.uint32,
+                    shape=[len(self.mrope_section), "total_seq_len"],
+                    device=self.devices[0],
+                )
             ),
             signals=signal_inputs(list(self.devices)),
             kv=kv_params.get_symbolic_inputs(),
@@ -649,8 +650,7 @@ class Qwen25VLDecoder(DistributedLogitsPostprocessMixin, Module):
         custom_extensions: Iterable[Path] = (),
         is_device_graph: bool = False,
     ) -> Graph:
-        """Traces the language graph, whose inputs are :meth:`input_tree`'s
-        leaves.
+        """Traces the language graph, whose inputs are :meth:`input_tree`'s leaves.
 
         Args:
             *input_types: The graph's input types, the leaves of
@@ -674,7 +674,7 @@ class Qwen25VLDecoder(DistributedLogitsPostprocessMixin, Module):
         )
         head_treedef = tree.flatten(head)[1]
 
-        def forward(*inputs: Value[Any]) -> tuple[TensorValue, ...]:
+        def forward(*inputs: Value[Any]) -> DecoderOutputs:
             remaining = iter(inputs)
             named = tree.unflatten(head_treedef, remaining, exact=False)
             assert isinstance(named, OrderedDict)
@@ -690,10 +690,10 @@ class Qwen25VLDecoder(DistributedLogitsPostprocessMixin, Module):
                 image_token_indices=[
                     v.tensor for v in vision["image_token_indices"]
                 ],
-                position_ids=named["position_ids"].tensor,
+                position_ids=named["mrope"]["position_ids"].tensor,
                 signal_buffers=[v.buffer for v in named["signals"]["signal"]],
                 kv_collections=kv_collections,
-                input_row_offsets=[v.tensor for v in named["row_offsets"]],
+                input_row_offsets=[v.tensor for v in batch["row_offsets"]],
                 mrope_section=self.mrope_section,
             )
 
@@ -717,7 +717,8 @@ class Qwen25VLDecoder(DistributedLogitsPostprocessMixin, Module):
         kv_collections: list[PagedCacheValues],
         input_row_offsets: list[TensorValue],
         signal_buffers: list[BufferValue],
-    ) -> tuple[TensorValue, ...]:
+    ) -> DecoderOutputs:
+        """Runs the decoder stack over the tokens."""
         h = self.embed_tokens(tokens, signal_buffers)
 
         # Merge image embeddings into text embeddings.

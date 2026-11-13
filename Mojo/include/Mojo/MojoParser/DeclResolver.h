@@ -68,30 +68,28 @@ public:
   //===--------------------------------------------------------------------===//
 
   /// Add a new declaration that needs to be resolved.
-  ASTDecl &addDecl(DeclIRValue irValue, llvm::SMLoc loc, StringAttr baseName,
+  ASTDecl &addDecl(Operation *operation, llvm::SMLoc loc, StringAttr baseName,
                    ASTDecl *parentDecl, LexerCursor cursor,
                    LexerCursor endCursor, ssize_t indentation);
-  TopLevelModuleASTDecl &addDecl(ModuleOp op, llvm::SMLoc loc,
-                                 StringAttr baseName, ASTDecl *parentDecl,
-                                 LexerCursor cursor, LexerCursor endCursor,
-                                 ssize_t indentation);
-  ImportASTDecl &addDecl(ImportOp op, llvm::SMLoc loc, StringAttr baseName,
-                         ASTDecl *parentDecl, LexerCursor cursor,
-                         LexerCursor endCursor, ssize_t indentation);
-  ImportASTDecl &addDecl(UnresolvedImportOp op, llvm::SMLoc loc,
-                         StringAttr baseName, ASTDecl *parentDecl,
-                         LexerCursor cursor, LexerCursor endCursor,
-                         ssize_t indentation);
+  IRASTDecl &addDecl(CValue value, llvm::SMLoc loc, StringAttr baseName,
+                     ASTDecl *parentDecl, LexerCursor cursor,
+                     LexerCursor endCursor, ssize_t indentation);
 
   /// Add a declaration that was loaded from bytecode.
   ASTDecl &addBytecodeDecl(Operation *op, StringAttr baseName,
                            ASTDecl *parentDecl, DeclResolvedness resolvedness);
 
   /// Add a declaration that is already fully resolved.
-  ASTDecl &addFullyResolvedDecl(DeclIRValue declVal, StringAttr baseName,
+  ASTDecl &addFullyResolvedDecl(Operation *operation, StringAttr baseName,
                                 llvm::SMLoc loc, ASTDecl *parentDecl);
-  ASTDecl &addFullyResolvedDecl(DeclIRValue declVal, StringRef baseName,
-                                llvm::SMLoc loc, ASTDecl *parentDecl);
+  IRASTDecl &addFullyResolvedDecl(CValue value, StringAttr baseName,
+                                  llvm::SMLoc loc, ASTDecl *parentDecl);
+
+  /// Create an anonymous scope for the parameters and arguments of a function
+  /// type. The scope is fully resolved and is not installed in the parent's
+  /// name table.
+  FunctionTypeASTDecl &createFunctionTypeDecl(llvm::SMLoc loc,
+                                              ASTDecl &parentDecl);
 
   /// Add a declaration that represents an erroneous declaration. The generated
   /// decl is treated as fully resolved, and in an error state. If `unlisted`
@@ -99,32 +97,17 @@ public:
   ASTDecl &addErroneousDecl(StringRef baseName, llvm::SMLoc loc,
                             ASTDecl *parentDecl, bool unlisted = false);
 
-  /// Add a new declaration that needs to be resolved, but don't attach it to
-  /// parent's name table.  It needs to be added later.
-  /// "Unlisted" means it has no parent; it's not in any parent's name table.
-  /// Nothing else can find it, even if you traverse the entire tree.
-  /// Often, this is just the first step before adding it to a parent, but
-  /// sometimes it's not, and it must be found some other way.
-  ASTDecl &createUnlistedDecl(DeclIRValue irValue, llvm::SMLoc loc,
-                              ASTDecl *parentDecl, LexerCursor cursor,
-                              LexerCursor endCursor, ssize_t indentation);
-  ASTDecl &createUnlistedDecl(Operation *decl, llvm::SMLoc loc,
-                              ASTDecl *parentDecl, LexerCursor cursor,
-                              LexerCursor endCursor, ssize_t indentation);
-  FileModuleASTDecl &createUnlistedDecl(FileModuleOp op, llvm::SMLoc loc,
-                                        ASTDecl *parentDecl, LexerCursor cursor,
-                                        LexerCursor endCursor,
-                                        ssize_t indentation);
-  PackageASTDecl &createUnlistedDecl(PackageOp op, llvm::SMLoc loc,
-                                     ASTDecl *parentDecl, LexerCursor cursor,
-                                     LexerCursor endCursor,
-                                     ssize_t indentation);
-
   /// Create a witness declaration and install it in the trait's scope.
   WitnessASTDecl &
   createWitnessDecl(WitnessASTDecl::UnresolvedDecls unresolvedDecls,
                     TraitSymbolAttr traitSymbol, llvm::SMLoc loc,
                     ASTDecl &traitDecl, StringAttr name);
+
+  /// Create the declaration for one witness of a conformance and install it in
+  /// the conformance's scope under the witness name.
+  ConformanceWitnessASTDecl &
+  createConformanceMemberDecl(ConformanceASTDecl &conformanceDecl,
+                              ASTDecl &traitMember, StringAttr witnessName);
 
   /// Attach a declaration to its parent's name table.  For use with
   /// `makeUnlistedDecl`.
@@ -132,6 +115,24 @@ public:
 
   /// Remove an unreachable declaration and its owned children.
   void eraseDecl(ASTDecl &decl);
+
+  /// Remove a set of unreachable declarations and their owned children. O(N)
+  /// for an N-decl module, regardless of how many decls are removed.
+  void eraseDecls(llvm::ArrayRef<ASTDecl *> decls);
+
+  /// Replace a resolved declaration with a new declaration for \p value.
+  ///
+  /// Use this when resolving a declaration produces a value with a different
+  /// representation from the declaration's original IR. For example,
+  /// promoting a nested function with bound parameters moves its `FnOp` to a
+  /// new `DefASTDecl`; the source binding must then refer to the bound function
+  /// literal rather than leave a `DefASTDecl` holding a value.
+  ///
+  /// The replacement retains the old declaration's resolution state and every
+  /// name-table entry, including aliases, and takes ownership of any children
+  /// not already transferred elsewhere. The old declaration is retired, so
+  /// callers must not access it afterwards.
+  ASTDecl &replaceDecl(ASTDecl &decl, CValue value);
 
   /// Register a decl's symbol in the MLIR symbol table and declForTypeSymbol
   /// map, without adding it to the parent's declsInScope. This allows the
@@ -184,6 +185,14 @@ public:
                                  bool allowMultipleWithSameName);
 
 private:
+  /// Allocate a declaration without adding it to a parent name table.
+  ASTDecl &createUnlistedDecl(Operation *operation, llvm::SMLoc loc,
+                              ASTDecl *parentDecl, LexerCursor cursor,
+                              LexerCursor endCursor, ssize_t indentation);
+  IRASTDecl &createUnlistedDecl(CValue value, llvm::SMLoc loc,
+                                ASTDecl *parentDecl, LexerCursor cursor,
+                                LexerCursor endCursor, ssize_t indentation);
+
   /// Add a pre-existing set of declarations, which may optionally be imported
   /// from a given module, as children of the specified context, using the
   /// provided alias name (which may differ from that of the decl).
@@ -455,6 +464,19 @@ private:
 
   /// This array holds all of the parsed declarations in a deterministic order.
   std::vector<ASTDecl *> parsedDeclList;
+
+  /// Set while `resolveReferencedDecls` walks `parsedDeclList` by index. Erased
+  /// entries then stay in place, marked retired, and are dropped when the walk
+  /// ends.
+  /// TODO: Remove this. It may be better not to put default decls in
+  /// parsedDeclList to begin with. See:
+  /// https://linear.app/modularml/issue/MOCO-4712/parser-massively-simplify-how-astdecl-for-traits-is-formed
+  bool sweepingParsedDecls = false;
+
+  /// Allocate a synthetic child of `parent`, list it, and register it in the
+  /// parent's name table under `name`.
+  template <typename DeclT, typename... Args>
+  DeclT &createChildDecl(ASTDecl &parent, StringAttr name, Args &&...args);
 
   /// Removed declarations retained until the resolver is destroyed so active
   /// resolution frames can unwind safely.

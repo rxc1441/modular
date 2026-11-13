@@ -54,8 +54,8 @@ struct MemExample(ImplicitlyCopyable):
     def __bool__(self) -> Bool:
         return True
 
-    def unsafe_ptr(self) -> UnsafePointer[Int, AnyOrigin[mut=True]]:
-        return UnsafePointer[Int, AnyOrigin[mut=True]].unsafe_dangling()
+    def unsafe_ptr(self) -> Pointer[Int, AnyOrigin[mut=True]]:
+        return Pointer[Int, AnyOrigin[mut=True]].unsafe_dangling()
 
     def __deinit__(deinit self):
         pass
@@ -537,11 +537,11 @@ def test_param_for1(cond: Bool, cond2: Bool):
         marker()
         # CHECK-NEXT: hlcf.comptime.for.break
     # Finish out the comptime.if and the comptime.for
-    # CHECK-NEXT:   } {elseIsolated, thenIsolated}
+    # CHECK-NEXT:   } <thenIsolated, elseIsolated>
     # CHECK-NEXT:   hlcf.unreachable
     # CHECK-NEXT: } else {
     # CHECK-NEXT:   hlcf.unreachable
-    # CHECK-NEXT: } {bodyIsolated, elseIsolated}
+    # CHECK-NEXT: } <bodyIsolated, elseIsolated>
 
 
 # CHECK-LABEL: lit.fn @"test_param_for2
@@ -780,3 +780,40 @@ def noreturn_except_after_try() raises:
     except e:
         abort()
     use(mem)
+
+
+def make_optional_string() -> Optional[String]:
+    return String("payload")
+
+def make_optional_int() -> Optional[Int]:
+    return Optional[Int](None)
+
+
+def make_optional_movable() -> Optional[MyStringReturningCtx]:
+    return MyStringReturningCtx()
+
+
+# The rvalue `Optional` must transfer its payload into `x` rather than borrow
+# the payload and require a copy.
+def extract_temporary_optional_payload() -> MyStringReturningCtx:
+    match make_optional_movable():
+        case .Some(var x):
+            return x^
+        case .None:
+            abort()
+
+
+# The enum payload reference is tied to the temporary returned by
+# `make_optional_string()`.
+def match_temporary_optional_payload():
+    match make_optional_string():
+    case .Some(payload):
+        use(payload)
+    case .None:
+        pass
+
+    match make_optional_string():
+    case .Some(payload):
+        _ = payload
+    case .None:
+        pass

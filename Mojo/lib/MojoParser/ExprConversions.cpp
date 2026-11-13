@@ -173,7 +173,7 @@ canConvertGeneratorTypes(ASTExprAnd<CValue> valueExpr, GeneratorType actual,
     if (auto expectedType = sugarDynCast<FnTypeGeneratorType>(expected)) {
       // See if the literal itself has a compatible type.
       return TriBool::fromBool(
-          canConvertFunctionTypes(actualType.getSymbolConstantAttr().getType(),
+          canConvertFunctionTypes(actualType.getNonLiteralGeneratorType(),
                                   expectedType, valueExpr.expr, declScope));
     }
   }
@@ -333,7 +333,8 @@ static FnOp generateConversionThunk(Attribute key, ASTDecl &moduleDecl,
       reboundCalleeType.getParamListAttrs().getBodyConstraints();
 
   // Declare the function at the bottom of the decl.
-  b = ImplicitLocOpBuilder(mlirLoc, moduleDecl.getDeclEndBuilder());
+  b = ImplicitLocOpBuilder(mlirLoc,
+                           cast<OpASTDecl>(moduleDecl).getDeclEndBuilder());
   FunctionEmitter structEmitter(shared);
   auto paramListAttrs = PogListAttr::get(
       ctx, thunkSignature.getInputParamTypes().size() + 1, remappedConstraints);
@@ -519,7 +520,7 @@ static FnOp generateConversionThunk(Attribute key, ASTDecl &moduleDecl,
              .size() == 0);
 
   // Stash the fully-bound-when-thunk-is-bound callee expression on the thunk so
-  // we can later recover the wrapped function's SymbolConstantAttr with all its
+  // we can later recover the wrapped function's symbol reference with all its
   // compile-time params filled in (sourced from the thunk's bound paramValues).
   thunk->setAttr(kTransparentThunkCalleeExprAttr, calleeParam);
 
@@ -564,17 +565,17 @@ static FnOp generateConversionThunk(Attribute key, ASTDecl &moduleDecl,
   // result slot.
   Value retVal;
   if (hasRegisterResult) {
-    // If we're returning an SSA value, it could be an RValue or could be a
-    // ref-result.
+    // Return a ref result as the ref itself rather than loading through it.
     if (thunkSignature.isRefResult()) {
-      retVal = emitter.emitRefValue({callResult, &node}, EC_ConversionThunk);
-      // Implicitly convert to the right result type if needed, e.g. widening
-      // the origin to a union or discarding mutability.
-      retVal = emitter.emitSRValue({SRValue(retVal), &node}, EC_ConversionThunk,
-                                   thunk.getUserResultType());
-    } else {
-      retVal = emitter.emitSRValue({callResult, &node}, EC_ConversionThunk);
+      Value ref = emitter.emitRefValue({callResult, &node}, EC_ConversionThunk);
+      if (!ref)
+        return {};
+      callResult = SRValue(ref);
     }
+    // Implicitly convert to the right result type if needed, e.g. widening
+    // the origin to a union or discarding mutability.
+    retVal = emitter.emitSRValue({callResult, &node}, EC_ConversionThunk,
+                                 thunk.getUserResultType());
     if (!retVal)
       return {};
   }
@@ -768,7 +769,7 @@ static CValue convertFunctionGeneratorValue(CValue value, const ExprNode *expr,
     //
     // then we leave them unbound (see TARIPNBITM).
     evaluator.appendIndexBinding(
-        UnboundAttr::get(evaluator.getReboundType(type)));
+        UnboundAttr::get(evaluator.getReboundType(getCanonicalType(type))));
   }
   // Bind the user kernel as the conversion thunk's `callee` input parameter.
   // Both the position (last param) and the explicit
@@ -778,7 +779,7 @@ static CValue convertFunctionGeneratorValue(CValue value, const ExprNode *expr,
   // `IREvaluatorContext.{h,cpp}`.
   evaluator.appendIndexBinding(calleeParam);
 
-  SymbolConstantAttr symbol = thunk.getBoundSymbolRef(
+  FuncSymbolGenerator symbol = thunk.getBoundSymbolRef(
       emitter.shared.getEvaluationContext(),
       ParameterExprArrayAttr::get(ctx, evaluator.getIndexBindings()));
 
@@ -826,7 +827,7 @@ convertGeneratorValue(CValue value, const ExprNode *expr,
       // generate a thunk.
       return emitter.emitImplicitConversionToType(
           {PValue(sugarCast<FuncLiteralTypeGeneratorType>(callee.getType())
-                      .getSymbolConstantAttr()),
+                      .getFuncSymbolAttr()),
            expr},
           expected, dest);
     }
@@ -981,6 +982,29 @@ classifyGeneratorToGenerator(ASTExprAnd<CValue> valueExpr,
 // Zero Cost Conversions
 //===----------------------------------------------------------------------===//
 
+/// Returns the closure wrapper struct that a function value of type `rvType`
+/// converts to when the required type is `requiredType`, or null if there is
+/// none. A `#kgen.extension` of the wrapper is accepted too, since the wrapper
+/// rebinds to it at zero cost.
+static LIT::StructType getInflatedClosureTarget(ASTType rvType, PValue value,
+                                                ASTType requiredType,
+                                                SharedState &shared) {
+  if (!sugarIsa<FnTypeGeneratorType, FnLiteralTypeGeneratorType>(rvType))
+    return {};
+
+  // strip rebind/extention/up/downcast.
+  ASTType wrapperType = KGEN::stripIdentityWrappers(PValue(requiredType));
+  auto structMeta = sugarDynCast<StructMetaType>(wrapperType.extractMetaType());
+  if (!structMeta)
+    return {};
+  LIT::StructType structTy = structMeta.getType();
+  if (auto fnLiteral = sugarDynCast<FnLiteralTypeGeneratorType>(rvType))
+    value = PValue(fnLiteral.getFuncSymbolAttr());
+  if (!shared.getClosureEmitter().isInflatedClosureForFnSymbol(value, structTy))
+    return {};
+  return structTy;
+}
+
 static TypedAttr stripTypeValueCasts(TypedAttr typeValue) {
   typeValue = KGEN::stripIdentityWrappers(typeValue);
   if (auto typeParam = sugarDynCast<TypeParamAttr>(typeValue))
@@ -1133,6 +1157,25 @@ canZeroCostConvertImpl(ASTType sugaredFromType, ASTType sugaredToType,
                        SmallVectorImpl<ConstraintAttr> *unprovenConstraints) {
   if (sugaredFromType.isEqualCanon(sugaredToType))
     return TriBool::yes(); // No rebind needed!
+
+  // A conditional type `A if c else B` is the same type as the arm that the
+  // scope's assumptions select, so converting to or from that arm is free.
+  if (sugarIsa<ParamType>(sugaredFromType) ||
+      sugarIsa<ParamType>(sugaredToType)) {
+    SmallVector<ConstraintAttr> assumptions =
+        ASTDecl::getAssumptionsFromScope(&declScope);
+    llvm::append_range(assumptions, additionalAssumptions);
+    Type refinedFrom = maybeRefineCondTypeWithAssumptions(
+        sugaredFromType.mlirType, assumptions);
+    Type refinedTo =
+        maybeRefineCondTypeWithAssumptions(sugaredToType.mlirType, assumptions);
+    if (refinedFrom != sugaredFromType.mlirType ||
+        refinedTo != sugaredToType.mlirType)
+      return canZeroCostConvertImpl(ASTType(refinedFrom), ASTType(refinedTo),
+                                    shared, declScope, additionalAssumptions,
+                                    unprovenConstraints);
+  }
+
   ASTType toType = getCanonicalType(sugaredToType);
   ASTType fromType = getCanonicalType(sugaredFromType);
 
@@ -1169,6 +1212,43 @@ canZeroCostConvertImpl(ASTType sugaredFromType, ASTType sugaredToType,
       if (remover.replace(fromType.mlirType) ==
           remover.replace(toType.mlirType))
         return TriBool::yes();
+
+      // This can be allowed if the bindings differ only by origin widening.
+      ArrayRef<TypedAttr> fromBindings = fromType.getParamBindings();
+      ArrayRef<TypedAttr> toBindings = toType.getParamBindings();
+      if (fromBindings.size() != toBindings.size())
+        return TriBool::no();
+      for (auto [fromBinding, toBinding] :
+           llvm::zip(fromBindings, toBindings)) {
+        if (remover.replace(fromBinding) == remover.replace(toBinding))
+          continue;
+
+        auto fromOriginType = sugarDynCast<OriginType>(fromBinding.getType());
+        auto toOriginType = sugarDynCast<OriginType>(toBinding.getType());
+        if (fromOriginType && toOriginType) {
+          // Mutability may be dropped but never gained.
+          if (fromOriginType != toOriginType &&
+              !canZeroCostConvertImpl(fromOriginType, toOriginType, shared,
+                                      declScope, additionalAssumptions,
+                                      /*unprovenConstraints=*/nullptr)
+                   .isTrue())
+            return TriBool::no();
+          if (!OriginType::covers(toBinding, fromBinding))
+            return TriBool::no();
+          continue;
+        }
+
+        // Handle parameters of the stdlib `Origin` struct type, which
+        // carries an mlir origin attr. We consider the overall `Origin`
+        // instance to be zero-cost convertible if its mlir origin attr is.
+        if (!ASTType(fromBinding.getType()).isSingleton(shared) ||
+            !canZeroCostConvertImpl(fromBinding.getType(), toBinding.getType(),
+                                    shared, declScope, additionalAssumptions,
+                                    /*unprovenConstraints=*/nullptr)
+                 .isTrue())
+          return TriBool::no();
+      }
+      return TriBool::yes();
     }
     return TriBool::no();
   }
@@ -1228,17 +1308,14 @@ canZeroCostConvertImpl(ASTType sugaredFromType, ASTType sugaredToType,
       }
 
       // We can convert origin subset to a origins superset.
-      auto toOrigin = toRef.getOrigin();
-      auto originUnion = OriginUnionAttr::get(
-          {toOrigin, OriginMutCastAttr::get(fromRef.getOrigin(), toOriginType)},
-          toOriginType);
-      return TriBool::fromBool(toOrigin == originUnion);
+      return TriBool::fromBool(
+          OriginType::covers(toRef.getOrigin(), fromRef.getOrigin()));
     }
   }
 
   if (auto actual = sugarDynCast<FnLiteralTypeGeneratorType>(sugaredFromType))
     if (sugarIsa<FnTypeGeneratorType>(sugaredToType))
-      return canZeroCostConvertImpl(actual.getSymbolConstantAttr().getType(),
+      return canZeroCostConvertImpl(actual.getNonLiteralGeneratorType(),
                                     sugaredToType, shared, declScope,
                                     additionalAssumptions, unprovenConstraints);
 
@@ -1356,8 +1433,9 @@ findCommonType(ASTExprAnd<CValue> val1, ASTExprAnd<CValue> val2,
     OverloadSet os =
         OverloadSet::lookup(emitter.declScope, srcType, "__merge_with__",
                             srcValue.expr, CallSyntax::kMethodCall);
-    os.paramBindings.add(srcValue.expr, PValue(otherType),
-                         StringAttr::get(emitter.getContext(), "other_type"));
+    os.explicitParamBindings.add(
+        srcValue.expr, PValue(otherType),
+        StringAttr::get(emitter.getContext(), "other_type"));
     CallOperands operands(CallSyntax::kMethodCall, srcValue.expr, EC_MergeWith,
                           {srcValue});
     auto res = os.filterOverloadSet(
@@ -1591,8 +1669,7 @@ PValue IREmitter::emitZeroCostConvert(PValue value, ASTType toType,
 
   if (auto actual = sugarDynCast<FnLiteralTypeGeneratorType>(value.getType()))
     if (auto expected = sugarDynCast<FnTypeGeneratorType>(toType))
-      return ParamOperatorAttr::getRebind(actual.getSymbolConstantAttr(),
-                                          expected);
+      return ParamOperatorAttr::getRebind(actual.getFuncSymbolAttr(), expected);
 
   // Shedding a generator body constraint requires BindParams discharge so the
   // value's own type drops the obligation. Instead of figuring out which subset
@@ -1689,7 +1766,8 @@ PValue IREmitter::bindNonStructTypeToTrait(ASTExprAnd<CValue> value,
 
   // Otherwise, create a new type value whose witness table is provided by the
   // wrapper stub.
-  ASTType boundWrapper = wrapperDecl->getOp().bindReference({typeValue});
+  ASTType boundWrapper = wrapperDecl->getOp().bindAllReferences(
+      &shared.getEvaluationContext(), {typeValue});
   return TypeParamAttr::get(boundWrapper, mlirType, trait);
 }
 
@@ -1874,7 +1952,7 @@ canMetaTypeUpCastToImpl(SharedState &shared, SMLoc loc, ASTType fromType,
                    sugarDynCastIfPresent<FnLiteralTypeGeneratorMetaType>(
                        fromType)) {
       return TriBool::fromBool(canFnLiteralUpCastToTrait(
-          fnGen.getType().getSymbolConstantAttr(), anyTrait));
+          fnGen.getType().getFuncSymbolAttr(), anyTrait));
     } else {
       // This isn't relevant, e.g. in function pointer to closure case.
       return failure();
@@ -1890,7 +1968,7 @@ canMetaTypeUpCastToImpl(SharedState &shared, SMLoc loc, ASTType fromType,
     if (auto fnGen = sugarDynCastIfPresent<FnLiteralTypeGeneratorMetaMetaType>(
             fromType)) {
       return TriBool::fromBool(canFnLiteralUpCastToTrait(
-          fnGen.getType().getType().getSymbolConstantAttr(), anyTrait));
+          fnGen.getType().getType().getFuncSymbolAttr(), anyTrait));
     }
 
     ASTType concreteType;
@@ -2117,18 +2195,9 @@ static TriBool classifyImplicitConversionImpl(
 
   // Functions can implicitly convert to their corresponding closure wrapper.
   // This is distinct from converting to a closure trait.
-  if (sugarIsa<FnTypeGeneratorType, FnLiteralTypeGeneratorType>(rvType)) {
-    if (auto structMeta =
-            sugarDynCast<StructMetaType>(requiredType.extractMetaType())) {
-      LIT::StructType structTy = structMeta.getType();
-      PValue target = value.ir.getIfPValue();
-      if (auto fnLiteral = sugarDynCast<FnLiteralTypeGeneratorType>(rvType))
-        target = PValue(fnLiteral.getSymbolConstantAttr());
-      if (shared.getClosureEmitter().isInflatedClosureForFnSymbol(target,
-                                                                  structTy))
-        return cacheAndReturnVal(rvType, requiredType, true);
-    }
-  }
+  if (getInflatedClosureTarget(rvType, value.ir.getIfPValue(), requiredType,
+                               shared))
+    return cacheAndReturnVal(rvType, requiredType, true);
 
   // We can implicitly convert to the specified type if we can construct it with
   // the value as an implicit conversion.
@@ -2224,7 +2293,7 @@ IREmitter::emitTypeValueUpCastToTrait(ASTExprAnd<CValue> valueExpr,
 
     if (auto fnGen =
             sugarDynCastIfPresent<FnLiteralTypeGeneratorMetaType>(fromType)) {
-      return emitFnLiteralUpCastToTrait(fnGen.getType().getSymbolConstantAttr(),
+      return emitFnLiteralUpCastToTrait(fnGen.getType().getFuncSymbolAttr(),
                                         anyTrait);
     }
   }
@@ -2236,7 +2305,7 @@ IREmitter::emitTypeValueUpCastToTrait(ASTExprAnd<CValue> valueExpr,
     if (auto fnGen = sugarDynCastIfPresent<FnLiteralTypeGeneratorMetaMetaType>(
             fromType)) {
       auto closureMetaType = emitFnLiteralUpCastToTrait(
-          fnGen.getType().getType().getSymbolConstantAttr(), anyTrait);
+          fnGen.getType().getType().getFuncSymbolAttr(), anyTrait);
       if (!closureMetaType)
         return failure();
       return PValue(TypeParamAttr::get(closureMetaType.getType(), anyTrait));
@@ -2338,22 +2407,12 @@ CValue IREmitter::emitImplicitConversionToType(
   if (succeeded(typeValueCast))
     return emitCResult(*typeValueCast, expr, dest);
 
-  // Conversions from function pointers to closures.
-  if (sugarIsa<FnTypeGeneratorType, FnLiteralTypeGeneratorType>(rvType)) {
-    // Functions can implicitly convert to their corresponding closure wrapper.
-    if (auto structMeta =
-            sugarDynCast<StructMetaType>(requiredType.extractMetaType())) {
-      StructType structTy = structMeta.getType();
-      auto target = valueExpr.ir.getIfPValue();
-      if (auto fnLiteral = sugarDynCast<FnLiteralTypeGeneratorType>(rvType))
-        target = PValue(fnLiteral.getSymbolConstantAttr());
-      if (shared.getClosureEmitter().isInflatedClosureForFnSymbol(target,
-                                                                  structTy)) {
-        return emitConstructorCall(
-            structTy,
-            CallOperands(CallSyntax::kTypeCall, expr, std::move(dest), {}));
-      }
-    }
+  // Functions can implicitly convert to their corresponding closure wrapper.
+  if (LIT::StructType structTy = getInflatedClosureTarget(
+          rvType, valueExpr.ir.getIfPValue(), requiredType, shared)) {
+    return emitConstructorCall(
+        structTy,
+        CallOperands(CallSyntax::kTypeCall, expr, std::move(dest), {}));
   }
 
   if (sugarIsa<ParamListType>(rvType) &&

@@ -238,8 +238,9 @@ static LogicalResult runLLVMOptPasses(llvm::Module &module,
   standardInstrumentations.registerCallbacks(pic, &moduleAnalysisMgr);
 
   TargetLibraryInfoImpl targetLibInfo(Triple(module.getTargetTriple()));
-  PassBuilder passBuilder(&targetMachine, PipelineTuningOptions(),
-                          /*PGOOpt=*/std::nullopt, &pic);
+  PassBuilder passBuilder(module.getContext(), &targetMachine,
+                          PipelineTuningOptions(), /*PGOOpt=*/std::nullopt,
+                          &pic);
 
   // Specially handle the alias analysis manager so that we can register
   // a custom pipeline of AA passes with it.
@@ -342,7 +343,8 @@ runLlcPasses(llvm::Module &module, CompilationOptions &options,
   }
 
   const_cast<TargetLoweringObjectFile *>(llvmTargetMachine.getObjFileLowering())
-      ->Initialize(machineModInfoPass->getMMI().getContext(), targetMachine);
+      ->initialize(machineModInfoPass->getMMI().getContext(), targetMachine,
+                   module);
 
   passMgr.run(module);
 
@@ -816,11 +818,13 @@ ErrorOr<std::unique_ptr<llvm::Module>>
 ObjectCompiler::lowerAllFuncsToLLVM(llvm::LLVMContext &ctx, ModuleOp module) {
   CompilerTimeTraceScope traceScope("lower-to-llvm");
 
+  // Declared before `mgr` so it outlives the pass manager reporting into it.
+  mlir::TimingScope timing = pmOptions.nestTimingScope("Lower to LLVM");
   mlir::PassManager mgr = createPassManager(pmOptions.operationName, &context);
 
   // Ignore potential error that could happen when `mojo` tool is called,
   // which does not register pass manager options.
-  (void)pmOptions.configurePassManager(mgr);
+  (void)pmOptions.configurePassManager(mgr, timing);
 
   backend.prepareModuleForLowering(module, options);
 
@@ -891,7 +895,10 @@ ObjectCompiler::emitArchiveParallelCompilation(
     if (strategy == SplitStrategy::PerFunction)
       splitPerFunction(std::move(llvmModule), handleSplit, symbolLinkageTypes);
     else
-      splitPerExported(std::move(llvmModule), handleSplit);
+      // A kernel module must stay self-contained to be loadable.
+      splitPerExported(std::move(llvmModule), handleSplit, symbolLinkageTypes,
+                       /*outlineSharedSubtrees=*/!backend.isOffload(),
+                       cpuDevice.getWorkQueue()->getParallelismLevel());
   }
   return cacheResults;
 }
@@ -1856,7 +1863,10 @@ ObjectCompiler::emitOffloadKernels(
         cachedResults.push_back(std::move(result.second));
       };
 
-  splitPerExported(std::move(llvmModule), handleSplit);
+  // Required by the signature; offload never outlines, so it stays empty.
+  llvm::StringMap<llvm::GlobalValue::LinkageTypes> unusedLinkageTypes;
+  splitPerExported(std::move(llvmModule), handleSplit, unusedLinkageTypes,
+                   /*outlineSharedSubtrees=*/false);
 
   auto result = AsyncRT::AsyncValueRef<
       DenseMap<uint64_t, DenseMap<EmitAs, BufferRef>>>::allocate(cpuDevice);

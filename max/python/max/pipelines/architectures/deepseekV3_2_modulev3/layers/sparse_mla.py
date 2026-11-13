@@ -16,31 +16,45 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
+from max import functional as F
 from max.driver import CPU
 from max.dtype import DType
-from max.experimental import functional as F
-from max.experimental.nn.common_layers import quant_ops
-from max.experimental.nn.common_layers.functional_kernels import (
-    mla_decode_graph,
-    mla_prefill_decode_graph,
+from max.graph import TensorValue, ops
+from max.nn.attention_mask import MHAMaskVariant
+from max.nn.common_layers import quant_ops
+from max.nn.common_layers.context_parallel import (
+    combine_partial_attention,
+    dcp_group_heads,
+    dcp_ranks,
+    dcp_view,
+    gather_columns,
+    split_selection,
+    to_dcp_mesh,
 )
-from max.experimental.nn.common_layers.kv_cache import PagedCacheValues
-from max.experimental.nn.common_layers.multi_latent_attention import (
+from max.nn.common_layers.kv_cache import PagedCacheValues
+from max.nn.common_layers.mesh_axis import DCP, TP
+from max.nn.common_layers.multi_latent_attention import (
     MLAPrefillMetadata,
 )
-from max.experimental.nn.common_layers.quant_mla import (
+from max.nn.common_layers.quant_mla import (
     QuantizedLatentAttention,
     tensor_parallel_latent_attention_with_rope,
 )
-from max.experimental.nn.common_layers.quant_tensor import FP8BlockTensor
-from max.experimental.sharding import DeviceMapping
-from max.experimental.tensor import Tensor
-from max.nn.attention import MHAMaskVariant
+from max.nn.common_layers.quant_tensor import FP8BlockTensor
+from max.nn.kernels import (
+    mla_decode_graph,
+    mla_decode_graph_cp,
+    mla_prefill_decode_graph,
+)
 from max.nn.quant_config import QuantConfig
+from max.tensor import Tensor
+from max.tensor.sharding import DeviceMapping, NamedMapping, Sharded
 
+from ...deepseekV3_2.layers.sparse_mla import sparse_selection_width
 from .indexer import Indexer
 
 logger = logging.getLogger("max.pipelines")
@@ -52,10 +66,11 @@ logger = logging.getLogger("max.pipelines")
 # than tripping the kernel's comptime assert.
 _SPARSE_PREFILL_SUPPORTED_HEADS = (64, 128)
 # GLM 5.2's TP-sharded counts (64 // {8, 4, 2}) route to the combined op over a
-# bfloat16 OR float8_e4m3fn latent cache.  The combined op's prefill arm takes
-# the sparse-prefill kernel for both cache dtypes, so the absorbed sparse path
-# -- not the dense unabsorbed FP8 prefill, whose extra Q/K/V requantization
-# cost accuracy -- runs for FP8-cache prefill at these head counts.
+# bfloat16, float8_e4m3fn or NVFP4 (uint8) latent cache.  The combined op's
+# prefill arm takes the sparse-prefill kernel for each cache dtype, so the
+# absorbed sparse path -- not the dense unabsorbed FP8 prefill, whose extra
+# Q/K/V requantization cost accuracy -- runs for FP8-cache prefill at these
+# head counts.
 _SPARSE_PREFILL_TP_SHARDED_HEADS = (8, 16, 32)
 
 # Master gate for the sparse-MLA *prefill* kernel. When False, prefill is
@@ -91,6 +106,7 @@ def _sparse_prefill_head_count_supported(
     return n_heads in _SPARSE_PREFILL_TP_SHARDED_HEADS and cache_dtype in (
         DType.bfloat16,
         DType.float8_e4m3fn,
+        DType.uint8,
     )
 
 
@@ -99,11 +115,54 @@ def _placed_like(scale: Tensor, weight: Tensor) -> Tensor:
 
     ``scale`` and ``weight`` share rank and lead with the head axis, so the
     weight's mapping hands each device exactly its own heads' scales. A
-    replicated-to-sharded move is a local slice, not a collective.
+    replicated-to-sharded move is a local slice, not a collective. A weight
+    on a DCP view (decode context parallelism smaller than TP) takes its
+    scale onto the view first, which moves no data.
     """
     if weight.mesh.num_devices == 1:
         return scale
-    return scale.to(weight.mapping)
+    return to_dcp_mesh(scale, weight.mesh).to(weight.mapping)
+
+
+def _head_sharded(t: Tensor) -> Tensor:
+    """Shards ``t``'s leading head axis over every attention TP rank.
+
+    On a DCP view that is the ``tp`` axis of groups and each group's
+    ``dcp`` axis; on a model mesh, its ``tp`` axis. A replicated-to-sharded
+    move along an axis is a local slice, not a collective.
+    """
+    mesh = t.mesh
+    names: tuple[str, ...] = (TP, DCP) if DCP in mesh.axis_names else (TP,)
+    if not any(name in mesh.axis_names for name in names):
+        names = mesh.axis_names
+    return t.to(
+        DeviceMapping(
+            mesh,
+            tuple(
+                Sharded(0) if name in names else p
+                for name, p in zip(mesh.axis_names, t.placements, strict=True)
+            ),
+        )
+    )
+
+
+def _zero_prefill_plan(
+    input_row_offsets: TensorValue,
+) -> tuple[TensorValue, TensorValue, TensorValue]:
+    """Returns zeroed outputs shaped like a one-chunk dense prefill plan."""
+    if input_row_offsets.dtype != DType.uint32:
+        raise ValueError("sparse metadata requires uint32 input row offsets")
+    offsets = ops.broadcast_to(
+        ops.constant(0, DType.uint32, device=input_row_offsets.device),
+        (1, input_row_offsets.shape[0]),
+    )
+    lengths = ops.broadcast_to(
+        ops.constant(0, DType.int32, device=input_row_offsets.device), (1,)
+    )
+    return offsets, offsets, lengths
+
+
+_sparse_prefill_plan = F.functional(_zero_prefill_plan)
 
 
 class QuantizedSparseLatentAttentionWithRope(QuantizedLatentAttention):
@@ -124,13 +183,30 @@ class QuantizedSparseLatentAttentionWithRope(QuantizedLatentAttention):
         skip_topk: bool = False,
         indexer_rope_interleave: bool = False,
         indexer_quant_config: QuantConfig,
+        dcp_size: int = 1,
+        dcp_interleave: int = 1,
+        dcp_q_replicate: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        self.dcp_size = dcp_size
+        self.dcp_interleave = dcp_interleave
+        # Under DCP every rank attends all of its group's heads. With
+        # ``dcp_q_replicate`` it computes them itself from replicated ``q_b``
+        # and ``w_kc`` weights; otherwise each rank absorbs its own TP heads
+        # and the group all-gathers the absorbed queries, as vLLM's
+        # ``dcp_q_replicate=False`` does.
+        self.dcp_q_replicate = dcp_q_replicate
 
         if self.q_lora_rank is None:
             raise ValueError(
                 "q_lora_rank is required for sparse latent attention"
+            )
+        if dcp_size > 1 and not dcp_q_replicate and self.quantized:
+            raise NotImplementedError(
+                "decode context parallelism with a gathered query absorbs "
+                "each rank's heads with BF16 MLA up-projections; FP8 ones "
+                "need dcp_q_replicate=True"
             )
         self._b_scale_granularity = 0
         if self.quantized:
@@ -171,6 +247,8 @@ class QuantizedSparseLatentAttentionWithRope(QuantizedLatentAttention):
                 q_lora_rank=self.q_lora_rank,
                 rope_interleaved=indexer_rope_interleave,
                 quant_config=indexer_quant_config,
+                dcp_size=dcp_size,
+                dcp_interleave=dcp_interleave,
             )
 
     @property
@@ -278,11 +356,34 @@ class QuantizedSparseLatentAttentionWithRope(QuantizedLatentAttention):
         ).reshape((-1, self.kv_lora_rank // self._b_scale_granularity))
         return w_k, _placed_like(scale, w_k)
 
+    def create_mla_prefill_metadata(
+        self, input_row_offsets: Tensor, kv_collection: PagedCacheValues
+    ) -> MLAPrefillMetadata:
+        """Creates unused dense metadata fields for the sparse graph signature.
+
+        Sparse kernels gather physical cache rows in both prefill and decode,
+        so the dense planner, whose budget a valid batch's page-aligned
+        aggregate context can exceed, never runs.
+        """
+        replicated = DeviceMapping.replicated(input_row_offsets.mesh)
+        buffer_row_offsets, cache_offsets, buffer_lengths = (
+            value.rebind_mapping(replicated)
+            for value in _sparse_prefill_plan(input_row_offsets)
+        )
+        return MLAPrefillMetadata(
+            buffer_row_offsets=buffer_row_offsets,
+            cache_offsets=cache_offsets,
+            buffer_lengths=buffer_lengths,
+        )
+
     def _effective_graph_mode(self) -> str:
         """Graph mode after the sparse-prefill kernel's head-count gating."""
         mode = self.graph_mode
-        if mode == "decode":
-            return mode
+        if mode == "decode" or self.dcp_size > 1:
+            # Under decode context parallelism every step runs the decode
+            # kernel, the one that returns the LSE the ranks merge by and
+            # reads per-token selection lengths.
+            return "decode"
         if not _ENABLE_SPARSE_MLA_PREFILL_KERNEL:
             _warn_prefill_kernel_disabled()
             return "decode"
@@ -316,7 +417,10 @@ class QuantizedSparseLatentAttentionWithRope(QuantizedLatentAttention):
         *,
         sparse_indices: Tensor | None = None,
         sparse_indices_stride: int | None = None,
+        selection_lag: int = 0,
     ) -> Tensor:
+        if sparse_indices is None:
+            raise ValueError("sparse attention requires physical sparse rows")
         attn_kwargs: dict[str, Any] = {
             "q": xq,
             "kv": kv,
@@ -373,20 +477,34 @@ class QuantizedSparseLatentAttentionWithRope(QuantizedLatentAttention):
             attn_kwargs["w_uv_scale"] = w_uv_scale
         assert kv_collection.attention_dispatch_metadata is not None
         attn_kwargs["scalar_args"] = kv_collection.attention_dispatch_metadata
+
+        if self.dcp_size > 1:
+            # Under DCP every MTP draft step runs its own indexer
+            # (``Glm5_1MTPProposer`` declares no reuse), so no caller lags a
+            # selection here. A lagged reuse measurably lowered acceptance
+            # under DCP for a reason not yet understood, so it stays refused.
+            if selection_lag != 0:
+                raise NotImplementedError(
+                    "decode context parallelism takes no selection_lag: a "
+                    "draft step must run its own indexer, because reusing a "
+                    "lagged selection lowered MTP acceptance under DCP for an "
+                    "unexplained reason"
+                )
+            return self._mla_dcp(attn_kwargs, sparse_indices, xq)
+
+        # The split-K count only the non-DCP ops take; the DCP op sizes its
+        # partitions from ``split_len_bound``.
         assert kv_collection.mla_num_partitions is not None
         attn_kwargs["num_partitions_scalar"] = kv_collection.mla_num_partitions
-
-        sparse_kw: dict[str, Any] = {}
-        if sparse_indices is not None:
-            sparse_kw = {
-                "sparse_indices": sparse_indices,
-                "physical_indices": True,
-                "sparse_indices_stride": sparse_indices_stride,
-                # The op always passes a no-op sink; the AMD sparse arms
-                # reject one unless it is declared inert.
-                "sparse_attn_sink_inert": True,
-            }
-
+        sparse_kw: dict[str, Any] = {
+            "sparse_indices": sparse_indices,
+            "physical_indices": True,
+            "sparse_indices_stride": sparse_indices_stride,
+            "selection_lag": selection_lag,
+            # The op always passes a no-op sink; the AMD sparse arms
+            # reject one unless it is declared inert.
+            "sparse_attn_sink_inert": True,
+        }
         if effective_graph_mode == "decode":
             result = mla_decode_graph(**attn_kwargs, **sparse_kw)
         else:
@@ -396,6 +514,103 @@ class QuantizedSparseLatentAttentionWithRope(QuantizedLatentAttention):
         result = result.rebind_mapping(xq.mapping)
 
         return result.reshape((result.shape[0], self.n_heads * self.v_head_dim))
+
+    def _mla_dcp(
+        self,
+        attn_kwargs: Mapping[str, Any],
+        selection: Tensor,
+        xq: Tensor,
+    ) -> Tensor:
+        """Attends this rank's share of the keys and merges the ranks.
+
+        ``selection`` packs each token's owned rows with their count (see
+        ``context_parallel.merge_topk``); over an NVFP4 cache the rows are
+        the value rows then their scale-pool rows. Every rank attends all of
+        its group's heads over its own rows, stores only the positions it
+        owns, and returns its partial output and LSE; the merge leaves each
+        rank its TP heads for the head-sharded ``o_proj``.
+
+        With BF16 weights the ranks merge the latent outputs and each applies
+        its own heads' ``w_vc`` afterwards, as vLLM and SGLang do; FP8
+        weights apply ``w_vc`` in the kernel before the merge.
+        """
+        width = sparse_selection_width(self.kv_params, self.index_topk)
+        rows, lengths = split_selection(selection, width)
+        latent = not self.quantized
+        # The decode op runs on the model mesh with the caches. A replicated
+        # query's weights shard by group on the DCP view, where each device's
+        # shard is its group's heads; on the model mesh they are Unknown.
+        kwargs = {
+            name: to_dcp_mesh(value, xq.mesh)
+            if isinstance(value, Tensor) and name.startswith("w_")
+            else value
+            for name, value in attn_kwargs.items()
+        }
+        if not self.dcp_q_replicate:
+            kwargs["q"] = self._gathered_latent_q(xq, kwargs["w_uk"])
+        out, lse = mla_decode_graph_cp(
+            **kwargs,
+            sparse_indices=rows,
+            sparse_lengths=lengths,
+            sparse_indices_stride=width,
+            # Each rank holds about 1/dcp of the selected rows; the split-K
+            # grid only needs a bound, correctness comes from the lengths.
+            split_len_bound=-(-self.index_topk // self.dcp_size) + 16,
+            dcp_size=self.dcp_size,
+            dcp_interleave=self.dcp_interleave,
+            dcp_rank=dcp_ranks(xq.mesh, self.dcp_size),
+            q_absorbed=not self.dcp_q_replicate,
+            latent_output=latent,
+        )
+        # The partials keep ``xq``'s token placement off the DCP axis, which
+        # lets the merged heads keep it for ``o_proj`` on a ``(dp, tp)`` mesh.
+        merged = combine_partial_attention(out, lse, self.dcp_size)
+        if latent:
+            merged = self._apply_w_vc(merged, attn_kwargs["w_uv"])
+        return merged.reshape(
+            (merged.shape[0], merged.shape[1] * self.v_head_dim)
+        )
+
+    def _gathered_latent_q(self, xq: Tensor, w_uk: Tensor) -> Tensor:
+        """Absorbs this rank's query heads and all-gathers the group's.
+
+        ``xq`` and ``w_uk`` are head-sharded as under tensor parallelism.
+        Each rank projects its heads' ``q_nope`` through ``w_kc`` and keeps
+        their unrotated rope part, ``[T, H / tp, kv_lora_rank + rope]``;
+        the all-gather leaves every rank its DCP group's heads (all ``H``
+        when the group spans TP), which the decode op rotates and attends
+        without reading ``w_uk``.
+        """
+        nope = self.qk_nope_head_dim
+        width = self.kv_lora_rank + self.qk_rope_head_dim
+        # [H, T, nope] @ [H, nope, kv_lora_rank] -> [H, T, kv_lora_rank]; both
+        # sides are head-sharded, so each rank absorbs only its own heads.
+        latent = F.matmul(
+            F.permute(xq[:, :, :nope], [1, 0, 2]), F.permute(w_uk, [0, 2, 1])
+        )
+        absorbed = F.concat(
+            [F.permute(latent, [1, 0, 2]), xq[:, :, nope:]], axis=2
+        )
+        local = absorbed.reshape((absorbed.shape[0], absorbed.shape[1] * width))
+        gathered = gather_columns(local, self.dcp_size)
+        heads = dcp_group_heads(xq.mesh, self.n_heads, self.dcp_size)
+        return gathered.reshape((gathered.shape[0], heads, width))
+
+    def _apply_w_vc(self, merged: Tensor, w_uv: Tensor) -> Tensor:
+        """Projects each rank's merged latent heads through their ``w_vc``.
+
+        ``merged`` is ``[T, H / tp, kv_lora_rank]``, head-sharded over the
+        ``tp`` axis. ``w_uv`` is ``[H, v_head_dim, kv_lora_rank]``:
+        head-sharded like ``merged`` with a gathered query; with a
+        replicated one, replicated within each DCP group on the mesh's DCP
+        view. A ``w_uv`` that is not yet head-sharded is resharded by head
+        first, which each rank does by slicing its own rows, with no
+        communication.
+        """
+        w = to_dcp_mesh(_head_sharded(w_uv), merged.mesh)
+        # [H, T, kv_lora_rank] @ [H, kv_lora_rank, v] -> [H, T, v]
+        out = F.matmul(F.permute(merged, [1, 0, 2]), F.permute(w, [0, 2, 1]))
+        return F.permute(out, [1, 0, 2])
 
     def forward(
         self,
@@ -409,17 +624,39 @@ class QuantizedSparseLatentAttentionWithRope(QuantizedLatentAttention):
         prev_topk_indices: Tensor | None = None,
         reuse_prev_topk: bool = False,
         indexer_layer_idx: Tensor | None = None,
+        selection_lag: int = 0,
     ) -> tuple[Tensor, Tensor]:
+        """Returns the attention output and the top-k selection it used.
+
+        ``selection_lag`` is the number of positions between the token a
+        reused selection was computed for and this call's token.
+        """
+        if selection_lag != 0 and not reuse_prev_topk:
+            raise ValueError(
+                f"selection_lag={selection_lag} describes a reused selection,"
+                " but reuse_prev_topk is False."
+            )
         q_lora_rank = self.q_lora_rank
         assert q_lora_rank is not None  # enforced in __init__
         qkv = quant_ops.matmul(x, self.wqkv)
         q_a_out, kv = qkv.split([q_lora_rank, self.cache_head_dim], axis=1)
         q_a_normed = self.q_a_layernorm(q_a_out)
-        xq = quant_ops.matmul(q_a_normed, self.q_b_proj)
+        # Under decode context parallelism with a replicated query, ``q_b``
+        # shards by DCP group on the mesh's DCP view, and each device
+        # computes its group's heads; back on the model mesh they are
+        # ``Unknown`` unless one group spans TP.
+        q_b_mesh = self.q_b_proj.mesh
+        xq = to_dcp_mesh(
+            quant_ops.matmul(to_dcp_mesh(q_a_normed, q_b_mesh), self.q_b_proj),
+            q_a_normed.mesh,
+        )
+        n_heads = self.n_heads
+        if self.dcp_size > 1 and self.dcp_q_replicate:
+            n_heads = dcp_group_heads(xq.mesh, n_heads, self.dcp_size)
 
         # Explicit token dim: the shape rule cannot prove a ``-1`` leading
         # dim against a per-shard (data-parallel) token count.
-        xq = xq.reshape((xq.shape[0], self.n_heads, self.qk_head_dim))
+        xq = xq.reshape((xq.shape[0], n_heads, self.qk_head_dim))
 
         freqs_cis = F.cast(freqs_cis, xq.dtype)
 
@@ -459,7 +696,10 @@ class QuantizedSparseLatentAttentionWithRope(QuantizedLatentAttention):
             self.kv_a_proj_layernorm,
             mla_prefill_metadata,
             sparse_indices=topk_indices,
-            sparse_indices_stride=self.index_topk,
+            sparse_indices_stride=sparse_selection_width(
+                self.kv_params, self.index_topk
+            ),
+            selection_lag=selection_lag,
         )
 
         return self.o_proj(attn_out), topk_indices
@@ -478,18 +718,40 @@ def tensor_parallel_sparse_latent_attention_with_rope(
     ``num_devices`` only gates the changes that depend on the head axis really
     being split.
     """
-    tensor_parallel_latent_attention_with_rope(layer)
+    if layer.dcp_size > 1 and layer.dcp_q_replicate:
+        # Decode context parallelism with a replicated query: every rank of a
+        # DCP group computes all of the group's queries and absorbs them
+        # itself. The Q and KV up-projections shard by head across the
+        # groups and replicate within each, along the ``tp`` axis of the
+        # mesh's DCP view, so with one group spanning TP they stay whole.
+        # ``o_proj`` is head-sharded over every rank, and each rank applies
+        # only its own heads' rows of ``w_vc`` after the merge: a group's
+        # merge leaves each rank its tensor-parallel heads.
+        mesh = layer.o_proj.weight.mesh
+        view = dcp_view(mesh, layer.dcp_size)
+        layer.q_b_proj = layer.q_b_proj.to(NamedMapping(view, (TP, None)))
+        layer.kv_b_proj = layer.kv_b_proj.to(NamedMapping(view, (TP, None)))
+        layer.o_proj.weight = layer.o_proj.weight.to(
+            NamedMapping(mesh, (None, TP))
+        )
+    else:
+        if layer.dcp_size > 1:
+            # With a gathered query every weight shards as under tensor
+            # parallelism; each DCP group all-gathers its absorbed query
+            # heads.
+            dcp_view(layer.o_proj.weight.mesh, layer.dcp_size)
+        tensor_parallel_latent_attention_with_rope(layer)
 
     if num_devices > 1 and layer._ragged_scales:
         # The per-head scale gather indexes ``kv_b_proj``'s scale by global
         # head, and per-head rows straddle its blocks, so a row shard of the
         # scale is not a head shard. Keep the (few-dozen-row) scale whole on
-        # every device; the gathered per-head scales are then sharded with
-        # their weights.
+        # every device of its weight's mesh; the gathered per-head scales
+        # are then sharded with their weights.
         kv_b_proj = layer.kv_b_proj
         assert isinstance(kv_b_proj, FP8BlockTensor)
         kv_b_proj.weight_scale_inv = kv_b_proj.weight_scale_inv.to(
-            DeviceMapping.replicated(kv_b_proj.mesh)
+            DeviceMapping.replicated(kv_b_proj.weight.mesh)
         )
 
     return layer

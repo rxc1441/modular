@@ -100,6 +100,12 @@ bool LIT::isVariadicOfTypeExpr(TypedAttr attr) {
 /// forms are: "imm expr", "mut expr", "mut=<expr>, expr" and "muttoimm expr"
 /// without quotes.
 void LIT::printOriginParamValue(AsmPrinter &p, TypedAttr value) {
+  KGENParamPrinter printer = KGENParamPrinter::createDiagnosticPrinter();
+  printOriginParamValue(p, value, printer);
+}
+
+void LIT::printOriginParamValue(AsmPrinter &p, TypedAttr value,
+                                KGENParamPrinter &printer) {
   // If the type is sugared, then we don't want to sugar this operation because
   // round tripping would lose the sugar.
   if (auto castVal = dyn_cast<OriginMutCastAttr>(value)) {
@@ -111,7 +117,7 @@ void LIT::printOriginParamValue(AsmPrinter &p, TypedAttr value) {
         if (type.isMutableKnown(false) && srcType.isMutableKnown(true)) {
           p << "muttoimm ";
           // Now that the type is specified, print the origin value itself.
-          printParamValue(p, castVal.getOperand());
+          printer.printParamValue(p, castVal.getOperand());
           return;
         }
       }
@@ -123,12 +129,12 @@ void LIT::printOriginParamValue(AsmPrinter &p, TypedAttr value) {
     p << (boolAttr.getAsBool() ? "mut " : "imm ");
   } else {
     p << "mut=";
-    printParamValue(p, mutability);
+    printer.printParamValue(p, mutability);
     p << ", ";
   }
 
   // Now that the type is specified, print the origin value itself.
-  printParamValue(p, value);
+  printer.printParamValue(p, value);
 }
 
 void OriginPrinter::printParam(raw_ostream &os, TypedAttr param) const {
@@ -311,7 +317,7 @@ void OriginPrinter::print(raw_ostream &os, TypedAttr param,
     return;
   }
 
-  param.dump();
+  llvm::errs() << param << "\n";
   llvm_unreachable("unknown origin parameter");
 }
 
@@ -924,7 +930,7 @@ Attribute IndexToDeclRefRemapper::tryReplace(Attribute attr, size_t depth) {
   if (auto ref = dyn_cast<ParamIndexRefAttr>(attr)) {
     if (ref.getDepth() == depth) {
       return ParamDeclRefAttr::get(paramListAttr.getName(ref.getIndex()),
-                                   replace(ref.getType()));
+                                   replaceImpl(ref.getType(), depth));
     }
   }
 
@@ -1055,11 +1061,7 @@ TriBool LIT::isPropositionImplied(ConstraintAttr proposition,
   return isPropositionImplied(reboundProposition, canonAssumptions);
 }
 
-/// Visit each TypeConformsToTraitAttr found in a constraint proposition.
-/// Canonical AND is already flattened to a single n-ary node, so a single
-/// top-level loop over its operands is sufficient. OR / NOT are not visited
-/// since they are not definite knowledge.
-static void forEachConformsToInProposition(
+void LIT::forEachConformsToInProposition(
     TypedAttr proposition,
     llvm::function_ref<void(TypeConformsToTraitAttr)> callback) {
   proposition = getCanonicalAttr(proposition);

@@ -25,26 +25,26 @@ from max.graph import (
     DeviceRef,
     Graph,
     ShardingStrategy,
-    TensorType,
     TensorValue,
     Type,
     Value,
     ops,
 )
 from max.graph import Module as GraphModule
-from max.nn.comm.allreduce import Allreduce
-from max.nn.embedding import Embedding
 from max.nn.kv_cache import KVCacheParams, MultiKVCacheParams, PagedCacheValues
-from max.nn.layer import LayerList, Module
-from max.nn.linear import MLP, ColumnParallelLinear
-from max.nn.moe import MoEQuantized
-from max.nn.norm.rms_norm import RMSNorm
-from max.nn.rotary_embedding import RotaryEmbedding
-from max.nn.transformer import ReturnHiddenStates, forward_sequential_layers
-from max.nn.transformer.distributed_transformer import (
+from max.nn.legacy.comm.allreduce import Allreduce
+from max.nn.legacy.embedding import Embedding
+from max.nn.legacy.layer import LayerList, Module
+from max.nn.legacy.linear import MLP, ColumnParallelLinear
+from max.nn.legacy.moe import MoEQuantized
+from max.nn.legacy.norm.rms_norm import RMSNorm
+from max.nn.legacy.rotary_embedding import RotaryEmbedding
+from max.nn.legacy.transformer import DecoderOutputs, forward_sequential_layers
+from max.nn.legacy.transformer.distributed_transformer import (
     DistributedLogitsPostprocessMixin,
     forward_sharded_layers,
 )
+from max.nn.outputs import ReturnHiddenStates
 from max.pipelines.lib.interfaces.batch_processor import (
     ragged_batch_inputs,
     signal_inputs,
@@ -96,6 +96,7 @@ class MiMoV2DecoderLayer(Module):
         freqs_cis: Sequence[TensorValue],
         input_row_offsets: Sequence[TensorValue],
     ) -> list[TensorValue]:
+        """Runs the layer over its sharded hidden states."""
         norm_xs = forward_sharded_layers(self.input_layernorm_shards, xs)
         attn_out = [
             shard(
@@ -194,6 +195,8 @@ class MiMoV2(DistributedLogitsPostprocessMixin, Module):
                 has_sinks=config.sinks[group],
                 quant_config=config.quant.dense,
                 devices=config.devices,
+                fused_sliding_qkv=config.fused_sliding_qkv,
+                fused_full_qkv=config.fused_full_qkv,
             )
             self.kv_layer_indices.append(group_layer_counts[group])
             group_layer_counts[group] += 1
@@ -240,19 +243,15 @@ class MiMoV2(DistributedLogitsPostprocessMixin, Module):
         The order is GPT OSS's, so its batching feeds this graph.
 
         Returns:
-            The input types under ``batch``, ``row_offsets`` (one per
-            device), ``signals`` and ``kv``, in graph order.
+            The input types under ``batch`` (whose ``row_offsets`` are one
+            per device), ``signals`` and ``kv``, in graph order.
         """
         devices = list(self.devices)
         return OrderedDict(
             batch=ragged_batch_inputs(
-                devices[0], ("tokens", "return_n_logits")
-            ),
-            row_offsets=tuple(
-                TensorType(
-                    DType.uint32, shape=["input_row_offsets_len"], device=device
-                )
-                for device in devices
+                devices[0],
+                ("tokens", "return_n_logits", "row_offsets"),
+                row_offsets_devices=devices,
             ),
             signals=signal_inputs(devices),
             kv=self.kv_params.get_symbolic_inputs(),
@@ -291,7 +290,7 @@ class MiMoV2(DistributedLogitsPostprocessMixin, Module):
             tokens: Value[Any],
             return_n_logits: Value[Any],
             *rest: Value[Any],
-        ) -> tuple[TensorValue, ...]:
+        ) -> DecoderOutputs:
             sliding_kv, full_kv = self.kv_params.unflatten_basic_kv_tree(
                 iter(rest[2 * n :])
             )
@@ -333,7 +332,8 @@ class MiMoV2(DistributedLogitsPostprocessMixin, Module):
         full_kv_collections: Sequence[PagedCacheValues],
         return_n_logits: TensorValue,
         input_row_offsets: Sequence[TensorValue],
-    ) -> tuple[TensorValue, ...]:
+    ) -> DecoderOutputs:
+        """Runs the model over the graph inputs."""
         h_embed = self.embed_tokens(tokens)
         # A broadcast over the signal buffers, not a GPU-to-GPU transfer: the
         # transfer makes one device's stream wait on another's, which device

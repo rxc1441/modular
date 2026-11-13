@@ -138,9 +138,6 @@ struct LITLowerer {
         typeType(TypeType::get(
             symbolTables.getTopLevelSymbolTable().getOp()->getContext())) {}
 
-  /// Given a function, check to see if it is a top-level function.  If not,
-  /// lower it to a ParamDeclareRegionOp.
-  void lowerNestedFunction(FnOp func);
   /// Lower LIT dialect operations in a function body.
   void lowerLITOps(FnOp func, bool &hadErrors);
 
@@ -219,9 +216,10 @@ void LITLowerer::lowerLITOps(FnOp func, bool &hadErrors) {
     } else if (auto loadConsume = dyn_cast<LoadConsumeOp>(op)) {
       b.replaceOpWithNewOp<RefLoadOp>(loadConsume, loadConsume.getRef());
     } else if (auto call = dyn_cast<LIT::CallOp>(op)) {
-      if (auto symbolCst = dyn_cast<SymbolConstantAttr>(call.getCallee())) {
-        b.replaceOpWithNewOp<KGEN::CallOp>(call, call.getResultTypes(),
-                                           symbolCst, call.getOperands(),
+      auto callee = FuncSymbolGenerator::dynCast(call.getCallee());
+      if (callee && callee.isFullyBound()) {
+        b.replaceOpWithNewOp<KGEN::CallOp>(call, call.getResultTypes(), callee,
+                                           call.getOperands(),
                                            call.getTailKindAttr());
       } else {
         b.replaceOpWithNewOp<KGEN::CallParamOp>(
@@ -240,8 +238,6 @@ void LITLowerer::lowerLITOps(FnOp func, bool &hadErrors) {
                                          call.getOperands());
     } else if (auto returnOp = dyn_cast<ErrorReturnOp>(op)) {
       b.replaceOpWithNewOp<HLCF::ReturnOp>(returnOp, returnOp.getResult());
-    } else if (auto funcOp = dyn_cast<FnOp>(op)) {
-      lowerNestedFunction(funcOp);
     }
   });
 }
@@ -381,35 +377,6 @@ LITLowerer::lowerFunction(FnOp func, ArrayRef<ParamDeclAttr> parentInputParams,
   getTopLevelSymbolTable().insert(newFunc, mainSymbolTablePosIter);
   func.erase();
   return success();
-}
-
-void LITLowerer::lowerNestedFunction(FnOp func) {
-  // Process a nested function by lowering it straight to a
-  // `kgen.param.declare.region`. Nested functions are denoted with an
-  // parameter declaration on the function declaration.
-  ParamDeclAttr decl = func.getParamDeclAttr();
-  assert(decl && "expected nested function to declare a parameter");
-
-  ImplicitLocOpBuilder b(func.getLoc(), func);
-
-  // The new param.declare.region will drop implicit lifetimes.
-  SmallVector<ParamDeclAttr> inputParams;
-  llvm::append_range(inputParams, extractImplicitOriginParams(func));
-  removeSingletonParamDecls(singletonTypeHelper, inputParams);
-
-  StringAttr sourceName = func.getSourceNameAttr();
-  if (!sourceName)
-    sourceName = decl.getName();
-  auto region = ParamDeclareRegionOp::create(
-      b, /*sym_name=*/nullptr, /*sym_visibility=*/nullptr, decl, sourceName,
-      func.getFuncTypeGenerator(), func.getFunctionType(), inputParams,
-      func.getInlineLevelAttr(), func.getLinkageNameAttr(), func.getFnAttrs(),
-      func.getFnArgAttrs());
-  // The convenience builder only takes a level, so an unfolded
-  // `@inline(expr)` has to be carried over separately.
-  region.setInlineLevelAttr(func.getInlineLevelAttr());
-  region.getBodyRegion().takeBody(func.getBodyRegion());
-  func.erase();
 }
 
 LogicalResult
@@ -952,11 +919,11 @@ static LogicalResult lowerAttributesAndTypes(
   auto *debugInfoDialect =
       op->getContext()->getLoadedDialect<DebugInfo::DebugInfoDialect>();
 
-  auto removeSingletonParams = [&](auto attr) -> decltype(attr) {
+  auto removeSingletonParams = [&](FuncSymbolAttr attr) -> FuncSymbolAttr {
     SymbolRefAttr flatRef =
         cast<SymbolRefAttr>(replacer.replace(attr.getSymbol()));
     // Check the name & the number of params to ensure we don't operate on
-    // SymbolConstantAttrs/FuncSymbolAttr that have already been processed.
+    // FuncSymbolAttrs that have already been processed.
     if (auto it = symbolDroppedParamDecls.find(flatRef.getLeafReference());
         it != symbolDroppedParamDecls.end() &&
         it->second.size() == attr.getParamValues().size()) {
@@ -964,9 +931,8 @@ static LogicalResult lowerAttributesAndTypes(
       for (auto [idx, value] : llvm::enumerate(attr.getParamValues()))
         if (!it->second[idx])
           remainingParams.push_back(cast<TypedAttr>(replacer.replace(value)));
-      return decltype(attr)::get(
-          flatRef,
-          cast<decltype(attr.getType())>(replacer.replace(attr.getType())),
+      return FuncSymbolAttr::get(
+          flatRef, cast<FuncType>(replacer.replace(attr.getType())),
           remainingParams);
     }
     return nullptr;
@@ -981,11 +947,6 @@ static LogicalResult lowerAttributesAndTypes(
         if (TypedAttr value =
                 singletonTypeHelper.getSingletonValue(attr.getType()))
           return std::make_pair(value, WalkResult::advance());
-
-        // Remove singleton parameter values from SymbolConstantAttr.
-        if (auto symCst = dyn_cast<SymbolConstantAttr>(attr))
-          if (auto newSymCst = removeSingletonParams(symCst))
-            return std::make_pair(newSymCst, WalkResult::skip());
 
         // Remove singleton parameter values from FuncSymbolAttr.
         if (auto funcSym = dyn_cast<FuncSymbolAttr>(attr))
@@ -1657,6 +1618,27 @@ static void populateTypeDomainRules(StructDecls &decls,
         return TypeParamAttr::get(*typeValueOr, *mlirTypeOr, *typeOr);
       });
 
+  // A KGEN struct with no domain yet is in a type-domain position. One the
+  // value domain already claimed keeps its domain.
+  // FIXME(MOCO-5118): See `StructDomain::Unset`.
+  replacer.asType.addRule([&replacer](
+                              KGEN::StructType type) -> FailureOr<Type> {
+    auto variadicOr =
+        replacer.asType.replaceParameter(type.getElementTypesVariadic());
+    auto isMemoryOnlyOr =
+        replacer.asType.replaceParameter(type.getIsMemoryOnly());
+    auto minAlignmentOr =
+        replacer.asType.replaceParameter(type.getMinAlignment());
+    if (failed(variadicOr) || failed(isMemoryOnlyOr) || failed(minAlignmentOr))
+      return failure();
+    StructDomain domain = type.getDomain() == StructDomain::Unset
+                              ? StructDomain::Layout
+                              : type.getDomain();
+    return KGEN::StructType::get(type.getContext(), *variadicOr,
+                                 *isMemoryOnlyOr, *minAlignmentOr,
+                                 type.getIsParamPack(), domain);
+  });
+
   // NOTE: Downcast becomes an no-op after lower-lit. However, we should
   // probably keep the attr till elaboration time after we preserve traits
   // properly in KGEN for a better error message.
@@ -1718,9 +1700,10 @@ static void populateTypeDomainRules(StructDecls &decls,
       return failure();
     auto mapped =
         ParamOperatorAttr::get(POC::VariadicPtrMap, *variadicOr, *addrSpaceOr);
-    return KGEN::StructType::get(ref.getContext(), mapped,
-                                 /*memOnly=*/false, /*minAlign*/ {},
-                                 /*isParamPack=*/true);
+    return KGEN::StructType::getLayoutDomain(ref.getContext(), mapped,
+                                             /*isMemoryOnly=*/{},
+                                             /*minAlignment=*/{},
+                                             /*isParamPack=*/true);
   });
 
   // !lit.ref -> !kgen.pointer
@@ -1898,6 +1881,17 @@ static void populateValueDomainRules(StructDecls &decls,
   replacer.asValue.addRule([=](TraitType traitType) -> FailureOr<Type> {
     return TypeValueType::get(
         TraitInstanceRefAttr::get(ctx, traitType.getSymbols(), typeType));
+  });
+
+  // A KGEN struct with no domain yet is in a value-domain position. Its
+  // elements are lowered when the type domain descends into this result.
+  // FIXME(MOCO-5118): See `StructDomain::Unset`.
+  replacer.asValue.addRule([](KGEN::StructType type) -> FailureOr<Type> {
+    if (type.getDomain() != StructDomain::Unset)
+      return type;
+    return KGEN::StructType::getValueDomain(
+        type.getContext(), type.getElementTypesVariadic(),
+        type.getIsMemoryOnly(), type.getMinAlignment(), type.getIsParamPack());
   });
 
   // A struct reference becomes a generator reference over the same parameter
@@ -2080,6 +2074,14 @@ static TypedAttr getAlignmentFromType(Type type, LITTypeLowerer &b) {
 
 static Value lowerOp(VarDeclOp op, VarDeclOpAdaptor adaptor,
                      LITTypeLowerer &b) {
+  // TODO: Storage outside the default address space needs a target-specific
+  // allocation rather than a stack slot; reject it until that lowering exists.
+  if (!op.getType().isDefaultAddrSpace()) {
+    op.emitError("variables outside the default address space are not yet "
+                 "supported");
+    return {};
+  }
+
   // Lower a lit.var.decl to pop.stack_allocation.
   // Check if the element type is a struct with explicit alignment.
   TypedAttr alignment = getAlignmentFromType(op.getType().getElementType(), b);
@@ -2269,6 +2271,15 @@ static Value lowerOp(RefPackFromPointerPackOp op,
   return adaptor.getPack();
 }
 
+// lit.ref.pack.concat => kgen.struct.concat
+static Value lowerOp(RefPackConcatOp op, RefPackConcatOpAdaptor adaptor,
+                     LITTypeLowerer &b) {
+  auto typeOr = b.asType.replace(op.getType());
+  if (failed(typeOr))
+    return nullptr;
+  return StructConcatOp::create(b, op.getLoc(), *typeOr, adaptor.getPacks());
+}
+
 static Value lowerVersionOp(Operation *op, int64_t number, LITTypeLowerer &b) {
   return ParamConstantOp::create(
       b, op->getLoc(),
@@ -2370,7 +2381,7 @@ static LogicalResult lowerLITTypes(ModuleOp module, StructDecls &state,
               RefFromPointerREPLOp, RefToKgenPtrOp, RefFromKgenPtrOp,
               RefStructGEROp, RefLoadOp, RefStoreOp, MemcpyOp, RebindOp,
               RefPackCreateOp, RefPackExtractOp, RefPackFromPointerPackOp,
-              VarDeclOp, VarLifetimeStartOp, VarLifetimeEndOp,
+              RefPackConcatOp, VarDeclOp, VarLifetimeStartOp, VarLifetimeEndOp,
               MojoVersionMajorOp, MojoVersionMinorOp, MojoVersionPatchOp>(
             [&](auto op) { return b.materializeLowering(op); })
         .Default([&](auto op) { return success(); });

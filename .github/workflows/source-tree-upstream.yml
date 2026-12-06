@@ -12,11 +12,11 @@ permissions:
 
 jobs:
   sync:
-    if: ${{ github.repository == 'rcghpge/modular' }}
+    if: ${{ github.repository == 'rxc1441/modular' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false

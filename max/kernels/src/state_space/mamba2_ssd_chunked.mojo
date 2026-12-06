@@ -45,7 +45,7 @@ launches.
 
 from max.gpu import WARP_SIZE, block_idx, thread_idx
 from max.gpu.compute.mma import ld_matrix, mma
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from max.gpu.sync import barrier
 from std.math import ceildiv, divmod, exp2, fma
 from std.memory import unsafe_stack_allocation
@@ -248,7 +248,7 @@ def ssd_chunk_cumsum[
     var head = _HeadScalars.load(A, D, dt_bias, h)
 
     var scan = unsafe_stack_allocation[
-        CHUNK, DType.float32, address_space=.SHARED, alignment=16
+        CHUNK, DType.float32, address_space=.shared, alignment=16
     ]()
     var delta = Float32(0)
     var a = Float32(0)
@@ -337,17 +337,17 @@ def ssd_chunk_state[
     var Xs = unsafe_stack_allocation[
         TT * LDX,
         DType.bfloat16,
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=16,
     ]()
     var Bs = unsafe_stack_allocation[
         TT * LDK,
         DType.bfloat16,
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=16,
     ]()
     var scale_s = unsafe_stack_allocation[
-        CHUNK, DType.float32, address_space=.SHARED, alignment=16
+        CHUNK, DType.float32, address_space=.shared, alignment=16
     ]()
     comptime for r in range(CHUNK // OUT_THREADS):
         var k = tid + r * OUT_THREADS
@@ -486,7 +486,7 @@ def ssd_state_passing[
     var pool_slot = Int(slot_fn[1, 1](b))
     # The decay across each chunk, shared by every thread of the block.
     var decay_s = unsafe_stack_allocation[
-        NUM_THREADS, DType.float32, address_space=.SHARED, alignment=16
+        NUM_THREADS, DType.float32, address_space=.shared, alignment=16
     ]()
 
     var state = Array[SIMD[.float32, F32_VEC], VPT](fill=0)
@@ -638,13 +638,13 @@ def ssd_chunk_cb[
     var Cs = unsafe_stack_allocation[
         TILE * LDK,
         DType.bfloat16,
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=16,
     ]()
     var Bs = unsafe_stack_allocation[
         TILE * LDK,
         DType.bfloat16,
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=16,
     ]()
     comptime for r in range(TILE * DSTATE // VEC // OUT_THREADS):
@@ -781,26 +781,26 @@ def ssd_chunk_output[
     var Cs = unsafe_stack_allocation[
         TILE * LDK,
         DType.bfloat16,
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=16,
     ]()
     var SBs = unsafe_stack_allocation[
         TILE * LDK,
         DType.bfloat16,
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=16,
     ]()
     var Xt = unsafe_stack_allocation[
         TILE * LDX,
         DType.bfloat16,
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=16,
     ]()
     var cs_s = unsafe_stack_allocation[
-        CHUNK, DType.float32, address_space=.SHARED, alignment=16
+        CHUNK, DType.float32, address_space=.shared, alignment=16
     ]()
     var dl_s = unsafe_stack_allocation[
-        CHUNK, DType.float32, address_space=.SHARED, alignment=16
+        CHUNK, DType.float32, address_space=.shared, alignment=16
     ]()
 
     # Per-chunk decay vectors, the C tile and the carry-in state tile.
@@ -1220,8 +1220,10 @@ def mamba2_ssd_chunked_fwd_inplace_gpu[
         Int32(num_draft_tokens),
         info,
         query_start_loc,
-        grid_dim=(1, 1, 1),
-        block_dim=(1, 1, 1),
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(1, 1, 1),
+            block_dim=(1, 1, 1),
+        ),
     )
 
     comptime cumsum_kernel = ssd_chunk_cumsum[
@@ -1243,11 +1245,14 @@ def mamba2_ssd_chunked_fwd_inplace_gpu[
         info,
         cs,
         delta,
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(slots, nheads, 1),
+            block_dim=(CHUNK, 1, 1),
+        ),
         host_args=(dt_fn,),
-        grid_dim=(slots, nheads, 1),
-        block_dim=(CHUNK, 1, 1),
     )
 
+    @__allow_legacy_any_origin_fields
     def launch_pass[VPT: Int, entry_bf16: Bool](entry_addr: Int) raises {imm}:
         comptime pass_kernel = ssd_state_passing[
             kernel_dtype,
@@ -1276,13 +1281,15 @@ def mamba2_ssd_chunked_fwd_inplace_gpu[
             has_initial_state,
             update_state,
             Int64(entry_addr),
-            host_args=(slot_fn,),
-            grid_dim=(
-                ceildiv(head_dim * DSTATE // F32_VEC, NUM_THREADS * VPT),
-                nheads,
-                batch,
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(
+                    ceildiv(head_dim * DSTATE // F32_VEC, NUM_THREADS * VPT),
+                    nheads,
+                    batch,
+                ),
+                block_dim=(NUM_THREADS, 1, 1),
             ),
-            block_dim=(NUM_THREADS, 1, 1),
+            host_args=(slot_fn,),
         )
 
     def state_pass[entry_bf16: Bool](entry_addr: Int) raises {imm}:
@@ -1428,13 +1435,16 @@ def mamba2_ssd_chunked_fwd_inplace_gpu[
             cs,
             delta,
             states,
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(slots, nheads, head_dim // TILE),
+                block_dim=(OUT_THREADS, 1, 1),
+            ),
             host_args=(x_fn, b_fn),
-            grid_dim=(slots, nheads, head_dim // TILE),
-            block_dim=(OUT_THREADS, 1, 1),
         )
 
         state_pass[False](0)
 
+        @__allow_legacy_any_origin_fields
         def launch_output[use_grouped_cb: Bool]() raises {imm}:
             comptime out_kernel = ssd_chunk_output[
                 kernel_dtype,
@@ -1471,9 +1481,11 @@ def mamba2_ssd_chunked_fwd_inplace_gpu[
                     Int32(ngroups),
                     info.as_imm(),
                     cb,
+                    execution_config=GridBlockLaunchConfig(
+                        grid_dim=(slots, ngroups, CHUNK // TILE),
+                        block_dim=(OUT_THREADS, 1, 1),
+                    ),
                     host_args=(b_fn, c_fn),
-                    grid_dim=(slots, ngroups, CHUNK // TILE),
-                    block_dim=(OUT_THREADS, 1, 1),
                 )
                 ctx.enqueue_function[out_kernel](
                     Int32(slots),
@@ -1487,13 +1499,15 @@ def mamba2_ssd_chunked_fwd_inplace_gpu[
                     delta,
                     states,
                     cb.as_imm(),
-                    host_args=(x_fn, b_fn, c_fn),
-                    grid_dim=(
-                        slots,
-                        nheads,
-                        (CHUNK // TILE) * (head_dim // TILE),
+                    execution_config=GridBlockLaunchConfig(
+                        grid_dim=(
+                            slots,
+                            nheads,
+                            (CHUNK // TILE) * (head_dim // TILE),
+                        ),
+                        block_dim=(OUT_THREADS, 1, 1),
                     ),
-                    block_dim=(OUT_THREADS, 1, 1),
+                    host_args=(x_fn, b_fn, c_fn),
                 )
                 return
             ctx.enqueue_function[out_kernel](
@@ -1508,9 +1522,15 @@ def mamba2_ssd_chunked_fwd_inplace_gpu[
                 delta,
                 states,
                 cs.as_imm(),
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=(
+                        slots,
+                        nheads,
+                        (CHUNK // TILE) * (head_dim // TILE),
+                    ),
+                    block_dim=(OUT_THREADS, 1, 1),
+                ),
                 host_args=(x_fn, b_fn, c_fn),
-                grid_dim=(slots, nheads, (CHUNK // TILE) * (head_dim // TILE)),
-                block_dim=(OUT_THREADS, 1, 1),
             )
 
         comptime if grouped_cb_mode == GROUPED_CB_ON:

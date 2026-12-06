@@ -22,6 +22,7 @@ CPU worker. The compile + execute coverage lives in the GPU tests
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from typing import Any
 
@@ -289,12 +290,42 @@ def test_mla_prefill_decode_graph_sparse_smoke() -> None:
             assert paged_lse.type == cp_lse.type
             with pytest.raises(ValueError, match="must be positive"):
                 mla_decode_graph_cp(**{**cp_args, "dcp_interleave": 0})
-            g.output(out, cp_out, cp_lse, paged_out, paged_lse)
+            # A cache leaf without a record sends the zeros constant.
+            no_record_out, _ = mla_decode_graph_cp(
+                **{
+                    **cp_args,
+                    "kv_collection": dataclasses.replace(
+                        kv_collection, mixed_step_split=None
+                    ),
+                }
+            )
+            assert no_record_out.type == cp_out.type
+            g.output(out, cp_out, cp_lse, paged_out, paged_lse, no_record_out)
         return g
 
     _ = attn.state_dict()
-    ir = str(construct())
+    g = construct()
+    # Both row-invariant decode paths are opt-in; a default graph emits
+    # neither the split pin nor the row-invariant matmul.
+    ir = str(g)
+    cp_ops = [
+        op
+        for op in g._mlir_op.regions[0].blocks[0].operations
+        if op.name == "mo.custom"
+        and mlir.StringAttr(op.attributes["symbol"]).value
+        == "attention.mla.graph.decode.paged.fp8.sparse.cp"
+    ]
+    assert len(cp_ops) == 3
+    assert {record_source(op) for op in cp_ops} == {"argument", "mo.constant"}
+    # The capturable-graph scalar sits right before the record.
+    for op in cp_ops:
+        operands = [v for v in op.operands if "chain" not in str(v.type)]
+        assert "[2], si64" in str(operands[-2].type)
+        assert "[7], ui32" in str(operands[-1].type)
     assert '"attention.mla.graph.decode.paged.fp8.sparse.cp"' in ir
+    assert "split_rows_per_request" not in ir
+    assert "mo.matmul.row_invariant" not in ir
+    assert "kv_norm_multiply_before_cast" not in ir
     assert re.search(r"dcp_interleave = 1\b", ir)
     assert re.search(r"dcp_interleave = 128\b", ir)
 
@@ -444,6 +475,29 @@ def test_mla_sparse_graphs_nvfp4_cache_construction(
             **sparse,
         )
         decode = mla_decode_graph(**decode_args, **sparse)
+        with pytest.raises(ValueError, match="kv_norm_multiply_before_cast"):
+            mla_decode_graph(
+                **decode_args, **sparse, kv_norm_multiply_before_cast=True
+            )
+        # The NVFP4 op takes no row-invariant split pin, so asking for one
+        # fails instead of dropping it.
+        with pytest.raises(ValueError, match="sparse_split_rows_per_request"):
+            mla_prefill_decode_graph(
+                q,
+                kv,
+                input_row_offsets,
+                freqs_cis,
+                attn.kv_a_proj_layernorm,
+                metadata.buffer_row_offsets,
+                metadata.cache_offsets,
+                metadata.buffer_lengths.to(DeviceRef.CPU()),
+                attn.w_k,
+                attn.w_uk,
+                attn.w_uv,
+                **common,
+                **sparse,
+                sparse_split_rows_per_request=4,
+            )
         cp_args = dict(decode_args)
         del cp_args["num_partitions_scalar"]
         cp_out, cp_lse = mla_decode_graph_cp(
@@ -590,10 +644,10 @@ def test_mla_indexer_cp_and_merge_construction(dcp_interleave: int) -> None:
 
     ``mla_fp8_index_top_k_physical_cp`` returns ``[tokens, top_k]`` int32 rows
     and bfloat16 scores; after an all-gather of the scores (stood in for by a
-    concat here), ``cp_merge_topk`` returns ``[tokens, top_k]`` rows and
-    ``[tokens]`` lengths. The interleave, 1 for token striping or the page
-    size for page striping, reaches the op unchanged and does not change any
-    type.
+    concat here), ``cp_merge_topk`` returns the packed ``[tokens, top_k + 1]``
+    selection: the kept rows, then the count in a last column. The interleave,
+    1 for token striping or the page size for page striping, reaches the op
+    unchanged and does not change any type.
     """
     num_heads = 8
     index_head_dim = 128
@@ -660,7 +714,7 @@ def test_mla_indexer_cp_and_merge_construction(dcp_interleave: int) -> None:
             dcp_interleave=dcp_interleave,
         )
         gathered = ops.concat([local_scores] * dcp_size, axis=1)
-        rows, lengths = cp_merge_topk(local_rows, gathered, dcp_rank, dcp_size)
+        selection = cp_merge_topk(local_rows, gathered, dcp_rank, dcp_size)
         with pytest.raises(ValueError, match="must be positive"):
             mla_fp8_index_top_k_physical_cp(
                 q,
@@ -675,14 +729,24 @@ def test_mla_indexer_cp_and_merge_construction(dcp_interleave: int) -> None:
                 dcp_size,
                 dcp_interleave=0,
             )
-        g.output(local_rows, local_scores, rows, lengths)
+        g.output(local_rows, local_scores, selection)
 
     assert local_rows.dtype == DType.int32
     assert local_scores.dtype == DType.bfloat16
-    assert local_rows.shape == local_scores.shape == rows.shape
-    assert int(rows.shape[1]) == top_k
-    assert rows.dtype == lengths.dtype == DType.int32
-    assert lengths.rank == 1 and lengths.shape[0] == local_rows.shape[0]
+    assert local_rows.shape == local_scores.shape
+    assert selection.dtype == DType.int32
+    assert selection.rank == 2
+    assert selection.shape[0] == local_rows.shape[0]
+    assert int(selection.shape[1]) == top_k + 1
+    indexer_ops = [
+        op
+        for op in g._mlir_op.regions[0].blocks[0].operations
+        if op.name == "mo.custom"
+        and mlir.StringAttr(op.attributes["symbol"]).value
+        == "attention.mla.indexer.ragged.float8.paged.remap.cp"
+    ]
+    assert len(indexer_ops) == 1
+    assert record_source(indexer_ops[0]) == "argument"
     ir = str(g)
     assert '"attention.mla.indexer.ragged.float8.paged.remap.cp"' in ir
     assert '"attention.mla.cp_merge_topk"' in ir
@@ -696,7 +760,9 @@ def test_mla_indexer_cp_nvfp4_cache_rows_carry_scale_rows() -> None:
     indexer returns ``[tokens, 2 * top_k]`` rows, value rows then scale-pool
     rows, from the ``.cp.nvfp4`` registration, with ``[tokens, top_k]``
     scores; ``cp_merge_topk`` with ``halves=2`` keeps both halves and passes
-    ``halves`` to its op. A merge that cannot split its rows refuses.
+    ``halves`` to its op, and packs them into a ``[tokens, 2 * top_k + 1]``
+    selection with the count in a last column. A merge that cannot split its
+    rows refuses.
     """
     num_heads = 8
     index_head_dim = 128
@@ -769,18 +835,242 @@ def test_mla_indexer_cp_nvfp4_cache_rows_carry_scale_rows() -> None:
             dcp_interleave=1,
         )
         gathered = ops.concat([local_scores] * dcp_size, axis=1)
-        rows, lengths = cp_merge_topk(
+        selection = cp_merge_topk(
             local_rows, gathered, dcp_rank, dcp_size, halves=2
         )
         with pytest.raises(ValueError, match="halves must be 1 or 2"):
             cp_merge_topk(local_rows, gathered, dcp_rank, dcp_size, halves=3)
-        g.output(local_rows, local_scores, rows, lengths)
+        g.output(local_rows, local_scores, selection)
 
     assert int(local_rows.shape[1]) == 2 * top_k
     assert int(local_scores.shape[1]) == top_k
-    assert rows.shape == local_rows.shape
-    assert lengths.rank == 1 and lengths.shape[0] == local_rows.shape[0]
+    assert selection.dtype == DType.int32
+    assert selection.shape[0] == local_rows.shape[0]
+    assert int(selection.shape[1]) == 2 * top_k + 1
     ir = str(g)
     assert '"attention.mla.indexer.ragged.float8.paged.remap.cp.nvfp4"' in ir
     assert '"attention.mla.cp_merge_topk"' in ir
     assert re.search(r"halves = 2\b", ir)
+
+
+def test_mla_indexer_deterministic_reaches_the_op() -> None:
+    """``deterministic=True`` becomes the op's parameter; the default adds none.
+
+    The kernel defaults the parameter to ``False``, so a default call that
+    named it would still select the same kernel, but it would change the graph
+    of every model that never asked for it.
+    """
+    num_heads = 8
+    index_head_dim = 128
+    top_k = 8
+    gpu = DeviceRef.GPU()
+    indexer_params = MLAKVCacheParams(
+        dtype=DType.float8_e4m3fn,
+        head_dim=index_head_dim,
+        num_layers=1,
+        page_size=128,
+        devices=[gpu],
+        num_q_heads=num_heads,
+        kvcache_quant_config=KVCacheQuantizationConfig(
+            scale_dtype=DType.float32, quantization_granularity=index_head_dim
+        ),
+    )
+    mla_params = MLAKVCacheParams(
+        dtype=DType.float8_e4m3fn,
+        head_dim=576,
+        num_layers=1,
+        page_size=128,
+        devices=[gpu],
+        num_q_heads=num_heads,
+    )
+    num_indexer_inputs = len(
+        tree.leaves(indexer_params.get_symbolic_inputs()[0])
+    )
+    input_types = [
+        TensorType(
+            DType.float8_e4m3fn,
+            ["total_tokens", num_heads, index_head_dim],
+            gpu,
+        ),
+        TensorType(DType.float32, ["total_tokens", num_heads], gpu),
+        TensorType(DType.uint32, ["row_offsets_len"], gpu),
+        *tree.leaves(indexer_params.get_symbolic_inputs()[0]),
+        *tree.leaves(mla_params.get_symbolic_inputs()[0]),
+    ]
+
+    def indexer_ops(deterministic: bool | None) -> list[str]:
+        with Graph("mla_indexer_deterministic", input_types=input_types) as g:
+            q, q_s, row_offsets = (x.tensor for x in g.inputs[:3])
+            flat = list(g.inputs[3:])
+            args = (
+                q,
+                q_s,
+                row_offsets,
+                paged_kv_from_flat_graph_inputs(
+                    indexer_params, flat[:num_indexer_inputs]
+                ),
+                paged_kv_from_flat_graph_inputs(
+                    mla_params, flat[num_indexer_inputs:]
+                ),
+                ops.constant(0, DType.uint32, device=DeviceRef.CPU()),
+                top_k,
+                index_head_dim,
+            )
+            if deterministic is None:
+                out = mla_fp8_index_top_k_physical(*args)
+            else:
+                out = mla_fp8_index_top_k_physical(
+                    *args, deterministic=deterministic
+                )
+            g.output(out)
+        return [
+            line
+            for line in str(g).splitlines()
+            if '"attention.mla.indexer.ragged.float8.paged.remap"' in line
+        ]
+
+    for deterministic in (None, False):
+        (op,) = indexer_ops(deterministic)
+        assert "deterministic" not in op, op
+    (op,) = indexer_ops(True)
+    assert re.search(r"deterministic = true", op), op
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_mla_sparse_graphs_kv_norm_multiply_before_cast(enabled: bool) -> None:
+    """Only the BF16-weight sparse ops take the single-rounding latent norm.
+
+    It reaches both ops as a parameter when set, a default graph emits none,
+    and the dense decode op rejects it.
+    """
+    num_heads = 8
+    topk = 8
+    kv_lora_rank = 512
+    qk_nope_head_dim = 128
+    qk_rope_head_dim = 64
+    v_head_dim = 128
+
+    rope = DeepseekYarnRotaryEmbedding(
+        dim=qk_rope_head_dim,
+        n_heads=num_heads,
+        theta=10000.0,
+        max_seq_len=2048,
+        scaling_params=DeepseekYarnRopeScalingParams(
+            scaling_factor=40.0,
+            original_max_position_embeddings=4096,
+            beta_fast=32,
+            beta_slow=1,
+            mscale=1.0,
+            mscale_all_dim=1.0,
+        ),
+    )
+    kv_params = MLAKVCacheParams(
+        dtype=DType.bfloat16,
+        head_dim=kv_lora_rank + qk_rope_head_dim,
+        num_layers=1,
+        page_size=128,
+        devices=[DeviceRef.GPU()],
+        num_q_heads=num_heads,
+    )
+    attn = LatentAttentionWithRope(
+        rope=rope,
+        num_attention_heads=num_heads,
+        num_key_value_heads=1,
+        hidden_size=1024,
+        kv_params=kv_params,
+        dtype=DType.bfloat16,
+        devices=[DeviceRef.GPU()],
+        graph_mode="auto",
+        q_lora_rank=256,
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+        buffer_size=4096,
+    )
+
+    gpu = DeviceRef.GPU()
+    input_types = [
+        TensorType(
+            DType.bfloat16,
+            ["total_tokens", num_heads, qk_nope_head_dim + qk_rope_head_dim],
+            gpu,
+        ),
+        TensorType(
+            DType.bfloat16,
+            ["total_tokens", kv_lora_rank + qk_rope_head_dim],
+            gpu,
+        ),
+        TensorType(DType.uint32, ["row_offsets_len"], gpu),
+        TensorType(DType.int32, ["total_tokens", topk], gpu),
+        *tree.leaves(kv_params.get_symbolic_inputs()[0]),
+    ]
+
+    with Graph("mla_sparse_kv_norm_round_once", input_types=input_types) as g:
+        q, kv, input_row_offsets, rows = (x.tensor for x in g.inputs[:4])
+        kv_collection = paged_kv_from_flat_graph_inputs(
+            kv_params, list(g.inputs[4:])
+        )
+        assert kv_collection.attention_dispatch_metadata is not None
+        assert kv_collection.mla_num_partitions is not None
+        common: dict[str, Any] = dict(
+            kv_params=kv_params,
+            kv_collection=kv_collection,
+            layer_idx=ops.constant(0, DType.uint32, device=DeviceRef.CPU()),
+            mask_variant=MHAMaskVariant.CAUSAL_MASK,
+            scale=attn.scale,
+            epsilon=1e-6,
+            v_head_dim=v_head_dim,
+            scalar_args=kv_collection.attention_dispatch_metadata,
+            num_partitions_scalar=kv_collection.mla_num_partitions,
+            kv_norm_multiply_before_cast=enabled,
+        )
+        sparse: dict[str, Any] = dict(
+            sparse_indices=rows,
+            physical_indices=True,
+            sparse_indices_stride=topk,
+        )
+        freqs_cis = ops.cast(rope.freqs_cis, q.dtype).to(q.device)
+        decode_args: dict[str, Any] = dict(
+            q=q,
+            kv=kv,
+            input_row_offsets=input_row_offsets,
+            freqs_cis=freqs_cis,
+            kv_norm_gamma=attn.kv_a_proj_layernorm,
+            w_uk=attn.w_uk,
+            w_uv=attn.w_uv,
+            **common,
+        )
+        if enabled:
+            with pytest.raises(
+                ValueError, match="kv_norm_multiply_before_cast"
+            ):
+                mla_decode_graph(**decode_args)
+        metadata = attn.create_mla_prefill_metadata(
+            input_row_offsets, kv_collection
+        )
+        prefill = mla_prefill_decode_graph(
+            q,
+            kv,
+            input_row_offsets,
+            freqs_cis,
+            attn.kv_a_proj_layernorm,
+            metadata.buffer_row_offsets,
+            metadata.cache_offsets,
+            metadata.buffer_lengths.to(DeviceRef.CPU()),
+            attn.w_k,
+            attn.w_uk,
+            attn.w_uv,
+            **common,
+            **sparse,
+        )
+        decode = mla_decode_graph(**decode_args, **sparse)
+        g.output(prefill, decode)
+
+    ir = str(g)
+    assert '"attention.mla.graph.prefill.decode.paged.sparse"' in ir
+    assert '"attention.mla.graph.decode.paged.sparse"' in ir
+    if enabled:
+        assert len(re.findall(r"kv_norm_multiply_before_cast = true", ir)) == 2
+    else:
+        assert "kv_norm_multiply_before_cast" not in ir

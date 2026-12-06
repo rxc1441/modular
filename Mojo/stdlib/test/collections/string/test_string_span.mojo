@@ -59,10 +59,10 @@ def test_string_span_layout() raises:
     # `llvm::StringRef`
 
     # StringSpan should be two words in size.
-    assert_equal(size_of[StringSpan[ImmutAnyOrigin]](), 2 * size_of[Int]())
+    assert_equal(size_of[StringSpan[ImmAnyOrigin]](), 2 * size_of[Int]())
     assert_equal(
-        size_of[StringSpan[ImmutAnyOrigin]](),
-        size_of[StringSpan[ImmutAnyOrigin]](),
+        size_of[StringSpan[ImmAnyOrigin]](),
+        size_of[StringSpan[ImmAnyOrigin]](),
     )
 
     var string_span = StringSpan("")
@@ -472,18 +472,18 @@ def test_find() raises:
     assert_equal(haystack.find(StringSpan("de")), 3)
     assert_equal(haystack.find(StringSpan("fg")), 5)
     assert_equal(haystack.find(StringSpan("g")), 6)
-    assert_equal(haystack.find(StringSpan("z")), -1)
-    assert_equal(haystack.find(StringSpan("zzz")), -1)
+    assert_false(haystack.find(StringSpan("z")))
+    assert_false(haystack.find(StringSpan("zzz")))
 
-    assert_equal(haystack.find(StringSpan("@#$")), -1)
+    assert_false(haystack.find(StringSpan("@#$")))
     assert_equal(haystack_with_special_chars.find(StringSpan("@#$")), 7)
 
     assert_equal(haystack_repeated_chars.find(StringSpan("aaa")), 0)
-    assert_equal(haystack_repeated_chars.find(StringSpan("AAa")), -1)
+    assert_false(haystack_repeated_chars.find(StringSpan("AAa")))
 
-    assert_equal(haystack.find(StringSpan("hijklmnopqrstuvwxyz")), -1)
+    assert_false(haystack.find(StringSpan("hijklmnopqrstuvwxyz")))
 
-    assert_equal(StringSpan(String()).find(StringSpan("abc")), -1)
+    assert_false(StringSpan(String()).find(StringSpan("abc")))
 
 
 def test_find_compile_time() raises:
@@ -514,26 +514,26 @@ def test_find_compile_time() raises:
     assert_equal(c5, 3)
     assert_equal(c6, 5)
     assert_equal(c7, 6)
-    assert_equal(c8, -1)
-    assert_equal(c9, -1)
-    assert_equal(c10, -1)
+    assert_false(c8)
+    assert_false(c9)
+    assert_false(c10)
     assert_equal(c11, 7)
     assert_equal(c12, 0)
-    assert_equal(c13, -1)
-    assert_equal(c14, -1)
-    assert_equal(c15, -1)
+    assert_false(c13)
+    assert_false(c14)
+    assert_false(c15)
 
 
 def test_find_mstdl_2258() raises:
     # Bug - when searching for a needle with the following conditions:
     # - needle length is longer than the SIMD width
-    # - the haystack prefix is larger than UInt16.MAX
+    # - the haystack prefix is larger than UInt16.max
     # - the haystack postfix is at least as long as the SIMD width
     # then the search would fail due to integer overflow in offset calculation.
     comptime simd_width = simd_width_of[DType.bool]()
 
     var needle = "z" * (simd_width + 1)
-    var prefix = "a" * (Int(UInt16.MAX) + 1)
+    var prefix = "a" * (Int(UInt16.max) + 1)
     var postfix = "a" * simd_width
     var haystack = prefix + needle + postfix
 
@@ -985,10 +985,10 @@ def test_startswith_endswith_no_match_long() raises:
     assert_false(long.endswith("hij", start=-2))
 
     # Must fail the bounds check rather than overflow it.
-    assert_false(long.startswith("abc", start=Int.MAX))
-    assert_false(long.startswith("", start=Int.MAX))
-    assert_false(long.endswith("hij", start=Int.MAX))
-    assert_false(long.endswith("", start=Int.MAX))
+    assert_false(long.startswith("abc", start=Int.max))
+    assert_false(long.startswith("", start=Int.max))
+    assert_false(long.endswith("hij", start=Int.max))
+    assert_false(long.endswith("", start=Int.max))
 
 
 def test_startswith_endswith_explicit_end() raises:
@@ -1007,8 +1007,8 @@ def test_startswith_endswith_explicit_end() raises:
     assert_true(s.endswith("o", start=0, end=-1))
     assert_true(s.startswith("hello", start=0, end=-1))
 
-    assert_true(s.startswith("hello", start=0, end=Int.MAX))
-    assert_true(s.endswith("hello", start=0, end=Int.MAX))
+    assert_true(s.startswith("hello", start=0, end=Int.max))
+    assert_true(s.endswith("hello", start=0, end=Int.max))
     assert_false(s.startswith("h", start=4, end=2))
     assert_false(s.startswith("", start=99, end=100))
     assert_false(s.endswith("", start=99, end=100))
@@ -1025,6 +1025,62 @@ def test_mul() raises:
     assert_equal(StringSpan("🔥é") * 2, "🔥é🔥é")
     # A result past the inline capacity exercises the heap-allocated path.
     assert_equal(StringSpan("abcde") * 5, "abcdeabcdeabcdeabcdeabcde")
+
+
+def test_removeprefix() raises:
+    # Empty prefix returns original string unchanged.
+    assert_equal(StringSpan("hello world").removeprefix(""), "hello world")
+    # Prefix present at start is removed.
+    assert_equal(StringSpan("hello world").removeprefix("hello"), " world")
+    # Prefix not at start returns original string unchanged.
+    assert_equal(StringSpan("hello world").removeprefix("world"), "hello world")
+    # String equal to prefix returns empty string.
+    assert_equal(StringSpan("hello world").removeprefix("hello world"), "")
+    # Prefix longer than string returns original unchanged.
+    assert_equal(StringSpan("hi").removeprefix("hello world"), "hi")
+    # Middle substring is not treated as prefix.
+    assert_equal(
+        StringSpan("hello world").removeprefix("llo wor"), "hello world"
+    )
+    # Only removes once, not recursively.
+    assert_equal(StringSpan("aahello").removeprefix("aa"), "hello")
+    assert_equal(StringSpan("aaaahello").removeprefix("aa"), "aahello")
+    # Unicode prefix.
+    assert_equal(StringSpan("héllo").removeprefix("hé"), "llo")
+    assert_equal(StringSpan("héllo").removeprefix("ll"), "héllo")
+    # Empty string with empty prefix.
+    assert_equal(StringSpan("").removeprefix(""), "")
+    # Multi-byte codepoints at the prefix boundary.
+    assert_equal(StringSpan("hello🌍").removeprefix("hello"), "🌍")
+    assert_equal(StringSpan("🌍hello").removeprefix("🌍"), "hello")
+
+
+def test_removesuffix() raises:
+    # Empty suffix returns original string unchanged.
+    assert_equal(StringSpan("hello world").removesuffix(""), "hello world")
+    # Suffix present at end is removed.
+    assert_equal(StringSpan("hello world").removesuffix("world"), "hello ")
+    # Suffix not at end returns original string unchanged.
+    assert_equal(StringSpan("hello world").removesuffix("hello"), "hello world")
+    # String equal to suffix returns empty string.
+    assert_equal(StringSpan("hello world").removesuffix("hello world"), "")
+    # Suffix longer than string returns original unchanged.
+    assert_equal(StringSpan("hi").removesuffix("hello world"), "hi")
+    # Middle substring is not treated as suffix.
+    assert_equal(
+        StringSpan("hello world").removesuffix("llo wor"), "hello world"
+    )
+    # Only removes once, not recursively.
+    assert_equal(StringSpan("helloaa").removesuffix("aa"), "hello")
+    assert_equal(StringSpan("helloaaaa").removesuffix("aa"), "helloaa")
+    # Unicode suffix.
+    assert_equal(StringSpan("hellé").removesuffix("lé"), "hel")
+    assert_equal(StringSpan("hellé").removesuffix("ll"), "hellé")
+    # Empty string with empty suffix.
+    assert_equal(StringSpan("").removesuffix(""), "")
+    # Multi-byte codepoints at the suffix boundary.
+    assert_equal(StringSpan("🌍hello").removesuffix("hello"), "🌍")
+    assert_equal(StringSpan("hello🌍").removesuffix("🌍"), "hello")
 
 
 def test_isupper() raises:
@@ -1061,6 +1117,10 @@ def test_lower() raises:
     assert_equal(EVERY_CODEPOINT_LENGTH_STR.lower(), "߷കൈ🔄!")
     # U+023A lowercases to U+2C65, one byte longer than the input.
     assert_equal(StringSpan("Ⱥ").lower(), "ⱥ")
+    # U+0130 lowercases to "i" followed by U+0307 COMBINING DOT ABOVE.
+    var lower_0130 = String(Codepoint("i"), Codepoint.from_u32(0x0307).value())
+    assert_equal(StringSpan("İ").lower(), lower_0130)
+    assert_equal(StringSpan("Aİb").lower(), String("a", lower_0130, "b"))
 
 
 def test_upper() raises:
@@ -1087,6 +1147,22 @@ def test_upper() raises:
         Codepoint.from_u32(0x0301).value(),
     )
     assert_equal(StringSpan("ΐ").upper(), upper_0390)
+
+    # Greek letters with an iota subscript uppercase to the letter followed
+    # by a capital iota, U+0399, and so do their titlecase forms.
+    var capital_iota = Codepoint.from_u32(0x0399).value()
+    var upper_1f80 = String(Codepoint.from_u32(0x1F08).value(), capital_iota)
+    assert_equal(StringSpan("ᾀ").upper(), upper_1f80)
+    assert_equal(StringSpan("ᾈ").upper(), upper_1f80)
+    var upper_1fb3 = String(Codepoint.from_u32(0x0391).value(), capital_iota)
+    assert_equal(StringSpan("ᾳ").upper(), upper_1fb3)
+    assert_equal(StringSpan("ᾼ").upper(), upper_1fb3)
+    var upper_1fb7 = String(
+        Codepoint.from_u32(0x0391).value(),
+        Codepoint.from_u32(0x0342).value(),
+        capital_iota,
+    )
+    assert_equal(StringSpan("ᾷ").upper(), upper_1fb7)
 
     # `ΐ` is 2 bytes but uppercases to 6, so a run of them outgrows the
     # capacity `to_uppercase` estimates from the input length.
@@ -1195,7 +1271,7 @@ def test_replace() raises:
 def test_join() raises:
     # TODO(MOCO-2908): This explicit origin should not be necessary; the
     #   compiler ought to infer some default "bottom" origin.
-    assert_equal(StaticString("").join(Span[String, ImmutAnyOrigin]()), "")
+    assert_equal(StaticString("").join(Span[String, ImmAnyOrigin]()), "")
     assert_equal(StaticString("").join(["a", "b", "c"]), "abc")
     assert_equal(StaticString(" ").join(["a", "b", "c"]), "a b c")
     assert_equal(StaticString(" ").join(["a", "b", "c", ""]), "a b c ")
@@ -1322,7 +1398,7 @@ def test_grapheme_indexing() raises:
 
 
 def test_string_span_niche() raises:
-    assert_equal(StaticString.niche_count(), Int.MAX)
+    assert_equal(StaticString.niche_count(), Int.max)
     assert_equal(size_of[Optional[StaticString]](), size_of[StaticString]())
     check_niches[StaticString]()
 
@@ -1336,6 +1412,36 @@ def test_string_span_niche() raises:
 
     var none = Optional[StaticString](None)
     assert_false(none)
+
+
+def test_string_literal_equality_against_non_static_string_span() raises:
+    var text = String("a,b")
+    var span = StringSpan(text)
+    assert_true(span != "a")
+    assert_true("a" != span)
+    assert_false(span != "a,b")
+    assert_true(span == "a,b")
+    assert_false("a,b" != span)
+    assert_true("a,b" == span)
+
+
+def test_islower_isupper_special_casing() raises:
+    # Lowercase letters whose uppercase form has several codepoints.
+    assert_true(StringSpan("ᾀ").islower())
+    assert_true(StringSpan("ᾳ").islower())
+    assert_true(StringSpan("ß").islower())
+    # Titlecase letters change when lowercased and when uppercased, so they
+    # are neither lowercase nor uppercase.
+    assert_false(StringSpan("ᾈ").islower())
+    assert_false(StringSpan("ᾼ").islower())
+    assert_false(StringSpan("ǅ").islower())
+    assert_false(StringSpan("ᾈ").isupper())
+    assert_false(StringSpan("ᾼ").isupper())
+    assert_false(StringSpan("ǅ").isupper())
+    assert_false(StringSpan("AǅB").isupper())
+    # U+0130 lowercases to two codepoints.
+    assert_true(StringSpan("İ").isupper())
+    assert_false(StringSpan("İ").islower())
 
 
 def main() raises:

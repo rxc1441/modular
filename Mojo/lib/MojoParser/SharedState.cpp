@@ -445,6 +445,7 @@ SharedState::SharedState(llvm::SourceMgr &sourceMgr, MLIRContext *context,
       impl(std::make_unique<Impl>(*this)) {
   preloadAllKGENDialects(context);
   compilerCaches = KGEN::CompilerCaches::getOrCreate(context);
+  noAssumptions = KGEN::SIMDAttr::getScalarBool(context, true);
 
   // Record any existing buffers in the source manager.
   for (int i = 0, e = sourceMgr.getNumBuffers(); i < e; ++i) {
@@ -525,6 +526,20 @@ MojoInflightDiag SharedState::emitError(Location loc, const Twine &message) {
 /// Emit an error through the parser's logic.
 MojoInflightDiag SharedState::emitError(llvm::SMLoc loc, const Twine &message) {
   return diags.emitError(loc, message);
+}
+
+bool SharedState::checkExprTooDeep(llvm::SMLoc loc) {
+  if (exprNestingDepth <= frontendOptions.maxExprNestingDepth)
+    return false;
+  if (!exprTooDeepDiagnosed) {
+    auto diag = emitError(loc, "expression is nested too deeply; split it into "
+                               "smaller expressions");
+    diag.attachNote(loc) << "the nesting limit is "
+                         << size_t(frontendOptions.maxExprNestingDepth)
+                         << "; raise it with --max-expr-nesting-depth";
+  }
+  exprTooDeepDiagnosed = true;
+  return true;
 }
 
 /// Emit a warning.
@@ -1121,6 +1136,10 @@ ASTType SharedState::getBuiltinSliceType(llvm::SMLoc loc, StringRef name) {
   return getCachedBuiltinType({"std", "builtin", "builtin_slice"}, name, loc);
 }
 
+ASTType SharedState::getBuiltinEnumType(llvm::SMLoc loc, StringRef name) {
+  return getCachedBuiltinType({"std", "builtin", "_enum"}, name, loc);
+}
+
 ASTType SharedState::getBuiltinStubsMLIRType(llvm::SMLoc loc) {
   return getCachedBuiltinType({"std", "builtin", "_stubs"}, "__MLIRType", loc);
 }
@@ -1534,9 +1553,7 @@ SharedState::resolveDeclFromBytecode(ASTDecl &decl,
               assert(targetStruct && "extension doesn't have target");
               // TODO(MOCO-522): Look into storing the type in the extension
               // rather than a SymbolRefAttr.
-              auto structType = LIT::StructType::get(
-                  targetStruct, {},
-                  TypeSignatureType::get(targetStruct.getContext()));
+              auto structType = LIT::StructType::get(targetStruct);
               refWalker.walk(StructMetaType::get(structType));
               ASTDecl &structAstDecl =
                   declResolver->getDeclForTypeSymbol(targetStruct);
@@ -2722,7 +2739,8 @@ FailureOr<TypedAttr> BuiltinFunctionFolder::fold(Operation &op) {
   // FIXME(StringLiteral): Remove this operation.
   if (auto strSize = dyn_cast<POP::StringSizeOp>(op)) {
     if (auto str = findValue(strSize.getStr()))
-      return POP::StringSizeAttr::get(str.getContext(), str);
+      return KGEN::CastFromBuiltinAttr::get(
+          POP::StringSizeAttr::get(str.getContext(), str));
   }
 
   if (auto call = dyn_cast<LIT::CallOp>(op)) {

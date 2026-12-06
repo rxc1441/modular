@@ -2,7 +2,7 @@ load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
 load("@mojo//:mojo.bzl", "ALL_MOJOPKGS")
 load("@mojo_gpu_toolchains//:gpus.bzl", "SUPPORTED_GPUS")
-load("//bazel:api.bzl", "modular_cc_library", "mojo_binary", "requirement")
+load("//bazel:api.bzl", "mojo_binary", "requirement")
 load("//bazel:config.bzl", "ALLOW_UNUSED_TAG", "ASYNCRT_PROFILING_OPTIONS", "DEFAULT_GPU_MEMORY", "MODULAR_CONFIGS", "TOP_LEVEL_TAG")
 
 # gazelle:default_visibility :see_docs_and_update_this_for_your_package
@@ -313,6 +313,26 @@ string_flag(
     for config in MODULAR_CONFIGS
 ]
 
+# CI passes `--run-parameter-verifier=false` to precompiles outside `Mojo/`.
+# The nightly parameter verifier job sets this to false to check everything.
+bool_flag(
+    name = "skip_parameter_verifier_in_ci",
+    build_setting_default = True,
+)
+
+config_setting(
+    name = "skip_parameter_verifier_in_ci_set",
+    flag_values = {"//:skip_parameter_verifier_in_ci": "true"},
+)
+
+selects.config_setting_group(
+    name = "ci_skips_parameter_verifier",
+    match_all = [
+        ":modular_config_ci_build",
+        ":skip_parameter_verifier_in_ci_set",
+    ],
+)
+
 alias(
     name = "asan",
     actual = ":modular_config_asan",
@@ -433,24 +453,15 @@ filegroup(
     tags = [TOP_LEVEL_TAG],
 )
 
-# Opt-in accelerator backend support. Gates an accelerator's dialect
-# registration and its third-party dependency edges, so a default build
-# neither fetches nor links them.
-bool_flag(
+# Opt-in accelerator backend support.
+# The value names which backend, so at most one is selected.
+# Selects its compiler plugin and its third-party dependency edges,
+# so a default build neither fetches nor builds them.
+# Each backend matches the value from its own plugin,
+# so no shared build file spells out the set.
+string_flag(
     name = "accel_backend",
-    build_setting_default = False,
-    tags = [ALLOW_UNUSED_TAG],
-)
-
-# The gated accelerator backend lives outside this tree; nothing to link here.
-modular_cc_library(
-    name = "accel_registration",
-    tags = [ALLOW_UNUSED_TAG],
-)
-
-config_setting(
-    name = "accel_backend_setting",
-    flag_values = {"//:accel_backend": "true"},
+    build_setting_default = "",
     tags = [ALLOW_UNUSED_TAG],
 )
 
@@ -552,6 +563,20 @@ config_setting(
 config_setting(
     name = "tracy_verbosity_2",
     flag_values = {"//:tracy_verbosity": "2"},
+    tags = [ALLOW_UNUSED_TAG],
+)
+
+# Compiles out the M_PROFILE_RANGE host ranges
+# (Support/max_license/Profiling/ProfileRange.h) when false.
+bool_flag(
+    name = "profile_ranges",
+    build_setting_default = True,
+    tags = [ALLOW_UNUSED_TAG],
+)
+
+config_setting(
+    name = "profile_ranges_disabled",
+    flag_values = {"//:profile_ranges": "false"},
     tags = [ALLOW_UNUSED_TAG],
 )
 

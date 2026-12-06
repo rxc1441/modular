@@ -133,10 +133,10 @@ def test[
 
     var packed_filter_shape = pack_conv_filter_shape(filter, num_groups)
     var packed_filter_ptr = List(
-        length=packed_filter_shape.flattened_length(), fill=Scalar[dtype](0)
+        length=packed_filter_shape.product(), fill=Scalar[dtype](0)
     )
     var packed_filter = TileTensor(
-        Span(packed_filter_ptr), row_major(Coord(packed_filter_shape))
+        Span(packed_filter_ptr), row_major(packed_filter_shape)
     )
 
     var output_shape = extend_shape(Coord(output_dims), N, F)
@@ -198,6 +198,10 @@ def test[
             vectorize[simd_size](F, body0)
 
     # Test epilogue
+    # FIXME: The epilogue captures output while the convolution also takes it
+    # mutably; each row is read only after convolution writes it.
+    var output_untracked = output.unsafe_origin_cast[MutUntrackedOrigin]()
+
     @inline(.always)
     def epilogue(coords: Coord, f_size: Int) {imm}:
         @inline(.always)
@@ -206,9 +210,9 @@ def test[
             var curr_coords = coords
             curr_coords.replace_dynamic[rank + 1](f)
 
-            var vec = output.load[width=width](curr_coords)
+            var vec = output_untracked.load[width=width](curr_coords)
 
-            output.store(
+            output_untracked.store(
                 curr_coords, 10.0 * (vec + bias_ptr.unsafe_load[width=width](f))
             )
 
@@ -227,7 +231,7 @@ def test[
             True,
             type_of(epilogue),
         ].run(
-            output,
+            output_untracked,
             input.as_imm(),
             packed_filter.as_imm(),
             conv_shape,
@@ -245,9 +249,15 @@ def test[
             conv_attr,
             True,
             type_of(epilogue),
-        ].run(output, input.as_imm(), filter.as_imm(), conv_shape, epilogue)
+        ].run(
+            output_untracked,
+            input.as_imm(),
+            filter.as_imm(),
+            conv_shape,
+            epilogue,
+        )
 
-    # Check results, return on the first failed comparison.
+    # Check results, raise on the first failed comparison.
     var output_flat = output.reshape(row_major(output_size))
     var output_ref_flat = output_ref.reshape(row_major(output_size))
     for i in range(output_size):
@@ -265,7 +275,7 @@ def test[
             print("Golden value: ", output_ref_flat[i])
             print("Actual value: ", output_flat[i])
             bias_ptr.unsafe_free()
-            return
+            raise Error("test_conv_epilogue: output mismatch")
 
     # CHECK: Succeed
     print("Succeed")
@@ -312,6 +322,20 @@ def main() raises:
         Index(3),  # stride
         Index(1),  # dilation
         Index(0, 0),  # pad_w
+        1,  # num_groups
+    )
+
+    # Few output rows and filters but many input channels, so the kernel
+    # partitions C across threads and reduces the partitions afterwards.
+    test[2, .float32, False](
+        1,  # N
+        Index(9, 9),  # H, W
+        2048,  # C
+        Index(3, 3),  # R, S
+        16,  # F
+        Index(1, 1),  # stride
+        Index(1, 1),  # dilation
+        Index(0, 0, 0, 0),  # pad_h, pad_w
         1,  # num_groups
     )
 

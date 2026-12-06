@@ -509,12 +509,6 @@ bool SingletonAttr::isConstant() const {
 }
 
 //===----------------------------------------------------------------------===//
-// UnboundAttr
-//===----------------------------------------------------------------------===//
-
-bool UnboundAttr::isConstant() const { return !isParameterizedType(getType()); }
-
-//===----------------------------------------------------------------------===//
 // NoneAttr
 //===----------------------------------------------------------------------===//
 
@@ -1113,28 +1107,83 @@ Type GetBaseTypeNameAttr::getType() const {
 bool GetBaseTypeNameAttr::isConstant() const { return false; }
 
 //===----------------------------------------------------------------------===//
+// ParamsBindingArrayAttr
+//===----------------------------------------------------------------------===//
+
+ParamsBindingArrayAttr
+ParamsBindingArrayAttr::get(MLIRContext *context, size_t numParams,
+                            ArrayRef<TypedAttr> paramValues) {
+  assert(paramValues.size() <= numParams &&
+         "more parameter values than generator inputs");
+  // Missing trailing values are unbound.
+  SmallVector<TypedAttr> boundValues;
+  SmallVector<bool> boundBits(numParams, false);
+  for (auto [idx, value] : llvm::enumerate(paramValues)) {
+    if (!value)
+      continue;
+    boundBits[idx] = true;
+    boundValues.push_back(value);
+  }
+  return get(context, Builder(context).getDenseBoolArrayAttr(boundBits),
+             boundValues);
+}
+
+SmallVector<TypedAttr> ParamsBindingArrayAttr::getDenseBindingArray() const {
+  SmallVector<TypedAttr> result;
+  result.reserve(size());
+  const TypedAttr *next = getBoundValues().begin();
+  for (bool isBound : getBoundMask().asArrayRef())
+    result.push_back(isBound ? *next++ : TypedAttr());
+  return result;
+}
+
+LogicalResult
+ParamsBindingArrayAttr::verify(function_ref<InFlightDiagnostic()> emitError,
+                               DenseBoolArrayAttr boundMask,
+                               ArrayRef<TypedAttr> boundValues) {
+  if (!boundMask)
+    return emitError() << "bound mask must be non-null";
+  if (llvm::is_contained(boundValues, TypedAttr()))
+    return emitError() << "bound values must be non-null";
+  size_t numBound = llvm::count(boundMask.asArrayRef(), true);
+  if (numBound != boundValues.size())
+    return emitError() << "bound mask sets " << numBound << " inputs but has "
+                       << boundValues.size() << " bound values";
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // BindParamsAttr
 //===----------------------------------------------------------------------===//
 
-/// Merge two lists of parameter bindings into a single binding list.
-/// Holes in a binding list are represented by UnboundAttrs.
-static SmallVector<TypedAttr>
-mergeParamBindings(ArrayRef<TypedAttr> prevBindings,
-                   ArrayRef<TypedAttr> newBindings) {
-  SmallVector<TypedAttr> mergedBindings;
-  auto newIt = newBindings.begin();
-  for (TypedAttr prevParam : prevBindings) {
-    // If there was a hole here, and we still have new bindings left, fill it
-    // with the next new binding. Otherwise, keep whatever was in the previous
-    // binding.
-    if (::isa<UnboundAttr>(prevParam) && newIt != newBindings.end())
-      mergedBindings.push_back(*newIt++);
-    else
-      mergedBindings.push_back(prevParam);
+/// Fill the unbound inputs of `prevBindings` in order with `newBindings`,
+/// which has one entry per unbound input of `prevBindings`. An input that
+/// `newBindings` leaves unbound stays unbound.
+static ParamsBindingArrayAttr
+mergeParamBindings(MLIRContext *context, ParamsBindingArrayAttr prevBindings,
+                   ParamsBindingArrayAttr newBindings) {
+  ArrayRef<bool> prevMask = prevBindings.getBoundMask().asArrayRef();
+  ArrayRef<bool> newMask = newBindings.getBoundMask().asArrayRef();
+  assert(newMask.size() == static_cast<size_t>(llvm::count(prevMask, false)) &&
+         "new bindings must have one entry per unbound input");
+
+  SmallVector<bool> mergedMask;
+  SmallVector<TypedAttr> mergedValues;
+  mergedMask.reserve(prevMask.size());
+  auto prevValue = prevBindings.getBoundValues().begin();
+  auto newValue = newBindings.getBoundValues().begin();
+  auto newBit = newMask.begin();
+  for (bool prevBound : prevMask) {
+    bool bound = prevBound || *newBit++;
+    mergedMask.push_back(bound);
+    if (prevBound)
+      mergedValues.push_back(*prevValue++);
+    else if (bound)
+      mergedValues.push_back(*newValue++);
   }
-  // If we still have new bindings left, add them to the end.
-  mergedBindings.append(newIt, newBindings.end());
-  return mergedBindings;
+  return ParamsBindingArrayAttr::get(
+      context, Builder(context).getDenseBoolArrayAttr(mergedMask),
+      mergedValues);
 }
 
 /// Merge an outer residual-indexed discharge mask into an inner
@@ -1174,9 +1223,30 @@ static DenseBoolArrayAttr mergeDischargedConstraints(
 }
 
 BindParamsAttr BindParamsAttr::getFromBytecode(TypedAttr generator,
-                                               ArrayRef<TypedAttr> paramValues,
-                                               DenseBoolArrayAttr discharged) {
-  return Base::get(generator.getContext(), generator, paramValues, discharged);
+                                               ParamsBindingArrayAttr params,
+                                               DenseBoolArrayAttr discharged,
+                                               Type type) {
+  return Base::get(generator.getContext(), generator, params, discharged, type);
+}
+
+Attribute BindParamsAttr::parse(AsmParser &p, Type type) {
+  llvm::SMLoc loc = p.getCurrentLocation();
+  TypedAttr generator;
+  ParamsBindingArrayAttr params;
+  DenseBoolArrayAttr discharged;
+  if (p.parseLess() || parseBindParams(p, generator, params, discharged) ||
+      p.parseGreater())
+    return {};
+  if (failed(verify([&] { return p.emitError(loc); }, generator, params,
+                    discharged, type)))
+    return {};
+  return get(p.getContext(), generator, params, discharged, type);
+}
+
+void BindParamsAttr::print(AsmPrinter &p) const {
+  p << "<";
+  printBindParams(p, getGenerator(), getParams(), getDischarged());
+  p << ">";
 }
 
 static bool isEagerlyInstantiatable(GeneratorType generator) {
@@ -1184,23 +1254,6 @@ static bool isEagerlyInstantiatable(GeneratorType generator) {
   // it might contain implicit origins that must be used within a generator.
   return !sugarIsa<FuncType>(generator.getBody()) &&
          !sugarIsa<FuncLiteralType>(generator.getBody());
-}
-
-static SmallVector<TypedAttr>
-normalizeBindParamsValues(GeneratorType genType,
-                          ArrayRef<TypedAttr> paramValues) {
-  ArrayRef<Type> inputParamTypes = genType.getInputParamTypes();
-  if (paramValues.size() == inputParamTypes.size())
-    return SmallVector<TypedAttr>(paramValues);
-
-  SmallVector<TypedAttr> normalizedParamValues;
-  ArrayRef<TypedAttr> prefixParamValues =
-      paramValues.take_front(inputParamTypes.size());
-  normalizedParamValues.append(prefixParamValues.begin(),
-                               prefixParamValues.end());
-  for (Type type : inputParamTypes.drop_front(normalizedParamValues.size()))
-    normalizedParamValues.push_back(UnboundAttr::get(type));
-  return normalizedParamValues;
 }
 
 static llvm::BitVector
@@ -1228,25 +1281,24 @@ DenseBoolArrayAttr KGEN::getDenseBoolArrayAttr(MLIRContext *context,
 }
 
 static Type
-inferBindParamsResultType(TypedAttr generator, ArrayRef<TypedAttr> paramValues,
+inferBindParamsResultType(GeneratorType genType, ParamsBindingArrayAttr params,
                           DenseBoolArrayAttr discharged,
                           ParameterEvaluationContext *evaluationContext) {
-  auto genType = sugarCast<GeneratorType>(generator.getType());
+  assert(params.size() == genType.getInputParamTypes().size() &&
+         "params must cover every generator input");
 
   // Binding no parameters and discharging no constraints is a no-op: the
   // specialized generator is the generator itself.
   GeneratorType specializedType;
-  if (paramValues.empty() && (!discharged || discharged.empty())) {
+  if (params.getBoundValues().empty() && (!discharged || discharged.empty())) {
     specializedType = genType;
   } else {
-    SmallVector<TypedAttr> normalizedParamValues =
-        normalizeBindParamsValues(genType, paramValues);
     llvm::BitVector dischargedBodyConstraints =
         denseBoolArrayAttrToBitVector(discharged);
     std::optional<PartiallySpecializedInputParams> specializationOpt =
         PartiallySpecializedInputParams::from(
-            genType.getInputParamTypes(), normalizedParamValues,
-            evaluationContext, /*emitErrorFn=*/{}, dischargedBodyConstraints);
+            genType.getInputParamTypes(), params, evaluationContext,
+            /*emitErrorFn=*/{}, dischargedBodyConstraints);
     assert(specializationOpt && "Failed to specialize generator");
     specializedType =
         genType.getSpecializedGenerator(*specializationOpt, /*emitErrorFn=*/{});
@@ -1271,9 +1323,7 @@ inferBindParamsResultType(TypedAttr generator, ArrayRef<TypedAttr> paramValues,
 /// version of its body generator (in contrast to a nested generator).
 static bool isCurriedBinding(BindParamsAttr bindParams) {
   auto genType = sugarCast<GeneratorType>(bindParams.getGenerator().getType());
-  ArrayRef<TypedAttr> values = bindParams.getParamValues();
-  if (values.size() != genType.getInputParamTypes().size() ||
-      llvm::any_of(values, llvm::IsaPred<UnboundAttr>))
+  if (!bindParams.getParams().isFullyBound())
     return true;
 
   PogListAttr metadata = genType.getParamListAttrs();
@@ -1285,50 +1335,68 @@ static bool isCurriedBinding(BindParamsAttr bindParams) {
 }
 
 Type BindParamsAttr::inferResultType(
-    TypedAttr generator, ArrayRef<TypedAttr> paramValues,
+    GeneratorType genType, ParamsBindingArrayAttr params,
     DenseBoolArrayAttr discharged,
     ParameterEvaluationContext *evaluationContext) {
-  return inferBindParamsResultType(generator, paramValues, discharged,
+  return inferBindParamsResultType(genType, params, discharged,
                                    evaluationContext);
 }
 
 Type BindParamsAttr::inferResultType(
-    TypedAttr generator, ArrayRef<TypedAttr> paramValues,
+    GeneratorType genType, ParamsBindingArrayAttr params,
     ParameterEvaluationContext *evaluationContext) {
-  return inferResultType(generator, paramValues, /*discharged=*/{},
-                         evaluationContext);
+  return inferResultType(genType, params, /*discharged=*/{}, evaluationContext);
 }
 
-Type BindParamsAttr::getType() const {
-  return inferResultType(getGenerator(), getParamValues(), getDischarged(),
-                         /*evaluationContext=*/nullptr);
+/// Strips top-level sugar, including rebinds between canonically equal types,
+/// which canonicalization would remove. The result may differ from `value` in
+/// type sugar, so it is only suitable for deciding whether a fold applies.
+static TypedAttr stripSugarAndSugarRebinds(TypedAttr value) {
+  while (true) {
+    value = SugarAttr::strip(value);
+    auto rebind = dyn_cast<ParamOperatorAttr>(value);
+    // FIXME(MOCO-5297): Recognize sugar-only rebinds structurally.
+    if (!rebind || rebind.getOpcode() != POC::Rebind ||
+        !isEqualCanon(rebind.getOperand(0).getType(), rebind.getType()))
+      return value;
+    value = rebind.getOperand(0);
+  }
 }
 
 TypedAttr BindParamsAttr::get(MLIRContext *context, TypedAttr generator,
-                              ArrayRef<TypedAttr> paramValues,
-                              DenseBoolArrayAttr discharged,
+                              ParamsBindingArrayAttr params,
+                              DenseBoolArrayAttr discharged, Type resultType,
                               ParameterEvaluationContext *evaluationContext) {
-  Type type = inferBindParamsResultType(generator, paramValues, discharged,
-                                        evaluationContext);
+  auto genType = sugarCast<GeneratorType>(generator.getType());
+  assert(params.size() == genType.getInputParamTypes().size() &&
+         "params must cover every generator input");
+  Type type = resultType ? resultType
+                         : inferBindParamsResultType(
+                               genType, params, discharged, evaluationContext);
 
   // No bindings to apply: the generator already has the requested type.
-  if (paramValues.empty() && (!discharged || discharged.empty()) &&
+  if (params.getBoundValues().empty() && (!discharged || discharged.empty()) &&
       isEqualCanon(generator.getType(), type))
     return generator;
+
+  // Look through sugar so the fold decision here agrees with the one made on
+  // the canonical form, which may run without an evaluation context. Results
+  // are rebound to `type` to restore the requested sugar.
+  TypedAttr strippedGenerator = stripSugarAndSugarRebinds(generator);
 
   // If the generator is a curried BindParamsAttr, flatten the new bindings into
   // the existing ones. A non-curried one has instantiated its body, so the
   // new bindings belong to that body instead.
-  auto bindParams = sugarDynCast<BindParamsAttr>(generator);
+  auto bindParams = dyn_cast<BindParamsAttr>(strippedGenerator);
   if (bindParams && isCurriedBinding(bindParams)) {
-    SmallVector<TypedAttr> mergedParamValues =
-        mergeParamBindings(bindParams.getParamValues(), paramValues);
+    ParamsBindingArrayAttr mergedParams =
+        mergeParamBindings(context, bindParams.getParams(), params);
     DenseBoolArrayAttr innerMask = bindParams.getDischarged();
     DenseBoolArrayAttr mergedMask;
     if (innerMask || discharged) {
-      auto genType =
+      auto innerGenType =
           sugarCast<GeneratorType>(bindParams.getGenerator().getType());
-      PogListAttr metadata = genType.getParamListAttrs();
+      PogListAttr metadata = innerGenType.getParamListAttrs();
       size_t origBodyCount =
           metadata ? metadata.getBodyConstraints().size() : 0;
       mergedMask = mergeDischargedConstraints(generator.getContext(), innerMask,
@@ -1336,27 +1404,27 @@ TypedAttr BindParamsAttr::get(MLIRContext *context, TypedAttr generator,
     }
     TypedAttr flattened =
         BindParamsAttr::get(bindParams.getContext(), bindParams.getGenerator(),
-                            mergedParamValues, mergedMask, evaluationContext);
-    assert((!flattened || isEqualCanon(flattened.getType(), type)) &&
+                            mergedParams, mergedMask, type, evaluationContext);
+    if (!flattened)
+      return {};
+    assert(isEqualCanon(flattened.getType(), type) &&
            "bind_params simplification must preserve the requested type");
-    return flattened;
+    return ParamOperatorAttr::getRebind(flattened, type);
   }
 
   // If the generator is a GeneratorAttr, specialize it directly. A null nested
   // evaluation propagates upwards as a null result.
-  if (auto genAttr = sugarDynCast<GeneratorAttr>(generator)) {
+  if (auto genAttr = dyn_cast<GeneratorAttr>(strippedGenerator)) {
     // TODO: We allow `FuncSymbolGenerator` without eval context since graph
     // compiler is relying on this.
     assert(
-        (evaluationContext || FuncSymbolGenerator::dynCast(generator)) &&
+        (evaluationContext || FuncSymbolGenerator::dynCast(genAttr)) &&
         "A foldable BindParamsAttr must be created with an evaluation context");
-    SmallVector<TypedAttr> partialParamValues = normalizeBindParamsValues(
-        cast<GeneratorType>(genAttr.getType()), paramValues);
     llvm::BitVector dischargedBodyConstraints =
         denseBoolArrayAttrToBitVector(discharged);
     std::optional<PartiallySpecializedInputParams> specializationOpt =
         PartiallySpecializedInputParams::from(
-            genAttr.getInputParamTypes(), partialParamValues, evaluationContext,
+            genAttr.getInputParamTypes(), params, evaluationContext,
             /*emitErrorFn=*/{}, dischargedBodyConstraints);
     if (!specializationOpt)
       return {};
@@ -1366,12 +1434,12 @@ TypedAttr BindParamsAttr::get(MLIRContext *context, TypedAttr generator,
       return {};
 
     if (isEqualCanon(specializedGenerator.getType(), type))
-      return specializedGenerator;
+      return ParamOperatorAttr::getRebind(specializedGenerator, type);
 
     if (specializedGenerator.isFullyBound()) {
       TypedAttr instantiatedValue = specializedGenerator.getInstantiatedValue();
       if (instantiatedValue && isEqualCanon(instantiatedValue.getType(), type))
-        return instantiatedValue;
+        return ParamOperatorAttr::getRebind(instantiatedValue, type);
     }
 
     llvm_unreachable("requested bind_params type is inconsistent with the "
@@ -1379,17 +1447,19 @@ TypedAttr BindParamsAttr::get(MLIRContext *context, TypedAttr generator,
   }
 
   // No simplification applies. Build the BindParamsAttr directly.
-  TypedAttr result =
-      Base::get(generator.getContext(), generator, paramValues, discharged);
+  return Base::get(generator.getContext(), generator, params, discharged, type);
+}
 
-  // The inferred type could be more concrete as a evaluation context is used
-  // for folding. When the trivially inferred type does not agree, simply
-  // rebind?
-  //
-  // TODO: does this means that we missed a case in `simplifyBindParams`.
-  if (result.getType() != type)
-    result = ParamOperatorAttr::getRebind(result, type);
-  return result;
+TypedAttr BindParamsAttr::get(MLIRContext *context, TypedAttr generator,
+                              ArrayRef<TypedAttr> paramValues,
+                              DenseBoolArrayAttr discharged,
+                              ParameterEvaluationContext *evaluationContext) {
+  auto params = ParamsBindingArrayAttr::get(
+      context,
+      sugarCast<GeneratorType>(generator.getType()).getInputParamTypes().size(),
+      paramValues);
+  return get(context, generator, params, discharged, /*resultType=*/{},
+             evaluationContext);
 }
 
 TypedAttr BindParamsAttr::get(MLIRContext *context, TypedAttr generator,
@@ -1399,49 +1469,31 @@ TypedAttr BindParamsAttr::get(MLIRContext *context, TypedAttr generator,
              evaluationContext);
 }
 
-static LogicalResult
-verifyBindParamsInputs(function_ref<InFlightDiagnostic()> emitError,
-                       TypedAttr generator, ArrayRef<TypedAttr> paramValues,
-                       DenseBoolArrayAttr discharged);
-
 TypedAttr
 BindParamsAttr::getChecked(function_ref<InFlightDiagnostic()> emitError,
                            MLIRContext *context, TypedAttr generator,
-                           ArrayRef<TypedAttr> paramValues,
-                           DenseBoolArrayAttr discharged,
+                           ParamsBindingArrayAttr params,
+                           DenseBoolArrayAttr discharged, Type resultType,
                            ParameterEvaluationContext *evaluationContext) {
-  if (failed(verifyBindParamsInputs(emitError, generator, paramValues,
-                                    discharged)))
+  if (failed(verify(emitError, generator, params, discharged, resultType)))
     return {};
-  return get(context, generator, paramValues, discharged, evaluationContext);
-}
-
-TypedAttr
-BindParamsAttr::getChecked(function_ref<InFlightDiagnostic()> emitError,
-                           MLIRContext *context, TypedAttr generator,
-                           ArrayRef<TypedAttr> paramValues,
-                           ParameterEvaluationContext *evaluationContext) {
-  if (failed(verifyBindParamsInputs(emitError, generator, paramValues,
-                                    /*discharged=*/{})))
-    return {};
-  return get(context, generator, paramValues, evaluationContext);
+  return get(context, generator, params, discharged, resultType,
+             evaluationContext);
 }
 
 bool BindParamsAttr::isConstant() const { return false; }
 
+/// Verify that `generator` has a generator type, and that `discharged` matches
+/// its body constraints.
 static LogicalResult
-verifyBindParamsInputs(function_ref<InFlightDiagnostic()> emitError,
-                       TypedAttr generator, ArrayRef<TypedAttr> paramValues,
-                       DenseBoolArrayAttr discharged) {
+verifyGeneratorAndDischarged(function_ref<InFlightDiagnostic()> emitError,
+                             TypedAttr generator,
+                             DenseBoolArrayAttr discharged) {
   auto genType = sugarDynCast<GeneratorType>(generator.getType());
   if (!genType)
     return emitError()
            << "bind_params generator operand must have a GeneratorType, got "
            << generator.getType();
-
-  if (paramValues.size() > genType.getInputParamTypes().size())
-    return emitError()
-           << "bind_params has more parameters than the generator expects";
 
   if (!discharged || discharged.empty())
     return success();
@@ -1467,9 +1519,17 @@ verifyBindParamsInputs(function_ref<InFlightDiagnostic()> emitError,
 
 LogicalResult
 BindParamsAttr::verify(function_ref<InFlightDiagnostic()> emitError,
-                       TypedAttr generator, ArrayRef<TypedAttr> paramValues,
-                       DenseBoolArrayAttr discharged) {
-  return verifyBindParamsInputs(emitError, generator, paramValues, discharged);
+                       TypedAttr generator, ParamsBindingArrayAttr params,
+                       DenseBoolArrayAttr discharged, Type type) {
+  if (failed(verifyGeneratorAndDischarged(emitError, generator, discharged)))
+    return failure();
+  size_t numInputs =
+      sugarCast<GeneratorType>(generator.getType()).getInputParamTypes().size();
+  if (params.size() != numInputs)
+    return emitError() << "bind_params binds " << params.size()
+                       << " parameters but the generator has " << numInputs
+                       << " inputs";
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -1779,8 +1839,9 @@ FuncSymbolAttr::verifySymbolUses(SymTabEvaluationContext &evaluationContext,
   SmallVector<TypedAttr> boundParams = remapper.replace(getParamValues());
   auto declSignature =
       getSymbolSignature(func, symbolOps)
-          .getSpecializedGenerator(boundParams, &evaluationContext,
-                                   [&] { return emitError(loc); });
+          .getSpecializedGenerator(
+              ParamsBindingArrayAttr::get(getContext(), boundParams),
+              &evaluationContext, [&] { return emitError(loc); });
 
   if (!declSignature)
     return failure();
@@ -1857,12 +1918,12 @@ GeneratorAttr GeneratorAttr::getSpecializedGenerator(
 }
 
 GeneratorAttr GeneratorAttr::getSpecializedGenerator(
-    ArrayRef<TypedAttr> paramBindings,
+    ParamsBindingArrayAttr paramBindings,
     ParameterEvaluationContext *evaluationContext,
     function_ref<InFlightDiagnostic()> emitErrorFn) {
-  if (paramBindings.empty())
+  if (paramBindings.size() == 0)
     return *this;
-
+  assert(paramBindings.size() == getInputParamTypes().size());
   std::optional<PartiallySpecializedInputParams> specializationOpt =
       PartiallySpecializedInputParams::from(getInputParamTypes(), paramBindings,
                                             evaluationContext, emitErrorFn);
@@ -1873,7 +1934,7 @@ GeneratorAttr GeneratorAttr::getSpecializedGenerator(
 }
 
 GeneratorAttr GeneratorAttr::getSpecializedGenerator(
-    ArrayRef<TypedAttr> paramBindings,
+    ParamsBindingArrayAttr paramBindings,
     ParameterEvaluationContext *evaluationContext, Location location) {
   return getSpecializedGenerator(
       paramBindings, evaluationContext,
@@ -2298,6 +2359,35 @@ StructExtractAttr StructExtractAttr::getFromBytecode(TypedAttr structValue,
 }
 
 //===----------------------------------------------------------------------===//
+// UntaggedUnionAttr
+//===----------------------------------------------------------------------===//
+
+bool UntaggedUnionAttr::isConstant() const {
+  return !isParameterizedType(getType()) &&
+         llvm::all_of(getFragments(), [](TypedAttr fragment) {
+           return ParameterAttr::isSimpleConstant(fragment);
+         });
+}
+
+LogicalResult
+UntaggedUnionAttr::verify(function_ref<InFlightDiagnostic()> emitError,
+                          ArrayRef<TypedAttr> fragments,
+                          UntaggedUnionType type) {
+  for (TypedAttr fragment : fragments) {
+    if (isa<IntegerAttr>(fragment) && fragment.getType().isInteger(8))
+      continue;
+    if (isa<PointerType, FuncType>(fragment.getType()))
+      continue;
+    if (auto generator = dyn_cast<GeneratorType>(fragment.getType());
+        generator && isa<FuncType>(generator.getBody()))
+      continue;
+    return emitError()
+           << "union fragments must be bytes, pointers or function symbols";
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // VariantAttr
 //===----------------------------------------------------------------------===//
 
@@ -2716,8 +2806,9 @@ LogicalResult ParamOperatorAttr::verify(
       return emitError() << stringifyEnum(opcode)
                          << " operand 1 should be a !kgen.target";
     }
-    if (!::isa<IndexType>(type))
-      return emitError() << stringifyEnum(opcode) << " should return index";
+    if (type != SIMDType::getScalarIndexType(type.getContext()))
+      return emitError() << stringifyEnum(opcode)
+                         << " should return !kgen.scalar<index>";
     break;
   case POC::Apply:
     if (failed(verifyApply(operands, type, emitError)))
@@ -3124,7 +3215,7 @@ static Attribute simplifyAnd(SmallVectorImpl<TypedAttr> &operands,
   // The fold covers the flatten, dedup, sort and True/False handling below for
   // a scalar-bool AND, and also merges identity classes.
   if (isScalarOf<KGENDType::kBool>(resultType))
-    return foldBoolConjunction(operands, resultType);
+    return foldBoolConjunction(operands);
   return simplifyAssocOp(
       POC::And, operands, true,
       std::make_tuple(
@@ -3987,9 +4078,9 @@ static TypeParamAttr getLayoutTypeConstant(TypedAttr type) {
 /// constant. If it does, query its data layout.
 static Attribute simplifyGetSizeOf(SmallVectorImpl<TypedAttr> &operands,
                                    Type &resultType) {
-  Builder b(operands[0].getContext());
+  auto indexTy = SIMDType::getScalarIndexType(operands[0].getContext());
   if (!resultType)
-    resultType = b.getIndexType();
+    resultType = indexTy;
 
   auto typeCst = getLayoutTypeConstant(operands[0]);
   auto target = sugarDynCast<TargetParamAttr>(operands[1]);
@@ -4002,16 +4093,16 @@ static Attribute simplifyGetSizeOf(SmallVectorImpl<TypedAttr> &operands,
   if (!size)
     return {};
 
-  return b.getIndexAttr(*size);
+  return SIMDAttr::get(uint64_t(*size), indexTy);
 }
 
 /// Simplifies a `get_alignof` operator. Try to narrow the operand to a type
 /// constant. If it does, query its data layout.
 static Attribute simplifyGetAlignOf(SmallVectorImpl<TypedAttr> &operands,
                                     Type &resultType) {
-  Builder b(operands[0].getContext());
+  auto indexTy = SIMDType::getScalarIndexType(operands[0].getContext());
   if (!resultType)
-    resultType = b.getIndexType();
+    resultType = indexTy;
 
   auto typeCst = getLayoutTypeConstant(operands[0]);
   auto target = sugarDynCast<TargetParamAttr>(operands[1]);
@@ -4022,7 +4113,7 @@ static Attribute simplifyGetAlignOf(SmallVectorImpl<TypedAttr> &operands,
   if (!size)
     return {};
 
-  return b.getIndexAttr(*size);
+  return SIMDAttr::get(uint64_t(*size), indexTy);
 }
 
 // We want data_to_str to maintain a simple invariant without sugar getting in
@@ -4072,7 +4163,7 @@ static Attribute simplifyApply(ArrayRef<TypedAttr> operands, Type &resultType) {
     if (failed((*op)->fold(attrs, results)))
       return {};
     assert(results.size() == 1 && "expected one operation result");
-    if (auto result = results.front().dyn_cast<Attribute>())
+    if (auto result = llvm::dyn_cast_if_present<Attribute>(results.front()))
       return cast<TypedAttr>(result);
     // If the fold hook returned an operation, just look up the corresponding
     // input.
@@ -4088,9 +4179,6 @@ static TypedAttr simplifyRebind(ArrayRef<TypedAttr> operands, Type resultType) {
   TypedAttr input = operands.front();
   if (input.getType() == resultType)
     return input;
-  // Fold rebinds of an unbound.
-  if (isa<UnboundAttr>(input))
-    return UnboundAttr::get(resultType);
   if (isa<UnknownAttr>(input))
     return UnknownAttr::get(resultType);
 
@@ -4355,23 +4443,37 @@ constexpr POC migratedPOCs[] = {
     POC::FloorDivS, POC::RemS, POC::RemU,      POC::Mod,      POC::EQ,
     POC::LT,        POC::LE};
 
-TypedAttr KGEN::foldBoolConjunction(ArrayRef<TypedAttr> conjuncts,
-                                    Type boolType) {
+TypedAttr KGEN::foldBoolConjunction(ArrayRef<TypedAttr> conjuncts) {
+  assert(!conjuncts.empty() && "conjunction has no conjuncts");
+  MLIRContext *ctx = conjuncts.front().getContext();
+
+  // A scalar-bool AND only exists in folded form, so conjoining onto an
+  // assumption set only costs the new clauses' inserts, not a refold of the
+  // whole set.
+  // TODO: Seed from the largest scalar-bool AND once the fold is
+  // order-independent. Today `conforms_to` slots on one type value that jointly
+  // prove a packed bound keep whichever form was inserted first.
   SmallVector<TypedAttr> clauses;
+  auto seed = dyn_cast<ParamOperatorAttr>(getCanonicalAttr(conjuncts.front()));
+  if (seed && seed.getOpcode() == POC::And &&
+      isScalarOf<KGENDType::kBool>(seed.getType())) {
+    llvm::append_range(clauses, seed.getOperands());
+    conjuncts = conjuncts.drop_front();
+  }
   for (TypedAttr conjunct : conjuncts) {
     if (insertClause(clauses, getCanonicalAttr(conjunct)) ==
         ClauseInsertResult::Contradiction)
-      return SIMDAttr::getScalarBool(boolType.getContext(), false);
+      return SIMDAttr::getScalarBool(ctx, false);
   }
   if (clauses.empty())
-    return SIMDAttr::getScalarBool(boolType.getContext(), true);
+    return SIMDAttr::getScalarBool(ctx, true);
   if (clauses.size() == 1)
     return clauses[0];
   llvm::stable_sort(clauses, ParameterAttr::compare);
   // `Base::get`, not `get`: the latter folds through `simplifyAnd`, which
   // calls back here on the same clauses.
-  return ParamOperatorAttr::Base::get(boolType.getContext(), POC::And, clauses,
-                                      boolType);
+  return ParamOperatorAttr::Base::get(ctx, POC::And, clauses,
+                                      SIMDType::getScalarBoolType(ctx));
 }
 
 /// Construct a arithmetic parameter operator attribute, folding it (in the form
@@ -4613,7 +4715,9 @@ ErrorOr<Type> inferParamOperatorResultType(POC opcode,
   Type resultType;
   if (opcode == POC::Cond)
     resultType = operandsIn[1].getType();
-  else if (opcode != POC::GetSizeOf && opcode != POC::GetAlignOf)
+  else if (opcode == POC::GetSizeOf || opcode == POC::GetAlignOf)
+    resultType = SIMDType::getScalarIndexType(operandsIn.front().getContext());
+  else
     resultType = operandsIn.front().getType();
   // Raise error if operands do not have the same type for certain POCs.
   if (!llvm::is_contained({POC::Apply, POC::ApplyResultSlot, POC::DataToStr,
@@ -4721,46 +4825,6 @@ bool ParamOperatorAttr::isLessThan(Attribute rhs) const {
   }
 
   return false;
-}
-
-ErrorOrSuccess ParamOperatorAttr::validateForElaborator() const {
-  // If this is a shift by a constant amount that does not fit in the operand's
-  // bit width, produce a clear user-facing diagnostic instead of the generic
-  // "could not simplify" note.
-  auto opcode = getOpcode();
-  if (opcode == POC::Shr || opcode == POC::Shl) {
-    ArrayRef<TypedAttr> operands = getOperands();
-    if (operands.size() == 2) {
-      auto lhsType = sugarDynCast<SIMDType>(operands[0].getType());
-      auto rhs = sugarDynCast<SIMDAttr>(operands[1]);
-      if (lhsType && rhs) {
-        std::optional<KGENDType> dtype = lhsType.getResolvedDType();
-        if (dtype) {
-          int64_t width = dtype->getWidthInBits(nullptr);
-          if (width > 0) {
-            for (const DTypeValue &lane : rhs.getValues()) {
-              const APSInt &amount = lane.getData();
-              if (amount.isNegative() || amount.uge(width)) {
-                SmallVector<char, 16> amountStr;
-                amount.toString(amountStr);
-                std::string typeName =
-                    getTypeAsString(operands[0].getType()).str();
-                return Error(
-                    "shift amount " +
-                    StringRef(amountStr.data(), amountStr.size()).str() +
-                    " is outside the valid range 0.." +
-                    std::to_string(width - 1) + " for " + typeName);
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // If this operator didn't fold, then it's a problem.
-  // TODO: we could diagnose WHY it isn't folding more nicely now.
-  return Error("could not simplify operator " + getParamAsString(*this));
 }
 
 //===----------------------------------------------------------------------===//
@@ -4981,18 +5045,6 @@ ParamIdenticalAttr::verify(function_ref<InFlightDiagnostic()> emitError,
 }
 
 bool ParamIdenticalAttr::isConstant() const { return false; }
-
-ErrorOrSuccess ParamIdenticalAttr::validateForElaborator() const {
-  ArrayRef<TypedAttr> operands = getOperands();
-  std::string operandList;
-  llvm::raw_string_ostream os(operandList);
-  llvm::interleave(
-      operands.drop_back(), os,
-      [&](TypedAttr operand) { os << getParamAsString(operand); }, ", ");
-  os << " and " << getParamAsString(operands.back());
-  return Error("could not prove whether " + operandList +
-               " are the same value");
-}
 
 //===----------------------------------------------------------------------===//
 // MLIROpAttr
@@ -5566,6 +5618,11 @@ bool SugarAttr::hasTopLevelSugar(Type type) {
 }
 
 static Attribute getLocalCanonical(Attribute attr) {
+  // A failed expression emission is a null attribute; there is nothing to
+  // canonicalize.
+  if (!attr)
+    return {};
+
   // SugarAttr maintains its canonical form directly so we don't need to walk.
   if (auto sugar = dyn_cast<SugarAttr>(attr))
     return sugar.getCanonical();
@@ -5579,7 +5636,7 @@ static Type getLocalCanonical(Type type) {
 
   // Otherwise, see if the LIT type knows how to elide itself.
   if (auto sugarItf = dyn_cast<KGEN::SugaredTypeInterface>(type))
-    return sugarItf.getCachedCanonicalType(type);
+    return sugarItf.getCachedCanonicalType();
 
   return {};
 }
@@ -5945,6 +6002,9 @@ SIMDAttr SIMDAttr::getZeroValue(SIMDType type) {
   } else if (dtype.isInt()) {
     APSInt aps(dtype.getIntegerWidthInBits(), /*isUnsigned=*/dtype.isUInt());
     zeroValue = DTypeValue(aps, dtype);
+  } else if (dtype.isIndex() || dtype.isUIndex() || dtype.isAddress()) {
+    // Zero doesn't depend on the target's index bit width.
+    zeroValue = DTypeValue(int64_t{0}, dtype);
   } else if (auto *sem = dtype.getFloatSemantics()) {
     zeroValue = DTypeValue(APFloat::getZero(*sem), dtype);
   }

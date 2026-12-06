@@ -99,7 +99,7 @@ def KGEN_FuncOp : KGENOp<"func", [
 
   let assemblyFormat = [{
     `` custom<FuncOp>($exportKind, $sym_name, $funcTypeGenerator, $inlineLevel,
-                     $decorators, $bodyRegion)
+                     $decorators, $fnAttrs, $fnArgAttrs, $bodyRegion)
     prop-dict attr-dict-with-keyword
   }];
 
@@ -241,7 +241,7 @@ def KGEN_GeneratorOp : KGENOp<"generator", [
   let assemblyFormat = [{
     `` custom<GeneratorOp>($exportKind, $sym_name, $funcTypeGenerator,
                            $functionType, $inputParams, $inlineLevel,
-                           $decorators, $bodyRegion)
+                           $decorators, $fnAttrs, $fnArgAttrs, $bodyRegion)
     prop-dict attr-dict-with-keyword
   }];
 
@@ -1401,15 +1401,29 @@ def KGEN_StructLoadIndirectOp : KGENOp<"struct.load_indirect", [Pure,
     The `kgen.struct.load_indirect` operation takes a struct of !kgen.pointer
     values and loads each one into a struct without the pointer type.  This
     requires elements with trivially loadable types supported by pop.load.
-
-    When the operand struct is a variadic parameter pack (`isParamPack`), the
-    result struct is also marked `isParamPack` so downstream ABI lowering can
-    still recognize a pack.
   }];
 
   let arguments = (ins KGEN_StructType:$structValue);
   let results = (outs KGEN_StructType:$result);
   let assemblyFormat = "$structValue attr-dict `:` type($structValue)";
+}
+
+//===----------------------------------------------------------------------===//
+// UntaggedUnionInitOp
+//===----------------------------------------------------------------------===//
+
+def KGEN_UntaggedUnionInitOp : KGENOp<"untagged_union.init", [
+    DeclareOpInterfaceMethods<InterpreterOpInterface>]> {
+  let summary = "Zero the complete store extent of an untagged union";
+  let description = [{
+    Initializes storage before constructing a new active member. Clears all
+    bytes within the store extent, including padding and inactive members,
+    without touching allocation tail padding or a following struct field.
+    The caller owns
+    the storage and must destroy any previous active member first.
+  }];
+  let arguments = (ins Arg<PointerOf<KGEN_UntaggedUnionType>, "", [MemWrite]>:$storage);
+  let assemblyFormat = "$storage attr-dict `:` type($storage)";
 }
 
 //===----------------------------------------------------------------------===//

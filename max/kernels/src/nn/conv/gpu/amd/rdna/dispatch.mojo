@@ -25,7 +25,7 @@ Provides two paths for 2-D convolution on RDNA 3+:
 
 from std.math import ceildiv
 from max.gpu import global_idx, WARP_SIZE
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from layout import Coord, TileTensor, row_major
 from linalg.matmul.gpu import _matmul_gpu
 from linalg.utils import (
@@ -53,7 +53,7 @@ def _im2col_nhwc_kernel[
     dtype: DType,
 ](
     output_ptr: MutPointer[Scalar[dtype], MutAnyOrigin],
-    input_ptr: ImmPointer[Scalar[dtype], ImmutAnyOrigin],
+    input_ptr: ImmPointer[Scalar[dtype], ImmAnyOrigin],
     batch_size: Int32,
     H: Int32,
     W: Int32,
@@ -108,7 +108,7 @@ def _im2col_nhwc_kernel[
 def _transpose_rscf_to_nk[
     dtype: DType,
 ](
-    src_ptr: ImmPointer[Scalar[dtype], ImmutAnyOrigin],
+    src_ptr: ImmPointer[Scalar[dtype], ImmAnyOrigin],
     dst_ptr: MutPointer[Scalar[dtype], MutAnyOrigin],
     R: Int32,
     S: Int32,
@@ -134,7 +134,7 @@ def _transpose_rscf_to_nk[
 def _transpose_fcrs_to_nk[
     dtype: DType,
 ](
-    src_ptr: ImmPointer[Scalar[dtype], ImmutAnyOrigin],
+    src_ptr: ImmPointer[Scalar[dtype], ImmAnyOrigin],
     dst_ptr: MutPointer[Scalar[dtype], MutAnyOrigin],
     F: Int32,
     C: Int32,
@@ -301,8 +301,10 @@ def dispatch_rdna_conv2d[
                 Int32(filter.dim[1]()),
                 Int32(filter.dim[2]()),
                 Int32(filter.dim[3]()),
-                grid_dim=transpose_grid,
-                block_dim=transpose_block,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=transpose_grid,
+                    block_dim=transpose_block,
+                ),
             )
         else:
             ctx.enqueue_function[_transpose_rscf_to_nk[filter_type]](
@@ -312,8 +314,10 @@ def dispatch_rdna_conv2d[
                 Int32(filter.dim[1]()),
                 Int32(filter.dim[2]()),
                 Int32(filter.dim[3]()),
-                grid_dim=transpose_grid,
-                block_dim=transpose_block,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=transpose_grid,
+                    block_dim=transpose_block,
+                ),
             )
 
         # Choose BLOCK_K based on K alignment
@@ -366,9 +370,11 @@ def dispatch_rdna_conv2d[
                 Int32(fw),
                 Int32(symmetric_padding[0]),
                 Int32(symmetric_padding[1]),
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=(ceildiv(N, BLOCK_N), ceildiv(M, BLOCK_M)),
+                    block_dim=(NUM_WARPS * WARP_SIZE,),
+                ),
                 host_args=(epilogue_fn, compute_fn),
-                grid_dim=(ceildiv(N, BLOCK_N), ceildiv(M, BLOCK_M)),
-                block_dim=(NUM_WARPS * WARP_SIZE,),
             )
 
         # --- Helper to launch explicit im2col + matmul fallback ---
@@ -399,8 +405,10 @@ def dispatch_rdna_conv2d[
                 Int32(out_w),
                 Int32(symmetric_padding[0]),
                 Int32(symmetric_padding[1]),
-                grid_dim=(im2col_grid,),
-                block_dim=(im2col_block,),
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=(im2col_grid,),
+                    block_dim=(im2col_block,),
+                ),
             )
 
             var a_tt = TileTensor(im2col_ptr, row_major(M, K))
@@ -450,6 +458,7 @@ def dispatch_rdna_conv2d[
             var resid_beta = beta
 
             @inline(.always)
+            @__allow_legacy_any_origin_fields
             def _gemm_epilogue[
                 _dtype: DType,
                 _width: SIMDLength,
@@ -501,6 +510,7 @@ def dispatch_rdna_conv2d[
             # The kernel stores the result, so the closure doesn't capture
             # `output`.
             @inline(.always)
+            @__allow_legacy_any_origin_fields
             def _residual_compute[
                 _dtype: DType,
                 _width: SIMDLength,

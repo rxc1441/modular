@@ -23,8 +23,9 @@ from max.gpu.sync.sync import (
 )
 
 from .._trait import MaxPlugin, MaxPluginHooks
-from max._driver.max_license.hal._plugin.metal.metal_plugin import (
-    MetalHalPluginHooks,
+from max._driver.max_license.hal.extensions.metal import MetalHALExtensions
+from max._driver.max_license.hal.execution_config.gpu_execution_config import (
+    GPUExecutionConfiguration,
 )
 
 
@@ -110,14 +111,16 @@ struct MetalMaxPlugin(MaxPlugin):
     """Provides default MAX behavior for Metal targets."""
 
     comptime name: __mlir_type.`!kgen.string` = _get_kgen_string["metal"]()
-    comptime HookFor[target: CompilationTarget] = MetalMaxPluginHooks[target]
+    comptime HookFor[target: CompilationTarget] = MetalMaxPluginHooks
 
 
-struct MetalMaxPluginHooks[target: CompilationTarget](MaxPluginHooks):
-    comptime _raw_mlir_target = Self.target._mlir_value
+struct MetalMaxPluginHooks(MaxPluginHooks):
     comptime warp_size = 32
 
-    comptime HalHooks = MetalHalPluginHooks[Self.target]
+    comptime ExecutionConfigType = GPUExecutionConfiguration[
+        has_constant_memory=True
+    ]
+    comptime extensions = MetalHALExtensions
     comptime barrier_fn: OptionalReg[_BarrierPluginHookFnType] = _barrier
     comptime syncwarp_fn: OptionalReg[_SyncwarpPluginHookFnType] = _syncwarp
 

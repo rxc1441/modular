@@ -186,7 +186,7 @@ FailureOr<TypedAttr> ParameterEvaluationContext::evaluateContextSpecific(
 }
 
 void ParameterEvaluationContext::emitMaterializationError(
-    const Twine & /*message*/) {
+    const Twine & /*message*/, MaterializationErrorKind /*kind*/) {
   // Base class does nothing - derived classes can override to emit diagnostics.
   // This is only meaningful in materialization contexts where the expression
   // will persist and be used. In non-materialization contexts (e.g.,
@@ -339,7 +339,10 @@ SymTabEvaluationContext::inlineApply(ParamOperatorAttr apply) {
       // If generator takes input, we need to further evaluate the inlined
       // expression with the parameter binding provided by the apply.
       inlinedExpr = cast<GeneratorAttr>(inlinedExpr)
-                        .getSpecializedGenerator(paramBinding, this)
+                        .getSpecializedGenerator(
+                            ParamsBindingArrayAttr::get(
+                                inlinedExpr.getContext(), paramBinding),
+                            this)
                         .getInstantiatedValue();
     }
 
@@ -554,13 +557,14 @@ Attribute ParameterEvaluator::doReplace(Attribute attr, size_t depth) {
   } else if (auto bindParams = dyn_cast<BindParamsAttr>(attr)) {
     bool changed = false;
     // BindParamsAttr must always be re-created using an Evaluation Context.
-    SmallVector<TypedAttr> newParamValues;
-    for (TypedAttr param : bindParams.getParamValues()) {
+    SmallVector<TypedAttr> newBoundValues;
+    ParamsBindingArrayAttr params = bindParams.getParams();
+    for (TypedAttr param : params.getBoundValues()) {
       auto newParam = replaceImpl(param, depth);
       if (!newParam)
         return nullptr;
       changed |= newParam != param;
-      newParamValues.push_back(cast<TypedAttr>(newParam));
+      newBoundValues.push_back(cast<TypedAttr>(newParam));
     }
 
     Attribute newGenerator = replaceImpl(bindParams.getGenerator(), depth);
@@ -576,7 +580,9 @@ Attribute ParameterEvaluator::doReplace(Attribute attr, size_t depth) {
     if (changed) {
       TypedAttr result = BindParamsAttr::get(
           bindParams.getContext(), cast<TypedAttr>(newGenerator),
-          newParamValues, bindParams.getDischarged(), getEvaluationContext());
+          ParamsBindingArrayAttr::get(bindParams.getContext(),
+                                      params.getBoundMask(), newBoundValues),
+          bindParams.getDischarged(), newType, getEvaluationContext());
       if (!result)
         return nullptr;
       assert(isEqualCanon(result.getType(), newType) &&
@@ -702,7 +708,7 @@ void ParameterEvaluator::dump() const {
 
 std::optional<PartiallySpecializedInputParams>
 PartiallySpecializedInputParams::from(
-    ArrayRef<Type> paramTypes, ArrayRef<TypedAttr> paramBindings,
+    ArrayRef<Type> paramTypes, ParamsBindingArrayAttr paramBindings,
     ParameterEvaluationContext *evaluationContext,
     function_ref<InFlightDiagnostic()> emitErrorFn,
     const llvm::BitVector &dischargedBodyConstraints) {
@@ -731,9 +737,9 @@ PartiallySpecializedInputParams::from(
     return evaluator.getReboundType(type);
   };
 
-  for (auto [paramNo, valueX, type] :
-       llvm::enumerate(paramBindings, paramTypes)) {
-    auto value = valueX;
+  const TypedAttr *nextBoundValue = paramBindings.getBoundValues().begin();
+  for (auto [paramNo, isBound, type] :
+       llvm::enumerate(paramBindings.getBoundMask().asArrayRef(), paramTypes)) {
     // Bound parameters are allowed to refine the type of subsequent
     // parameters, e.g. in `<ty: type, fn: () -> !kgen.param<ty>>`, the
     // expected type of the second parameter will be refined when the first
@@ -741,8 +747,7 @@ PartiallySpecializedInputParams::from(
     auto remappedDeclType = remapType(type);
 
     // Even if we're skipping a binding site, we still need to remap the decl.
-    // TODO: Disallow UnboundAttr for skipping bindings.
-    if (::isa<UnboundAttr>(value)) {
+    if (!isBound) {
       // An unbound parameter stays a parameter of the specialized generator:
       // bind it to that generator's own variable at its new index.
       //
@@ -753,6 +758,7 @@ PartiallySpecializedInputParams::from(
       unboundParamTypes.push_back(remappedDeclType);
       evaluator.appendIndexBinding(value);
     } else {
+      TypedAttr value = *nextBoundValue++;
       // The value comes from the caller, one scope out, and may refer to
       // outer-context indexed parameters. Increase depth by one when pushing
       // into the current scope.

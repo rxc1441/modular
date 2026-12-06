@@ -59,7 +59,7 @@ from std.math import ceildiv
 from std.sys import align_of, simd_width_of
 
 from max.algorithm import sync_parallelize
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from max.gpu import (
     block_dim,
     block_idx,
@@ -1358,12 +1358,12 @@ def enqueue_causal_conv1d_update_gpu[
     seqlen: Int,
     width: Int,
     state_len: Int,
-    x: ImmTileTensor[dtype, address_space=.GENERIC, ...],
-    conv_state_in: ImmTileTensor[dtype, address_space=.GENERIC, ...],
-    conv_state: MutTileTensor[dtype, address_space=.GENERIC, ...],
-    weight: ImmTileTensor[dtype, address_space=.GENERIC, ...],
-    output: MutTileTensor[dtype, address_space=.GENERIC, ...],
-    bias: ImmTileTensor[dtype, address_space=.GENERIC, ...],
+    x: ImmTileTensor[dtype, address_space=.generic, ...],
+    conv_state_in: ImmTileTensor[dtype, address_space=.generic, ...],
+    conv_state: MutTileTensor[dtype, address_space=.generic, ...],
+    weight: ImmTileTensor[dtype, address_space=.generic, ...],
+    output: MutTileTensor[dtype, address_space=.generic, ...],
+    bias: ImmTileTensor[dtype, address_space=.generic, ...],
     silu_activation: Bool,
 ) raises:
     """Enqueues the functional update, retaining copy-plus-update by default.
@@ -1413,8 +1413,10 @@ def enqueue_causal_conv1d_update_gpu[
             output,
             bias,
             Int8(silu_activation),
-            grid_dim=(batch, ceildiv(dim, threads)),
-            block_dim=(threads,),
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(batch, ceildiv(dim, threads)),
+                block_dim=(threads,),
+            ),
         )
     else:
         ctx.enqueue_copy(
@@ -1453,8 +1455,10 @@ def enqueue_causal_conv1d_update_gpu[
             output,
             bias,
             Int8(silu_activation),
-            grid_dim=(batch, ceildiv(dim, threads)),
-            block_dim=(threads,),
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(batch, ceildiv(dim, threads)),
+                block_dim=(threads,),
+            ),
         )
 
 

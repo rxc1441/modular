@@ -12,18 +12,17 @@
 # ===----------------------------------------------------------------------=== #
 """Mojo HAL operations."""
 
+from std.sys.info import CompilationTarget
 from std.memory import alloc, Pointer
-from std.os import getenv
 from std.testing import assert_equal, assert_raises, assert_true
 
-from max._driver import Driver, Context
-from max._driver.max_license.hal.device import DeviceSpec
+from max._driver import Context, Driver, Host
 from max._driver.max_license.hal.event import EVENT_FLAG_CPU_VISIBLE
 
 
 def do_queue_stream_sync_test[
-    device_spec: DeviceSpec,
-](mut ctx: Context[device_spec]) raises:
+    target: CompilationTarget,
+](mut ctx: Context[target]) raises:
     comptime n = 4096
     var device_buffer = ctx.alloc_sync(UInt64(n))
     var host = alloc[UInt8]({length = n}).unsafe_leak()
@@ -51,8 +50,8 @@ def do_queue_stream_sync_test[
 
 
 def do_event_ordering_test[
-    device_spec: DeviceSpec,
-](mut ctx: Context[device_spec]) raises:
+    target: CompilationTarget,
+](mut ctx: Context[target]) raises:
     """Events gate work across queues, and a host-visible event reports ready.
 
     The mock version recorded an event and waited on it with no work in
@@ -131,8 +130,8 @@ def do_event_ordering_test[
 
 
 def do_copy_overflow_test[
-    device_spec: DeviceSpec,
-](mut ctx: Context[device_spec]) raises:
+    target: CompilationTarget,
+](mut ctx: Context[target]) raises:
     """A copy whose destination cannot hold the source is rejected."""
     var queue = ctx.create_queue()
     var small = ctx.alloc_sync(UInt64(16))
@@ -152,11 +151,8 @@ def do_invalid_device_test(driver: Driver) raises:
 
 
 def main() raises:
-    var plugin_spec = getenv("MODULAR_DRIVER_PLUGINS")
-    if not plugin_spec:
-        raise Error("MODULAR_DRIVER_PLUGINS not set")
-
-    var driver = Driver.create(plugin_spec)
+    var host = Host()
+    var driver = host.driver(0)
     print("Driver:", driver[].name())
     print("Devices:", driver[].device_count())
 
@@ -166,6 +162,10 @@ def main() raises:
     var ctx = device[].get_context()
 
     do_queue_stream_sync_test(ctx[])
-    do_event_ordering_test(ctx[])
+    var max_queues = device[].max_queues_per_context()
+    if max_queues and max_queues.value() < 2:
+        print("Skipping event ordering: the context holds one queue at a time")
+    else:
+        do_event_ordering_test(ctx[])
     do_copy_overflow_test(ctx[])
     print("All HAL ops tests OK")

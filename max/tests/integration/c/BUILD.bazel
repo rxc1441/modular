@@ -179,7 +179,9 @@ modular_cc_test(
     dynamic_deps = ["//max/lib/max_license:max"],
     deps = [
         ":Utils",
+        "//MLRT:Driver/CAPIHeaders",
         "//max:CAPI.headers",
+        "//max/lib/max_license:max.static",
     ],
 )
 
@@ -209,7 +211,7 @@ modular_cc_test(
         "//MLRT:Driver/Runtime",
         "//Mojo:CompilerRT",
         "//Support:Globals",
-        "@llvm-project//mlir:MLIR",
+        "//bazel/internal:MLIR",
         "//max/lib/max_license:max",
     ],
     env = {
@@ -226,7 +228,9 @@ modular_cc_test(
     tags = ["gpu"],
     deps = [
         ":Utils",
+        "//MLRT:Driver/CAPIHeaders",
         "//max:CAPI.headers",
+        "//max/lib/max_license:max.static",
     ],
 )
 

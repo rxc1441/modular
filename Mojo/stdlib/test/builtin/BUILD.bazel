@@ -43,12 +43,15 @@ _LIT_TESTS = [
     "test_format_compile_fail.mojo",
     "test_format_float_lut_optimization.mojo",
     "test_global_constant_compile_fail.mojo",
+    "test_input_multiline.mojo",
     "test_issue_3908.mojo",
     "test_print_long_string.mojo",
     "test_print_stderr.mojo",
     "test_simd_list_literal_compile_fail.mojo",
     "test_simd_pow_compile_fail.mojo",
     "test_simd_to_endian_compile_fail.mojo",
+    "test_simd_try_cast_compile_fail.mojo",
+    "test_simd_try_cast_sub_byte_compile_fail.mojo",
     "test_stdin.mojo",
 ]
 

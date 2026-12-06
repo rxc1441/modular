@@ -34,15 +34,22 @@ from max.tensor import Tensor
 from max.tensor.sharding import NamedMapping
 
 from ..model_config import DeepseekV4Config
-from .cache import KEY, DeepseekV4Cache, LayerIndex
+from .cache import DeepseekV4Cache, LayerIndex
 from .compressor import DeepseekV4Compressor
 from .csa import arange, compressed_stream, int32
 from .indexer import DeepseekV4Indexer
-from .kernels import latent_sparse_attention_ragged
-from .norm import DeepseekV4RMSNorm, weightless_rms_normalize
+from .kernels import (
+    block_diagonal_block_scaled_matmul,
+    block_scales_interleave,
+    device_architectures,
+    dsv4_qkv_prep_ragged,
+    latent_sparse_attention_ragged,
+    rope_quantize_dynamic_block_scaled,
+    wo_a_mxfp8_supported,
+)
+from .norm import DeepseekV4RMSNorm
 from .quantization import (
     dequantize_fp8_blocks,
-    fp8_qat_quantize,
     linear_for,
     shard_linear,
 )
@@ -151,33 +158,32 @@ class DeepseekV4Attention(Module[..., Tensor]):
         """This layer's place in the leaves, as constants."""
         return LayerIndex.constant(self.swa_layer, self.zone_layer)
 
-    def project(self, x: Tensor) -> tuple[Tensor, Tensor]:
-        """``(wq_a(x), wkv(x))`` sliced out of the one stacked projection."""
-        out = self.wqa_wkv(x)
-        width = int(out.shape[-1])
-        return out[..., : self.q_lora_rank], out[..., self.q_lora_rank : width]
+    def _output_projection(self, o: Tensor, freqs_cis: Tensor) -> Tensor:
+        """Projects the still-rotated ``[T, heads, head_dim]`` attention output.
 
-    def latent(self, kv: Tensor, freqs_cis: Tensor) -> Tensor:
-        """The KV latent from ``wkv(x)``: normed, rotated, FP8-simulated."""
-        rd = self.rope_head_dim
-        kv = apply_rope_tail(self.kv_norm(kv), freqs_cis, rd)
-        # Positive bounds: a ``:-rd`` slice here rolled the latent.
-        width = int(kv.shape[-1])
-        return F.concat(
-            [fp8_qat_quantize(kv[..., : width - rd]), kv[..., width - rd :]],
-            axis=-1,
-        )
-
-    def _output_projection(self, o: Tensor) -> Tensor:
-        """Projects ``[T, heads, head_dim]`` to ``[T, hidden_size]``.
-
-        The result is a partial sum when the heads are split. The group axis
+        The result is ``[T, hidden_size]``, a partial sum when the heads are
+        split. An fp8 ``wo_a`` on SM100 is one block-diagonal MXFP8 matmul fed
+        by a quantize that also undoes the RoPE tail, when every device's
+        groups fit it (:func:`wo_a_mxfp8_supported`). Otherwise the group axis
         is the only batch dim of a rank-3 ``[g, T, d] @ [g, d, r]``:
         broadcasting ``wo_a`` over tokens instead materializes a 24.75 GB
         constant per layer.
         """
-        t = o.shape[0]
         group_width = self.n_heads * self.head_dim // self.o_groups
+        scale = getattr(self.wo_a, "weight_scale", None)
+        if (
+            scale is not None
+            and o.dtype == DType.bfloat16
+            and wo_a_mxfp8_supported(
+                device_architectures(o.mesh.devices),
+                self.o_groups // o.mesh.num_devices,
+                self.o_lora_rank,
+                group_width,
+            )
+        ):
+            return self.wo_b(self._wo_a_mxfp8(o, freqs_cis, scale))
+        o = apply_rope_tail(o, freqs_cis, self.rope_head_dim, inverse=True)
+        t = o.shape[0]
         grouped = o.reshape([t, self.o_groups, group_width]).transpose(0, 1)
         weight = self.wo_a.weight
         scale = getattr(self.wo_a, "weight_scale", None)
@@ -189,6 +195,37 @@ class DeepseekV4Attention(Module[..., Tensor]):
             [t, self.o_groups * self.o_lora_rank]
         )
         return self.wo_b(flattened)
+
+    def _wo_a_mxfp8(
+        self, o: Tensor, freqs_cis: Tensor, scale: Tensor
+    ) -> Tensor:
+        """``wo_a`` of the still-rotated output as MXFP8, ``[T, g * r]``.
+
+        The checkpoint's 128 x 128 scales are ue8m0, so repeating each over
+        its 1 x 32 blocks re-encodes the same weight as MXFP8.
+        """
+        weight = self.wo_a.weight
+        rows, k = int(weight.shape[0]), int(weight.shape[1])
+        blocks = F.broadcast_to(
+            scale.reshape([rows // 128, 1, k // 128, 1]),
+            [rows // 128, 128, k // 128, 4],
+        )
+        weight_sf = block_scales_interleave(
+            blocks.reshape([rows, k // 32]).cast(DType.float8_e8m0fnu),
+            sf_vector_size=32,
+        )
+        x_q, x_sf = rope_quantize_dynamic_block_scaled(
+            o.reshape([o.shape[0], self.n_heads * self.head_dim]),
+            freqs_cis,
+            self.head_dim,
+            inverse=True,
+            sf_vector_size=32,
+            scales_type=DType.float8_e8m0fnu,
+            out_type=DType.float8_e4m3fn,
+        )
+        return block_diagonal_block_scaled_matmul(
+            x_q, weight, x_sf, weight_sf, self.o_lora_rank
+        )
 
     def forward(
         self,
@@ -206,19 +243,25 @@ class DeepseekV4Attention(Module[..., Tensor]):
         constants, so a shared subgraph reads its caller's leaves.
         """
         t = x.shape[0]
-        rd = self.rope_head_dim
         freqs_table = self.rope.freqs_cis_base(x.mesh)
         freqs_cis = F.gather(freqs_table, rows.positions, axis=0)
 
-        # Query: low-rank, normed, per-head normed again (weightless), rotated.
-        q_a, kv_a = self.project(x)
-        qr = self.q_norm(q_a)
-        q = self.wq_b(qr).reshape([t, self.n_heads, self.head_dim])
-        q = weightless_rms_normalize(q, self.eps)
-        q = apply_rope_tail(q, freqs_cis, rd)
-
-        kv = self.latent(kv_a, freqs_cis)
-        cache.swa.store(index.swa, KEY, kv, rows.offsets)
+        # Query: low-rank, normed, then per-head normed (weightless) and
+        # rotated in the same launch that norms, rotates, FP8-rounds and
+        # stores the KV latent, read from ``wqa_wkv`` at ``q_lora_rank``.
+        qkv_a = self.wqa_wkv(x)
+        qr = self.q_norm(qkv_a[..., : self.q_lora_rank])
+        q = dsv4_qkv_prep_ragged(
+            self.wq_b(qr).reshape([t, self.n_heads, self.head_dim]),
+            qkv_a,
+            self.kv_norm.weight,
+            freqs_table,
+            rows.offsets,
+            cache.swa.values,
+            index.swa,
+            kv_col=self.q_lora_rank,
+            epsilon=self.eps,
+        )
 
         if self.compressor is not None:
             ratio = self.compress_ratio
@@ -295,5 +338,4 @@ class DeepseekV4Attention(Module[..., Tensor]):
             split_k=_LATENT_ATTN_SPLIT_K,
             portable_p_bf16=_LATENT_ATTN_PORTABLE_P_BF16,
         )
-        o = apply_rope_tail(o, freqs_cis, rd, inverse=True)
-        return self._output_projection(o)
+        return self._output_projection(o, freqs_cis)

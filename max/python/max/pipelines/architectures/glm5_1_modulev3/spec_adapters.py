@@ -10,7 +10,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
-"""The ModuleV3 GLM-5.x decoder's call, and its NextN layer's proposer.
+"""The GLM-5.x decoder's call, and its NextN layer's proposer.
 
 Both run on ``Tensor`` values: the proposer is a
 :class:`~max.pipelines.speculative.driver.TensorAdapter`, and the verify
@@ -27,15 +27,16 @@ from typing import TYPE_CHECKING, Any
 from max import functional as F
 from max.driver import CPU
 from max.dtype import DType
-from max.graph import BufferType, DeviceRef, DimLike, TensorType, TensorValue
-from max.nn._graph_ops.data_parallel import split_batch_replicated
+from max.graph import BufferType, DimLike, TensorType, TensorValue
 from max.nn.common_layers.kv_cache import PagedCacheValues
 from max.nn.common_layers.mesh_axis import DP
 from max.nn.common_layers.multi_latent_attention import (
     MLAPrefillMetadata,
 )
-from max.nn.legacy.comm.ep import EPCommBuffers
+from max.nn.ep import init as ep_init
 from max.nn.outputs import ReturnHiddenStates, ReturnLogits
+from max.pipelines.lib.data_parallel import replica_mapping
+from max.pipelines.lib.utils import split_replicated_batch
 from max.pipelines.speculative._tensor_compat import (
     as_graph_values,
     as_tensors,
@@ -52,8 +53,17 @@ from max.pipelines.speculative.driver import (
     SequentialBatch,
     TensorAdapter,
     gather_variable_rows,
+    gather_verify_prefix,
+    replica_size,
 )
-from max.pipelines.speculative.spec_adapters.target_adapter import TargetAdapter
+from max.pipelines.speculative.spec_adapters import (
+    HISPARSE_INPUTS,
+    STAGE_BOUNDARY,
+)
+from max.pipelines.speculative.spec_adapters.target_adapter import (
+    TargetAdapter,
+    always_takes_prefill_rows,
+)
 from max.pipelines.speculative.spec_target import Verified
 from max.tensor import Tensor
 from max.tensor.sharding import (
@@ -61,14 +71,21 @@ from max.tensor.sharding import (
     DeviceMesh,
     Replicated,
     Sharded,
-    Unknown,
 )
 
-from ..deepseekV3_2.layers.sparse_mla import sparse_selection_width
-from ..deepseekV3_2_modulev3.deepseekV3_2 import project_to_logits
-from ..deepseekV3_2_modulev3.nextn import DeepseekV3_2NextN
-from ..deepseekV3_modulev3.deepseekV3 import gather_last_tokens
 from .glm5_1 import Glm5_1Decoder
+from .layers.prefill_context_parallel import (
+    PrefillContextParallelStep,
+    prefill_predicate,
+)
+from .layers.sparse_mla import Selection
+from .model_config import sparse_selection_width
+from .nextn import Glm5_1NextN
+from .text_model import (
+    gather_last_tokens,
+    hisparse_inputs_from_values,
+    project_to_logits,
+)
 
 if TYPE_CHECKING:
     from max.pipelines.speculative.driver import SequentialProposer
@@ -103,39 +120,7 @@ def _kv_mapping(mesh: DeviceMesh, data_parallel_degree: int) -> DeviceMapping:
     """
     if data_parallel_degree == 1:
         return DeviceMapping.replicated(mesh)
-    return DeviceMapping(
-        mesh,
-        tuple(
-            Unknown() if name == DP else Replicated()
-            for name in mesh.axis_names
-        ),
-    )
-
-
-def _split_replicas(
-    h: Tensor,
-    input_row_offsets: Tensor,
-    input_row_offsets_i64: Tensor,
-    data_parallel_splits: Tensor,
-    mapping: DeviceMapping,
-    prefix: str,
-) -> tuple[Tensor, Tensor]:
-    """Splits a replicated batch into each replica's rows.
-
-    ``split_replicated_batch`` with the split dims named by ``prefix``.
-    """
-    h_shards, offset_shards = split_batch_replicated(
-        [DeviceRef.from_device(d) for d in mapping.mesh.devices],
-        [TensorValue(shard) for shard in h.local_shards],
-        [TensorValue(shard) for shard in input_row_offsets.local_shards],
-        TensorValue(input_row_offsets_i64),
-        TensorValue(data_parallel_splits),
-        prefix=prefix,
-    )
-    return (
-        Tensor.from_shard_values(h_shards, mapping),
-        Tensor.from_shard_values(offset_shards, mapping),
-    )
+    return replica_mapping(mesh)
 
 
 def _replica_rows(mesh: DeviceMesh) -> DeviceMapping:
@@ -196,11 +181,10 @@ class Glm5_1Target:
         assert mesh is not None
         kv_mapping = _kv_mapping(mesh, batch.data_parallel_degree)
 
-        comm_buffers = None
-        ep_batch_manager = self.target.ep_batch_manager
-        if ep_batch_manager is not None:
-            assert batch.ep_inputs is not None
-            comm_buffers = ep_batch_manager.comm_buffers(batch.ep_inputs)
+        assert self.target.ep_config is None or batch.ep_inputs is not None
+        ep = ep_init.flat_buffers(
+            self.target.ep_config, batch.ep_inputs or (), mesh
+        )
 
         data_parallel_splits: Tensor | None = None
         merged_offsets_i64: Tensor | None = None
@@ -211,6 +195,17 @@ class Glm5_1Target:
                 batch.distributed.host_merged_offsets, DType.int64
             )
 
+        # Only the target reads the HiSparse tables. The fused graph runs
+        # every target forward -- a context step's rows ride the verify's
+        # merged batch -- while the NextN draft's latent and indexer stay
+        # fully resident, so its proposer never sees them.
+        hisparse = (
+            hisparse_inputs_from_values(
+                self.target.config, batch.extra[HISPARSE_INPUTS]
+            )
+            if HISPARSE_INPUTS in batch.extra
+            else None
+        )
         logits, _, hidden = language_model(
             batch.merged_tokens,
             PagedCacheValues.from_upstream(batch.kv_collections, kv_mapping),
@@ -224,7 +219,16 @@ class Glm5_1Target:
             _context_lengths(batch),
             data_parallel_splits,
             merged_offsets_i64,
-            comm_buffers,
+            ep,
+            hisparse,
+            # A later pipeline stage starts from the previous stage's hidden
+            # states over the merged window instead of embedding its tokens.
+            boundary=batch.extra.get(STAGE_BOUNDARY),
+            verify_lengths=(
+                as_tensors(batch.verify_lengths)
+                if batch.verify_lengths is not None
+                else None
+            ),
         )
         # Under data parallelism each device's shard is its replica's rows,
         # the layout the proposer's step 0 reads.
@@ -250,9 +254,10 @@ class Glm5_1MTPProposer(TensorAdapter):
     step_hidden_mode = ReturnHiddenStates.LAST_PER_DEVICE
     uses_thinking_phase = True
     supports_zero_draft_rows = False
+    reads_verify_lengths = True
     takes_distributed_inputs = True
 
-    def __init__(self, draft: DeepseekV3_2NextN, target: Glm5_1Decoder) -> None:
+    def __init__(self, draft: Glm5_1NextN, target: Glm5_1Decoder) -> None:
         self.draft = draft
         self.language_model = target.language_model
         mesh = self.language_model.mesh
@@ -281,23 +286,49 @@ class Glm5_1MTPProposer(TensorAdapter):
     ) -> Proposed[Tensor]:
         """Runs the draft over the prompt's target hidden states."""
         h, topk, offsets = self._decode(
-            batch, tokens, target_hidden, None, split_prefix="mtp_prefill"
+            batch,
+            tokens,
+            target_hidden,
+            None,
+            split_prefix="mtp_prefill",
+            prefill_context_parallel=True,
         )
         # Every row's hidden state and the logits of each request's last
         # ``return_n_logits`` rows, which the driver gathers at the accepted
         # position. Under data parallelism the hidden states and top-k stay
         # with their replica, and only the logit rows join the whole batch.
-        rows, _ = gather_variable_rows(
-            h,
-            offsets,
-            batch.return_n_logits,
-            self.mesh,
-            data_parallel_degree=batch.data_parallel_degree,
-        )
+        # A per-row window holds only the row's first k_r drafts, so the
+        # fixed-stride tail gather would read rows no draft of its own owns.
+        if batch.verify_lengths is not None:
+            rows, _ = gather_verify_prefix(
+                h,
+                offsets,
+                as_tensors(batch.verify_lengths),
+                batch.distributed.data_parallel_splits
+                if batch.distributed is not None
+                else None,
+                batch.return_n_logits,
+                self.mesh,
+                batch.data_parallel_degree,
+            )
+        else:
+            rows, _ = gather_variable_rows(
+                h,
+                offsets,
+                batch.return_n_logits,
+                self.mesh,
+                data_parallel_degree=batch.data_parallel_degree,
+            )
+        reuse: list[Tensor] = []
+        if self.reuse is not None:
+            # Only a draft without DCP reuses its selection, and only a
+            # predicated (PCP, so DCP) prefill splits it.
+            assert isinstance(topk, Tensor), type(topk)
+            reuse = list(topk.local_shards)
         return Proposed(
             logits=self._project(rows),
             hidden=list(h.local_shards),
-            reuse=list(topk.local_shards) if self.reuse is not None else [],
+            reuse=reuse,
         )
 
     def step(
@@ -359,13 +390,20 @@ class Glm5_1MTPProposer(TensorAdapter):
         reuse: list[Tensor] | None,
         selection_lag: int = 0,
         split_prefix: str = "mtp",
-    ) -> tuple[Tensor, Tensor, Tensor]:
+        prefill_context_parallel: bool = False,
+    ) -> tuple[Tensor, Selection, Tensor]:
         """Runs the draft layer, returning its output, top-k and offsets.
 
         ``split_prefix`` names this call's per-replica row dims. Every call
         that splits the batch needs its own: the target and the prefill split
         prompt tokens, each step one row per request, and dims that share a
         name share one runtime extent.
+
+        With ``prefill_context_parallel`` (the prefill call) a model built
+        for prefill context parallelism predicates the draft's rows per step
+        as the target does, and the selection comes back split into its DCP
+        and PCP rows' halves. No draft step reuses it: none does under
+        decode context parallelism.
         """
         rows = self._rows(batch)
         embedded = self.language_model.embed_tokens(
@@ -380,13 +418,14 @@ class Glm5_1MTPProposer(TensorAdapter):
             # The driver hands the whole query on every device; each replica
             # drafts its own requests, as the target verified them.
             assert batch.distributed is not None
-            embedded, offsets = _split_replicas(
+            embedded, offsets = split_replicated_batch(
                 embedded,
                 offsets,
                 F.cast(batch.distributed.host_query_offsets, DType.int64),
                 batch.distributed.data_parallel_splits,
                 rows,
-                split_prefix,
+                replica_size(rows.mesh),
+                prefix=split_prefix,
             )
         kv_mapping = _kv_mapping(self.mesh, batch.data_parallel_degree)
         kv_collection = PagedCacheValues.from_upstream(
@@ -408,28 +447,58 @@ class Glm5_1MTPProposer(TensorAdapter):
             # Host-substitute the D2H buffer_length copy, as the target does.
             mla_prefill_metadata.buffer_lengths = _context_lengths(batch)
 
-        comm_buffers: EPCommBuffers | None = None
-        if self.draft.ep_batch_manager is not None:
-            assert batch.ep_inputs is not None
-            comm_buffers = self.draft.ep_batch_manager.comm_buffers(
-                batch.ep_inputs
+        assert self.draft.ep_config is None or batch.ep_inputs is not None
+        ep = ep_init.flat_buffers(
+            self.draft.ep_config, batch.ep_inputs or (), self.mesh
+        )
+
+        def draft(
+            pcp: PrefillContextParallelStep | None = None,
+        ) -> tuple[Tensor, Selection]:
+            return self.draft(
+                embedded,
+                hidden,
+                kv_collection,
+                indexer_kv_collection,
+                offsets,
+                freqs_cis,
+                mla_prefill_metadata,
+                ep,
+                Tensor.from_shard_values(reuse, rows)
+                if reuse is not None
+                else None,
+                reuse is not None,
+                selection_lag=selection_lag,
+                pcp=pcp,
             )
 
-        h, topk = self.draft(
-            embedded,
-            hidden,
+        config = self.draft.config
+        if not (prefill_context_parallel and config.prefill_context_parallel):
+            h, topk = draft()
+            return h, topk, offsets
+
+        # The draft's prefill runs over the target's rows, so it makes the
+        # target's per-step choice (:func:`prefill_predicate`) and predicates
+        # its rows as the target does, with its own plan over its own caches:
+        # the NextN layer's attention runs both paths, each on its rows.
+        attention = self.draft.decoder_layer.self_attn
+        context_lengths = _context_lengths(batch)
+        active = prefill_predicate(embedded, offsets, context_lengths)
+        pcp = PrefillContextParallelStep(
+            dcp=attention.dcp_size,
+            interleave=attention.dcp_interleave,
+            page_size=config.mla_kv_params.page_size,
+            namespace="pcp_mtp",
+            active=active,
+            batch_context_length=context_lengths,
+        ).predicated(embedded)
+        pcp = pcp.with_plan(
+            offsets,
+            pcp.rows_split(embedded)[0],
             kv_collection,
             indexer_kv_collection,
-            offsets,
-            freqs_cis,
-            mla_prefill_metadata,
-            comm_buffers,
-            Tensor.from_shard_values(reuse, rows)
-            if reuse is not None
-            else None,
-            reuse is not None,
-            selection_lag=selection_lag,
         )
+        h, topk = draft(pcp)
         return h, topk, offsets
 
 
@@ -439,7 +508,7 @@ def verify(
     hidden_states: ReturnHiddenStates,
     draft_config: Any,
 ) -> VerifyFn:
-    """Returns the verify of a ModuleV3 GLM-5.x decoder.
+    """Returns the verify of a GLM-5.x decoder.
 
     Raises:
         ValueError: If the target wasn't built to return the normalized
@@ -449,25 +518,34 @@ def verify(
     del target_config, draft_config
     if hidden_states != ReturnHiddenStates.ALL_NORMALIZED:
         raise ValueError(
-            "A ModuleV3 GLM-5.x target verifies only for a draft that reads"
+            "A GLM-5.x target verifies only for a draft that reads"
             f" its normalized hidden states. Got {hidden_states.value}."
         )
     assert isinstance(target, Glm5_1Decoder)
     config = target.config
-    if len(config.devices) > 1 and target.ep_batch_manager is None:
+    if len(config.devices) > 1 and target.ep_config is None:
         raise ValueError(
-            "MTP with a ModuleV3 GLM-5.x target on several devices requires"
+            "MTP with a GLM-5.x target on several devices requires"
             " expert parallelism over all of them."
         )
     return Glm5_1Target(target)
 
 
-def ep_input_types(target: Any) -> Sequence[TensorType | BufferType]:
-    """Returns the target's expert-parallel inputs, empty when EP is off."""
+def ep_input_tree(target: Any) -> object | None:
+    """Returns the group that names the target's EP inputs, if EP is on."""
     assert isinstance(target, Glm5_1Decoder)
-    if target.ep_batch_manager is None:
+    if target.ep_config is None:
+        return None
+    return ep_init.payload_types(target.ep_config)
+
+
+def hisparse_input_types(
+    target_config: Any,
+) -> Sequence[TensorType | BufferType]:
+    """Returns the target's HiSparse inputs, empty with every page resident."""
+    if getattr(target_config, "hisparse", None) is None:
         return ()
-    return target.ep_batch_manager.input_types()
+    return target_config.hisparse_input_types()
 
 
 def sequential_proposer(
@@ -479,7 +557,7 @@ def sequential_proposer(
     """Returns the NextN layer's proposer, which reads the verified target."""
     del draft_config, speculative
     assert isinstance(verify, Glm5_1Target)
-    assert isinstance(draft, DeepseekV3_2NextN)
+    assert isinstance(draft, Glm5_1NextN)
     return Glm5_1MTPProposer(draft, verify.target)
 
 
@@ -488,15 +566,48 @@ def check(speculative: SpeculativeConfig, structured_output: bool) -> None:
     del structured_output
     if not speculative.is_mtp():
         raise ValueError(
-            "A ModuleV3 GLM-5.x target speculates only with its NextN layer,"
+            "A GLM-5.x target speculates only with its NextN layer,"
             f" got --speculative-method {speculative.speculative_method!r}."
         )
+
+
+def _per_row_layout_error(
+    data_parallel_degree: int,
+    hisparse: bool,
+    decode_context_parallel_degree: int,
+) -> str | None:
+    """Returns why a layout cannot serve the per-row MTP verify."""
+    if (
+        data_parallel_degree == 1
+        and not hisparse
+        and decode_context_parallel_degree <= 1
+    ):
+        return None
+    return (
+        "per-row verify is checked on the TP8/EP8 layout alone: "
+        "--data-parallel-degree 1, no --hisparse, "
+        "--decode-context-parallel-degree 1"
+    )
 
 
 ADAPTER = TargetAdapter(
     primary_kv=PRIMARY_KV,
     verify=verify,
-    ep_input_types=ep_input_types,
+    ep_input_tree=ep_input_tree,
+    hisparse_input_types=hisparse_input_types,
     check=check,
     sequential_proposer=sequential_proposer,
+    # The whole-batch `.cp` route already takes a prompt row, and the
+    # split that makes a mixed step fast (K up to 7) commits one too,
+    # so the fused graph takes a prompt row at every degree.
+    verify_takes_prefill_rows=always_takes_prefill_rows,
+    # The NextN head reads each position's successor token.
+    successor_replay=True,
+    # The NextN layer reads the final hidden states, the embedding and head
+    # the last stage builds, and its own caches.
+    speculates_on_last_stage=True,
+    per_row_verify_methods=frozenset({"mtp"}),
+    # Per-row verify is checked on the TP8/EP8 shape alone: one attention
+    # replica, no HiSparse, no decode context parallelism.
+    per_row_verify_layout_error=_per_row_layout_error,
 )

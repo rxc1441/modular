@@ -49,6 +49,7 @@ namespace nb = nanobind;
 // https://nanobind.readthedocs.io/en/stable/basics.html#keyword-and-default-arguments
 using namespace nanobind::literals;
 using namespace M;
+using namespace M::MLRT;
 
 template <typename T>
 static void setMojoDefine(M::Core::InferenceSession &self, const char *key,
@@ -812,8 +813,8 @@ void M::Graph::Python::bindEngineModule(nb::module_ m) {
       Args:
           devices: The devices used for compilation and execution.
           custom_extensions: The paths to custom Mojo extension libraries.
-          num_threads: The number of execution threads. Defaults to 0,
-              which lets the runtime choose automatically.
+          num_threads: A nonzero value must match the process-wide
+              ``runtime.num_threads`` setting. Defaults to 0.
   )nbdoc")
       .def(nb::init<std::vector<Driver::Python::PyDeviceTy> &&,
                     std::vector<std::filesystem::path> &&, size_t>(),
@@ -887,6 +888,33 @@ void M::Graph::Python::bindEngineModule(nb::module_ m) {
 
       Consumes ``models``. The handle is allocated on this session's
       runtime and can be passed to :meth:`_load_all`.
+      )nbdoc")
+      .def(
+          "content_digest",
+          [](M::Core::InferenceSession &session, const nb::capsule &model,
+             std::vector<std::filesystem::path> &&customExtensions,
+             bool tileBasedFusion) {
+            return session.computeContentDigest(
+                model, std::move(customExtensions), tileBasedFusion);
+          },
+          "model"_a, "custom_extensions"_a, "tile_based_fusion"_a = false,
+          R"nbdoc(
+      Returns the portable digest of what a model would compile to.
+
+      The digest covers the graph and the codegen options, and nothing about the
+      machine that ran the compile. A caller holding an artifact compares it
+      against the digest recorded when the artifact was exported, with the
+      contents of its kernel libraries and the MAX release added on, since those
+      are a caller's to know rather than this call's.
+
+      Args:
+          model: A capsule containing the MAX graph.
+          custom_extensions: The paths to custom Mojo extension libraries.
+          tile_based_fusion: Whether the graph compiles under the tile-based
+              programming model.
+
+      Returns:
+          The digest, as base64 text.
       )nbdoc")
       .def(
           "set_debug_print_options",

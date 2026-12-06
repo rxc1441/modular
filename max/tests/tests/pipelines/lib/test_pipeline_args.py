@@ -119,6 +119,19 @@ def test_runtime_flags_survive_flat_kwargs_path() -> None:
     assert config.runtime.execute_empty_batches is True
 
 
+def test_context_parallel_flags_survive_flat_kwargs_path() -> None:
+    config = PipelineConfig.from_args(
+        PipelineArgs.from_flat_kwargs(
+            decode_context_parallel_degree=4,
+            decode_context_parallel_interleave=128,
+            prefill_context_parallel=True,
+        )
+    )
+    assert config.model.decode_context_parallel_degree == 4
+    assert config.model.decode_context_parallel_interleave == 128
+    assert config.model.prefill_context_parallel is True
+
+
 def test_sampling_flags_survive_flat_kwargs_path() -> None:
     # gen-mef passes enable_structured_output as a flat kwarg at
     # construction; dropping it on this path would silently export a
@@ -311,10 +324,14 @@ def test_config_file_value_survives_and_cli_overrides_it(
 
 _FROM_ARGS_REBUILT = ("profiling", "runtime", "sampling")
 
+# Fields ``from_args`` checks against the resolved architecture, which a config
+# with no model doesn't have.
+_FROM_ARGS_SKIP = {"eager"}
+
 _FROM_ARGS_CASES = [
     (path, config_class, field, value)
     for path, config_class, field, value, _ in _CASES
-    if path in _FROM_ARGS_REBUILT
+    if path in _FROM_ARGS_REBUILT and field not in _FROM_ARGS_SKIP
 ]
 
 
@@ -703,7 +720,7 @@ def test_cascade_knob_aliases_parse() -> None:
     The knobs are gated behind ``--cascade`` on the click side, which is
     where the prefix comes from; the cascade entry point accepts both
     spellings so a ``max serve --cascade`` command line can be copied to
-    ``//mach:cascade`` verbatim.
+    ``//max/mach:cascade`` verbatim.
     """
     app = cyclopts.App(name="probe", help_formatter="plain")
     received: list[ContextConfig] = []

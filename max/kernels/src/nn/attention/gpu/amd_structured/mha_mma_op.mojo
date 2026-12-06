@@ -33,7 +33,6 @@ from max.gpu.compute.mma import mma as gpu_mma
 from max.gpu.intrinsics import ds_read_tr8_b64
 from std.math import exp2 as math_exp2
 from std.sys import size_of
-from std.utils import IndexList
 
 from layout import Coord, TensorLayout
 from layout.coord import crd2idx
@@ -836,9 +835,7 @@ struct MhaMmaOp[T: DType, config: MhaConfigV2]:
 
         comptime if Self.T == .bfloat16:
             comptime subtiles_per_row = width
-            comptime mma_shape = IndexList[3](
-                Self.MMA_M, Self.MMA_N, Self.MMA_K
-            )
+            comptime mma_shape = (Self.MMA_M, Self.MMA_N, Self.MMA_K)
 
             comptime for i in range(height):
                 comptime for j in range(width):
@@ -963,6 +960,7 @@ struct MhaMmaOp[T: DType, config: MhaConfigV2]:
                     comptime _d_in_sub = _depth_offset % _V_SUB_COLS_
 
                     @inline(.always)
+                    @__allow_legacy_any_origin_fields
                     def _load_keys[key_base: Int]() {imm} -> SIMD[Self.T, 8]:
                         # Comptime per-cell offset, derived from
                         # B = _row_offset + key_base (multiple of 16):
@@ -1480,8 +1478,8 @@ struct MlaMmaOp[T: DType, config: MhaConfigV2]:
         v_full_v227: Bool = False,
         v227_layout: Bool = False,
     ](
-        v_slot_ptr: Pointer[Scalar[Self.T], origin, address_space=.SHARED],
-    ) -> Pointer[Scalar[Self.T], origin, address_space=.SHARED]:
+        v_slot_ptr: Pointer[Scalar[Self.T], origin, address_space=.shared],
+    ) -> Pointer[Scalar[Self.T], origin, address_space=.shared]:
         """Computes the per-lane V LDS base pointer for the FP8 32x32x64
         path ONCE per V SMEM slot (caller passes `v_smem_<stage>.ptr`).
         Hoisting this base out of the per-fragment readout collapses the
@@ -1620,7 +1618,7 @@ struct MlaMmaOp[T: DType, config: MhaConfigV2]:
         layout_dst: TensorLayout,
     ](
         mut dst: RegTile[Self.T, layout_dst, MutUntrackedOrigin],
-        v_lane_base: Pointer[Scalar[Self.T], _, address_space=.SHARED],
+        v_lane_base: Pointer[Scalar[Self.T], _, address_space=.shared],
     ):
         """FP8 32x32x64 V load consuming a pre-computed per-lane base
         pointer (hoisted by the caller). Each call site adds ONLY
@@ -1703,7 +1701,7 @@ struct MlaMmaOp[T: DType, config: MhaConfigV2]:
         j_depth: Int,
         v_full_v227: Bool = False,
     ](
-        v_lane_base: Pointer[Scalar[Self.T], _, address_space=.SHARED],
+        v_lane_base: Pointer[Scalar[Self.T], _, address_space=.shared],
     ) -> SIMD[
         Self.T, Self.FRAG_ELTS
     ]:

@@ -47,15 +47,11 @@ from max.graph import DeviceRef, Graph
 from max.graph.weights import SafetensorWeights, WeightData
 from max.nn import Module
 from max.nn import _graph_ops as kernels
+from max.nn.ep.init import payload_types
 from max.nn.ep_config import EPConfig
-from max.nn.legacy.comm.ep import EPBatchManager
 from max.nn.outputs import ReturnHiddenStates, ReturnLogits
-from max.pipelines.architectures.mimo_v2.weight_adapters import (
-    mimo_v2_weight_rules,
-)
 from max.pipelines.architectures.mimo_v2_modulev3.mimo_v2 import (
-    MiMoV2,
-    MiMoV2SpecTarget,
+    MiMoV2Decoder,
 )
 from max.pipelines.architectures.mimo_v2_modulev3.model_config import (
     MiMoV2Config,
@@ -63,9 +59,15 @@ from max.pipelines.architectures.mimo_v2_modulev3.model_config import (
 from max.pipelines.architectures.mimo_v2_modulev3.quant import (
     MXFP8_DISPATCH_QUANT_CONFIG,
 )
-from max.pipelines.lib import WeightTransform
+from max.pipelines.architectures.mimo_v2_modulev3.weight_adapters import (
+    convert_safetensor_state_dict,
+)
 from max.pipelines.lib.interfaces.batch_processor import (
     modulev3_ragged_kv_symbolic_inputs,
+)
+from max.pipelines.lib.module_registration import (
+    _DecoderGraph,
+    decoder_input_types,
 )
 from max.tensor import Tensor, default_device, default_dtype
 from max.tensor.compilation import StagedGraph
@@ -90,7 +92,7 @@ def _device_mesh(num_devices: int = NUM_DEVICES) -> DeviceMesh:
     )
 
 
-def _ep_manager(config: MiMoV2Config) -> EPBatchManager:
+def _set_ep_config(config: MiMoV2Config) -> EPConfig:
     config.ep_config = EPConfig(
         dispatch_dtype=DType.float8_e4m3fn,
         dispatch_quant_config=MXFP8_DISPATCH_QUANT_CONFIG,
@@ -103,7 +105,7 @@ def _ep_manager(config: MiMoV2Config) -> EPBatchManager:
         n_nodes=1,
         use_allreduce=True,
     )
-    return EPBatchManager(config.ep_config)
+    return config.ep_config
 
 
 def _post_fusion_ir(
@@ -130,31 +132,34 @@ def _post_fusion_ir(
     if verify:
         config.return_hidden_states = ReturnHiddenStates.SELECTED_LAYERS
         config.target_layer_ids = [1, 3]
-    ep_batch_manager = _ep_manager(config) if layout == "tp_ep" else None
+    ep_config = _set_ep_config(config) if layout == "tp_ep" else None
     weights = SafetensorWeights(sorted(checkpoint.glob("*.safetensors")))
-    adapted = WeightTransform(mimo_v2_weight_rules(hf))(dict(weights.items()))
+    adapted = convert_safetensor_state_dict(dict(weights.items()))
     mesh = _device_mesh()
-    extra_inputs = (
-        ep_batch_manager.input_types() if ep_batch_manager is not None else []
-    )
-    model: MiMoV2 | MiMoV2SpecTarget
+    model: MiMoV2Decoder
     graph: Graph
     registry: dict[str, Tensor]
     with F.lazy(), default_device(mesh), default_dtype(config.dtype):
         if verify:
             assert layout == "tp_tp"
-            model = MiMoV2SpecTarget(config)
+            model = MiMoV2Decoder(config)
             verify_graph, registry = _stage_verify(model, adapted)
             graph = verify_graph.graph
         else:
-            model = MiMoV2(config, ep_batch_manager)
-            inputs = [
-                *modulev3_ragged_kv_symbolic_inputs(
-                    kv_params=config.kv_params, device_refs=refs
+            model = MiMoV2Decoder(config)
+            inputs = decoder_input_types(
+                config.kv_params,
+                refs[0],
+                ep=(
+                    payload_types(ep_config) if ep_config is not None else None
                 ),
-                *extra_inputs,
-            ]
-            forward_graph, registry = model.stage(*inputs, weights=adapted)
+                input_layout=MiMoV2Decoder.input_layout,
+            )
+            forward_graph, registry = _DecoderGraph(model, ep_mesh=mesh).stage(
+                inputs,
+                weights=adapted,
+                name=MiMoV2Decoder.graph_name,
+            )
             graph = forward_graph.graph
     assert model.route_on_every_device
 
@@ -168,7 +173,7 @@ def _post_fusion_ir(
 
 
 class _VerifyGraph(Module[..., tuple[Tensor, list[Tensor]]]):
-    def __init__(self, target: MiMoV2SpecTarget) -> None:
+    def __init__(self, target: MiMoV2Decoder) -> None:
         self.target = target
 
     def forward(
@@ -190,7 +195,7 @@ class _VerifyGraph(Module[..., tuple[Tensor, list[Tensor]]]):
 
 
 def _stage_verify(
-    target: MiMoV2SpecTarget,
+    target: MiMoV2Decoder,
     adapted: Mapping[str, WeightData],
 ) -> tuple[StagedGraph[..., tuple[Tensor, list[Tensor]]], dict[str, Tensor]]:
     # Verify's keyword/tree ABI differs from ModuleV3.forward; this wrapper
@@ -238,6 +243,12 @@ def test_four_device_forward_ir_reduces_on_every_device(
         post_fusion, len(config.layer_types)
     )
     if layout == "tp_tp":
+        # The composite writes one scale a row, so it takes only a per-token
+        # quantize. The dense layer's MLP takes a 1x128 one, narrower than the
+        # row, so that layer's whole boundary stays unfused. A MoE layer's
+        # quantize runs inside the shared MoE subgraph, the norm's only reader,
+        # so that composite is the reduction, the residual add and the norm
+        # alone.
         assert len(fused_allreduces(post_fusion)) == len(config.moe_layers)
     # Two non-router broadcasts carry the graph inputs. The shared MoE
     # subgraph must not contain its two router-result broadcasts.
@@ -278,5 +289,5 @@ def test_route_on_every_device_gate_covers_the_device_count(
     )
     mesh = _device_mesh(num_devices)
     with F.lazy(), default_device(mesh), default_dtype(config.dtype):
-        model = MiMoV2(config)
+        model = MiMoV2Decoder(config)
     assert model.route_on_every_device

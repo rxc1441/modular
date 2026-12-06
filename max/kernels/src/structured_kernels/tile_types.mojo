@@ -129,9 +129,7 @@ comptime internal_k_major[
 )
 
 # Convenience aliases for common swizzle sizes
-comptime internal_k_major_128B[
-    dtype: DType, BM: Int, BK: Int
-] = internal_k_major[dtype, BM, BK, 128]
+comptime internal_k_major_128B = internal_k_major[_, _, _, 128]
 
 # Internal row-major layout (no swizzle) - just delegates to row_major
 comptime internal_k_major_none[
@@ -232,7 +230,7 @@ comptime SMemTile[
     ],
     MutAnyOrigin,
     Engine=Engine,
-    address_space=.SHARED,
+    address_space=.shared,
 ]
 """Shared memory tile using TileTensor with a Layout.
 
@@ -252,8 +250,8 @@ Parameters:
 # ============================================================================
 
 comptime GMEMLayout1D = Layout[
-    Coord[Int64].element_types,
-    Coord[ComptimeInt[1]].element_types,
+    Coord[Int64].Ts,
+    Coord[ComptimeInt[1]].Ts,
 ]
 """1D layout for flat global memory arrays.
 
@@ -267,8 +265,8 @@ Rank is provably 1 at compile time.
 # ============================================================================
 
 comptime static_row_major[dim0: Int, dim1: Int] = Layout[
-    Coord[ComptimeInt[dim0], ComptimeInt[dim1]].element_types,
-    Coord[ComptimeInt[dim1], ComptimeInt[1]].element_types,
+    Coord[ComptimeInt[dim0], ComptimeInt[dim1]].Ts,
+    Coord[ComptimeInt[dim1], ComptimeInt[1]].Ts,
 ]
 """2D row-major layout with fully static dimensions.
 
@@ -276,8 +274,8 @@ Equivalent to `row_major[dim0, dim1]()`, with rank=2 provable at compile time.
 """
 
 comptime _StridedLayout[dim0: Int, dim1: Int, stride0: Int] = Layout[
-    Coord[ComptimeInt[dim0], ComptimeInt[dim1]].element_types,
-    Coord[ComptimeInt[stride0], ComptimeInt[1]].element_types,
+    Coord[ComptimeInt[dim0], ComptimeInt[dim1]].Ts,
+    Coord[ComptimeInt[stride0], ComptimeInt[1]].Ts,
 ]
 """2D layout with explicit stride for dim0.
 
@@ -306,7 +304,7 @@ def _to_coord[L: TensorLayout](out res: Coord[*L._shape_types]):
     Works for any rank. TMA layouts are always fully static, so this is a
     zero-runtime conversion.
     """
-    res = Coord[*res.element_types]()
+    res = Coord[*res.Ts]()
 
 
 def _to_coord[
@@ -319,7 +317,7 @@ def _to_coord[
     the expected rank.
     """
     comptime assert L.rank == rank, "TensorLayout rank must match explicit rank"
-    res = Coord[*res.element_types]()
+    res = Coord[*res.Ts]()
 
 
 # ============================================================================
@@ -339,8 +337,8 @@ comptime tma_desc_layout_3d[
         ComptimeInt[tile_dim0],
         ComptimeInt[tile_dim1],
         ComptimeInt[swizzle.bytes() // size_of[dtype]()],
-    ].element_types,
-    Coord[ComptimeInt[1], ComptimeInt[1], ComptimeInt[1]].element_types,
+    ].Ts,
+    Coord[ComptimeInt[1], ComptimeInt[1], ComptimeInt[1]].Ts,
 ]
 """3D TMA descriptor layout: [dim0, dim1, swizzle_elems], strides [1,1,1]."""
 
@@ -361,8 +359,8 @@ comptime tma_desc_layout_3d_explicit_inner[
         ComptimeInt[tile_dim0],
         ComptimeInt[tile_dim1],
         ComptimeInt[inner_elems],
-    ].element_types,
-    Coord[ComptimeInt[1], ComptimeInt[1], ComptimeInt[1]].element_types,
+    ].Ts,
+    Coord[ComptimeInt[1], ComptimeInt[1], ComptimeInt[1]].Ts,
 ]
 """3D TMA descriptor layout with explicit innermost dim (in elements)."""
 
@@ -378,10 +376,8 @@ comptime tma_desc_layout_4d[
         ComptimeInt[tile_dim1],
         ComptimeInt[tile_dim2],
         ComptimeInt[swizzle.bytes() // size_of[dtype]()],
-    ].element_types,
-    Coord[
-        ComptimeInt[1], ComptimeInt[1], ComptimeInt[1], ComptimeInt[1]
-    ].element_types,
+    ].Ts,
+    Coord[ComptimeInt[1], ComptimeInt[1], ComptimeInt[1], ComptimeInt[1]].Ts,
 ]
 """4D TMA descriptor layout: [d0,d1,d2,swizzle_elems], strides all 1."""
 
@@ -399,14 +395,14 @@ comptime tma_desc_layout_5d[
         ComptimeInt[tile_dim2],
         ComptimeInt[tile_dim3],
         ComptimeInt[swizzle.bytes() // size_of[dtype]()],
-    ].element_types,
+    ].Ts,
     Coord[
         ComptimeInt[1],
         ComptimeInt[1],
         ComptimeInt[1],
         ComptimeInt[1],
         ComptimeInt[1],
-    ].element_types,
+    ].Ts,
 ]
 """5D TMA descriptor layout: [d0,d1,d2,d3,swizzle_elems], strides all 1."""
 
@@ -598,10 +594,10 @@ struct SMemTileArrayWithLayout[
 
     # Pointer to the array data
     var ptr: MutPointer[
-        Scalar[Self.dtype], MutUntrackedOrigin, address_space=.SHARED
+        Scalar[Self.dtype], MutUntrackedOrigin, address_space=.shared
     ]
 
-    def __init__(ref[AddressSpace.SHARED] storage: Self.Storage) -> Self:
+    def __init__(ref[AddressSpace.shared] storage: Self.Storage) -> Self:
         """Initialize from inline storage.
 
         Args:
@@ -615,7 +611,7 @@ struct SMemTileArrayWithLayout[
     def __init__(
         out self,
         # TODO: this should correctly propagate mutability.
-        unsafe_ptr: Pointer[Scalar[Self.dtype], _, address_space=.SHARED],
+        unsafe_ptr: Pointer[Scalar[Self.dtype], _, address_space=.shared],
     ):
         """Initialize with a shared memory pointer.
 
@@ -674,7 +670,7 @@ struct SMemTileArrayWithLayout[
             Self.storage_size,
             Self.dtype,
             alignment=Self.alignment,
-            address_space=.SHARED,
+            address_space=.shared,
         ]()
         return Self(ptr)
 
@@ -723,7 +719,7 @@ struct SMemTileArray[
         Self.dtype,
         Layout[shape_types=Self.shape_types, stride_types=Self.stride_types],
         MutAnyOrigin,
-        address_space=.SHARED,
+        address_space=.shared,
     ]
 
     # Flattened shape types (leaf scalars only, handles nested Coords).
@@ -739,10 +735,10 @@ struct SMemTileArray[
 
     # Pointer to the array data
     var ptr: MutPointer[
-        Scalar[Self.dtype], MutUntrackedOrigin, address_space=.SHARED
+        Scalar[Self.dtype], MutUntrackedOrigin, address_space=.shared
     ]
 
-    def __init__(ref[AddressSpace.SHARED] storage: Self.Storage) -> Self:
+    def __init__(ref[AddressSpace.shared] storage: Self.Storage) -> Self:
         """Initialize from inline storage.
 
         Args:
@@ -756,7 +752,7 @@ struct SMemTileArray[
     def __init__(
         out self,
         # TODO: This should correctly propagate mutability
-        unsafe_ptr: Pointer[Scalar[Self.dtype], _, address_space=.SHARED],
+        unsafe_ptr: Pointer[Scalar[Self.dtype], _, address_space=.shared],
     ):
         """Initialize with a shared memory pointer.
 
@@ -826,7 +822,7 @@ struct SMemTileArray[
             Self.storage_size,
             Self.dtype,
             alignment=Self.alignment,
-            address_space=.SHARED,
+            address_space=.shared,
         ]()
         return Self(ptr)
 
@@ -907,10 +903,10 @@ struct SMemTileArray2D[
 
     # Pointer to the array data
     var ptr: MutPointer[
-        Scalar[Self.dtype], MutUntrackedOrigin, address_space=.SHARED
+        Scalar[Self.dtype], MutUntrackedOrigin, address_space=.shared
     ]
 
-    def __init__(ref[AddressSpace.SHARED] storage: Self.Storage) -> Self:
+    def __init__(ref[AddressSpace.shared] storage: Self.Storage) -> Self:
         """Initialize from inline storage.
 
         Args:
@@ -924,7 +920,7 @@ struct SMemTileArray2D[
     def __init__(
         out self,
         # TODO: This should correctly propagate mutability
-        unsafe_ptr: Pointer[Scalar[Self.dtype], _, address_space=.SHARED],
+        unsafe_ptr: Pointer[Scalar[Self.dtype], _, address_space=.shared],
     ):
         """Initialize with a shared memory pointer.
 
@@ -1022,7 +1018,7 @@ struct SMemTileArray2D[
             Self.storage_size,
             Self.dtype,
             alignment=Self.alignment,
-            address_space=.SHARED,
+            address_space=.shared,
         ]()
         return Self(ptr)
 
@@ -1082,10 +1078,10 @@ struct SMemTileArray2DRowMajor[
 
     # Pointer to the array data
     var ptr: MutPointer[
-        Scalar[Self.dtype], MutUntrackedOrigin, address_space=.SHARED
+        Scalar[Self.dtype], MutUntrackedOrigin, address_space=.shared
     ]
 
-    def __init__(ref[AddressSpace.SHARED] storage: Self.Storage) -> Self:
+    def __init__(ref[AddressSpace.shared] storage: Self.Storage) -> Self:
         """Initialize from inline storage.
 
         Args:
@@ -1099,7 +1095,7 @@ struct SMemTileArray2DRowMajor[
     def __init__(
         out self,
         # TODO: This should correctly propagate mutability
-        unsafe_ptr: Pointer[Scalar[Self.dtype], _, address_space=.SHARED],
+        unsafe_ptr: Pointer[Scalar[Self.dtype], _, address_space=.shared],
     ):
         """Initialize with a shared memory pointer.
 
@@ -1161,6 +1157,6 @@ struct SMemTileArray2DRowMajor[
             Self.storage_size,
             Self.dtype,
             alignment=Self.alignment,
-            address_space=.SHARED,
+            address_space=.shared,
         ]()
         return Self(ptr)

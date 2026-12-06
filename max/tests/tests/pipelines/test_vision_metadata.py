@@ -32,8 +32,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from max._artifact import ArtifactError
+from max._artifact.export import model_artifact
+from max._artifact.pipeline_modules import PipelineModules
 from max._artifact.value_types import ArtifactFile
-from max._artifact.vision import VisionMetadata
+from max._artifact.vision import DeepseekV41Letterbox, VisionMetadata
+from max.pipelines.architectures.deepseekV41.registration import (
+    deepseek_v41_vision_metadata,
+)
 from max.pipelines.architectures.gemma4.image_processor import (
     Gemma4ImageProcessor,
 )
@@ -42,6 +48,21 @@ from max.pipelines.architectures.gemma4.video_processor import (
 )
 from max.pipelines.architectures.gemma4.vision_model.vision_spec import (
     gemma4_vision_metadata,
+)
+from max.pipelines.architectures.glm5_next.vision.artifact import (
+    glm5_next_media_layout,
+)
+from max.pipelines.architectures.hy_v4.image_processor import (
+    HYV4VLImageProcessor,
+)
+from max.pipelines.architectures.hy_v4.vision_preprocess import (
+    vision_metadata as hy_v4_vl_vision_metadata,
+)
+from max.pipelines.architectures.muse_glimmer.image_processor import (
+    MuseGlimmerImageProcessor,
+)
+from max.pipelines.architectures.muse_glimmer.modules import (
+    muse_glimmer_vision_metadata,
 )
 from max.pipelines.architectures.qwen3_5.model import qwen3_5_vision_metadata
 
@@ -87,9 +108,108 @@ def _qwen3_5() -> VisionMetadata | None:
     )
 
 
+# `zai-org/GLM-5.3-Flash`'s `processor_config.json`, the keys MAX reads.
+_GLM5_NEXT_PROCESSOR_CONFIG = {
+    section: {
+        "merge_size": 2,
+        "temporal_patch_size": 2,
+        "patch_size": 14,
+        "min_image_tokens": 16,
+        "max_image_tokens": tokens,
+        "image_mean": [0.48145466, 0.4578275, 0.40821073],
+        "image_std": [0.26862954, 0.26130258, 0.27577711],
+    }
+    for section, tokens in (
+        ("image_processor", 8000),
+        ("video_processor", 240000),
+    )
+}
+
+
+def _glm5_next() -> VisionMetadata:
+    """The ids `zai-org/GLM-5.3-Flash`'s `config.json` states, at the
+    serving default of 8192 batch input tokens."""
+    return glm5_next_media_layout(
+        _config(
+            image_token_id=154_854,
+            image_start_token_id=154_830,
+            image_end_token_id=154_831,
+            video_start_token_id=154_832,
+            video_end_token_id=154_833,
+        ),
+        _GLM5_NEXT_PROCESSOR_CONFIG,
+        8192,
+    )
+
+
+def _muse_glimmer() -> VisionMetadata | None:
+    """The ids and processor block `meta-models/Muse-Glimmer-30B` states."""
+    return muse_glimmer_vision_metadata(
+        MuseGlimmerImageProcessor(
+            {
+                "patch_size": 14,
+                "merge_size": 2,
+                "temporal_patch_size": 2,
+                "max_image_tokens": 4096,
+                "rescale_factor": 0.00392156862745098,
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+            }
+        ),
+        image_token_id=200_092,
+        image_start_id=200_080,
+        image_end_id=200_081,
+    )
+
+
+def _deepseek_v41() -> VisionMetadata | None:
+    """The values `deepseek-ai/DeepSeek-V4.1-Flash-1017`'s `config.json`
+    states."""
+    return deepseek_v41_vision_metadata(
+        _config(
+            vision_config=_config(
+                patch_size=14,
+                downsample_ratio=3,
+                min_pixels=295_936,
+                max_image_tokens=1024,
+                max_wh_ratio=None,
+            ),
+            image_token_id=129_264,
+        )
+    )
+
+
+def _hy_v4_vl() -> VisionMetadata | None:
+    """The ids and processor block `tencent/Hy4-FP8` states."""
+    return hy_v4_vl_vision_metadata(
+        _config(
+            model=_config(
+                huggingface_config=_config(
+                    image_token_id=120_120,
+                    image_start_token_id=120_118,
+                    image_end_token_id=120_119,
+                )
+            )
+        ),
+        HYV4VLImageProcessor(
+            patch_size=16,
+            merge_size=2,
+            min_pixels=4096,
+            max_pixels=4_194_304,
+            image_mean=(0.5, 0.5, 0.5),
+            image_std=(0.5, 0.5, 0.5),
+            rescale_factor=0.00392156862745098,
+        ),
+    )
+
+
 _CASES: dict[str, Callable[[], VisionMetadata | None]] = {
     "gemma4": _gemma4_31b,
+    "glm5_next": _glm5_next,
+    "muse_glimmer": _muse_glimmer,
     "qwen3_5": _qwen3_5,
+    "deepseek_v41": _deepseek_v41,
+    "hy_v4_vl": _hy_v4_vl,
 }
 
 
@@ -134,3 +254,50 @@ def test_vision_metadata_round_trips(name: str, tmp_path: Path) -> None:
 def test_a_text_only_checkpoint_has_no_vision_metadata() -> None:
     assert _gemma4(_config(vision_config=None)) is None
     assert qwen3_5_vision_metadata(_config()) is None
+
+
+@pytest.mark.parametrize(
+    ("min_pixels", "max_span_tokens"),
+    [(0, 4), (64 * 1024 * 1024, 2**32 - 1)],
+)
+def test_the_deepseek_v41_letterbox_takes_what_mach_takes(
+    min_pixels: int, max_span_tokens: int
+) -> None:
+    DeepseekV41Letterbox(min_pixels=min_pixels, max_span_tokens=max_span_tokens)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("min_pixels", -1),
+        ("min_pixels", 64 * 1024 * 1024 + 1),
+        ("min_pixels", True),
+        ("min_pixels", 1.0),
+        ("max_span_tokens", 3),
+        ("max_span_tokens", 2**32),
+        ("max_span_tokens", True),
+    ],
+)
+def test_the_deepseek_v41_letterbox_refuses_what_mach_refuses(
+    field: str, value: object
+) -> None:
+    """Values past Mach's checks or its u64 and u32 fields would export a
+    file Mach refuses at boot."""
+    fields: dict[str, Any] = {"min_pixels": 295_936, "max_span_tokens": 1024}
+    fields[field] = value
+    with pytest.raises(ValueError, match=field):
+        DeepseekV41Letterbox(**fields)
+
+
+def test_export_refuses_a_declared_layout_without_preprocessing() -> None:
+    """A model that declares V4.1's image layout but returns no
+    ``vision_preprocess`` graph has its vision graph refused by
+    ``max export``."""
+    pipeline_model = _config(
+        vision_metadata=_deepseek_v41,
+        vision_preprocess_spec=lambda: None,
+        vision_preprocess_video_spec=lambda: None,
+    )
+    graphs = PipelineModules({"decoder": _config(), "vision": _config()})
+    with pytest.raises(ArtifactError, match="no vision_preprocess graph"):
+        model_artifact(graphs, pipeline_model, None)

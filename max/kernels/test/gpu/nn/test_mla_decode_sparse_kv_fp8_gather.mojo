@@ -44,7 +44,7 @@ covered by `test_mla_decode_sparse_kv_fp8.mojo` and friends.
 from std.math import ceildiv, exp, isnan
 from std.memory import bitcast
 
-from max.gpu.host import DeviceAttribute, DeviceContext, default_accelerator
+from max.gpu.host import DeviceContext, default_accelerator
 from internal_utils.fp8_utils import cast_saturating
 from kv_cache.types import KVCacheStaticParams, PagedKVCacheCollection
 from layout import (
@@ -75,7 +75,6 @@ from nn.attention.mha_mask import NullMask, PaddingMask
 from nn.attention.mha_operand import KVCacheMHAOperand, SparseRowsMHAOperand
 from nn.attention.mha_utils import MHAConfig, NonNullPointer
 from std.testing import assert_raises, assert_true
-from std.utils import IndexList
 from std.utils.numerics import nan
 
 comptime KV_LATENT_DIM = 512
@@ -311,8 +310,8 @@ def _run_case[
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var kv_collection = Collection(
@@ -717,8 +716,8 @@ def _check_s_gt_1_guard(ctx: DeviceContext) raises:
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var kv_collection = Collection(
@@ -828,9 +827,9 @@ def _check_s_gt_1_guard(ctx: DeviceContext) raises:
     @always_inline
     def kv_input_fn[
         width: Int
-    ](coords: IndexList[2]) {var kv_in_tt} -> SIMD[dtype, width]:
+    ](coords: Coord[Int, Int]) {var kv_in_tt} -> SIMD[dtype, width]:
         comptime assert type_of(kv_in_tt).flat_rank == 2
-        return kv_in_tt.load[width=width](Coord(coords))
+        return kv_in_tt.load[width=width](coords)
 
     with assert_raises(contains="one query token per sequence"):
         mla_decode_branch_fp8[
@@ -1051,8 +1050,8 @@ def _run_lagged_decode[
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var kv_collection = Collection(
@@ -1106,9 +1105,9 @@ def _run_lagged_decode[
     @always_inline
     def kv_input_fn[
         width: Int
-    ](coords: IndexList[2]) {var kv_in_tt} -> SIMD[dtype, width]:
+    ](coords: Coord[Int, Int]) {var kv_in_tt} -> SIMD[dtype, width]:
         comptime assert type_of(kv_in_tt).flat_rank == 2
-        return kv_in_tt.load[width=width](Coord(coords))
+        return kv_in_tt.load[width=width](coords)
 
     comptime if with_topk_lengths:
         mla_decode_branch_fp8[
@@ -1472,8 +1471,8 @@ def _run_sentinel_case[
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var kv_collection = Collection(
@@ -1934,8 +1933,8 @@ def _check_closed_form_lengths[
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var kv_collection = Collection(
@@ -2044,9 +2043,7 @@ def main() raises:
             # The production split, `amd_sparse_mla_decode_num_partitions`:
             # 16 splits of 128 rows, so the 1200- and 530-row tokens leave 6
             # and 11 splits wholly past their valid length.
-            var sm_count = ctx.device().get_attribute(
-                DeviceAttribute.MULTIPROCESSOR_COUNT
-            )
+            var sm_count = ctx.device().multiprocessor_count()
             var topk_split = amd_sparse_mla_decode_num_partitions(
                 3, 2048, 8, sm_count
             )

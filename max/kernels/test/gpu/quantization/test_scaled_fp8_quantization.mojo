@@ -171,7 +171,7 @@ def test_dynamic_scaled_fp8_quant[
 
     scale_factor = (
         min(max_scale, 1200.0)
-        / Scalar[out_dtype].MAX_FINITE.cast[scales_dtype]()
+        / Scalar[out_dtype].max_finite.cast[scales_dtype]()
     )
     var scale_factor_recip = 1.0 / scale_factor.cast[accum_dtype]()
 
@@ -275,13 +275,13 @@ def test_dynamic_fp8_quant[
             comptime if scales_dtype == .float8_e8m0fnu:
                 scale_factor = max(
                     group_max.cast[accum_dtype]()
-                    / Scalar[out_dtype].MAX_FINITE.cast[accum_dtype](),
+                    / Scalar[out_dtype].max_finite.cast[accum_dtype](),
                     Scalar[accum_dtype](1e-10),
                 ).cast[scales_dtype]()
             else:
                 scale_factor = (
                     min(group_max.cast[scales_dtype](), 1200.0)
-                    / Scalar[out_dtype].MAX_FINITE.cast[scales_dtype]()
+                    / Scalar[out_dtype].max_finite.cast[scales_dtype]()
                 )
             var scale_factor_recip = 1.0 / scale_factor.cast[accum_dtype]()
 
@@ -425,7 +425,7 @@ def test_dynamic_fp8_quant_amax_floor[
 
             var floored_max = max(group_max, amax_floor.cast[accum_dtype]())
             var scale_factor = max(
-                floored_max / Scalar[out_dtype].MAX_FINITE.cast[accum_dtype](),
+                floored_max / Scalar[out_dtype].max_finite.cast[accum_dtype](),
                 Scalar[accum_dtype](1e-10),
             ).cast[scales_dtype]()
             var scale_factor_recip = 1.0 / scale_factor.cast[accum_dtype]()
@@ -469,6 +469,97 @@ def test_dynamic_fp8_quant_amax_floor[
     base_out_host_ptr.unsafe_free()
     scales_host_ptr.unsafe_free()
     base_scales_host_ptr.unsafe_free()
+
+
+def test_dynamic_fp8_quant_pow2_scales[
+    in_dtype: DType,
+    group_size: Int,
+    MType: CoordLike,
+    NType: CoordLike,
+](ctx: DeviceContext, m: MType, n: NType) raises:
+    """Checks that `pow2_scales` writes the `float8_e8m0fnu` path's scales
+    widened to float32 and the same fp8 values, bit for bit."""
+    comptime out_dtype = DType.float8_e4m3fn
+    var shape = row_major(m, n)
+    var scales_shape = row_major(Idx[NType.static_value // group_size], m)
+    var total_size = Int(m) * Int(n)
+    var scales_size = (Int(n) // group_size) * Int(m)
+
+    var in_host_ptr = unsafe_alloc[Scalar[in_dtype]](total_size)
+    var out_host_ptr = unsafe_alloc[Scalar[out_dtype]](total_size)
+    var e8_out_host_ptr = unsafe_alloc[Scalar[out_dtype]](total_size)
+    var scales_host_ptr = unsafe_alloc[Float32](scales_size)
+    var e8_scales_host_ptr = unsafe_alloc[Scalar[.float8_e8m0fnu]](scales_size)
+    for i in range(total_size):
+        # Groups of very different magnitudes, signs mixed.
+        var magnitude = Float32(1 << ((i // group_size) % 12)) * 1e-3
+        in_host_ptr[i] = (Float32((i * 7919) % 2001 - 1000) * magnitude).cast[
+            in_dtype
+        ]()
+
+    var in_device = ctx.enqueue_create_buffer[in_dtype](total_size)
+    var out_device = ctx.enqueue_create_buffer[out_dtype](total_size)
+    var e8_out_device = ctx.enqueue_create_buffer[out_dtype](total_size)
+    var scales_device = ctx.enqueue_create_buffer[DType.float32](scales_size)
+    var e8_scales_device = ctx.enqueue_create_buffer[DType.float8_e8m0fnu](
+        scales_size
+    )
+    ctx.enqueue_copy(in_device, in_host_ptr)
+
+    var in_tensor = TileTensor(in_device, shape)
+
+    @inline(.always)
+    def input_fn[
+        width: Int, alignment: Int
+    ](row: Int, col: Int) {var in_tensor} -> SIMD[in_dtype, width]:
+        return in_tensor.load[width=width, alignment=alignment]((row, col))
+
+    quantize_dynamic_scaled_fp8[
+        in_dtype=in_dtype,
+        group_size_or_per_token=group_size,
+        num_cols=in_tensor.static_shape[1],
+        pow2_scales=True,
+    ](
+        input_fn,
+        TileTensor(out_device, shape),
+        TileTensor(scales_device, scales_shape),
+        1200.0,
+        ctx,
+        Int(m),
+        1e-4,
+    )
+    quantize_dynamic_scaled_fp8[
+        in_dtype=in_dtype,
+        group_size_or_per_token=group_size,
+        num_cols=in_tensor.static_shape[1],
+    ](
+        input_fn,
+        TileTensor(e8_out_device, shape),
+        TileTensor(e8_scales_device, scales_shape),
+        1200.0,
+        ctx,
+        Int(m),
+        1e-4,
+    )
+    ctx.enqueue_copy(out_host_ptr, out_device)
+    ctx.enqueue_copy(e8_out_host_ptr, e8_out_device)
+    ctx.enqueue_copy(scales_host_ptr, scales_device)
+    ctx.enqueue_copy(e8_scales_host_ptr, e8_scales_device)
+    ctx.synchronize()
+
+    for i in range(scales_size):
+        assert_equal(scales_host_ptr[i], e8_scales_host_ptr[i].cast[.float32]())
+    for i in range(total_size):
+        assert_equal(
+            out_host_ptr[i].cast[.float32](),
+            e8_out_host_ptr[i].cast[.float32](),
+        )
+
+    in_host_ptr.unsafe_free()
+    out_host_ptr.unsafe_free()
+    e8_out_host_ptr.unsafe_free()
+    scales_host_ptr.unsafe_free()
+    e8_scales_host_ptr.unsafe_free()
 
 
 def test_batched_dynamic_fp8_quant[
@@ -548,7 +639,7 @@ def test_batched_dynamic_fp8_quant[
 
                 var scale_factor = (
                     min(group_max, 1200.0)
-                    / Scalar[out_dtype].MAX_FINITE.cast[in_dtype]()
+                    / Scalar[out_dtype].max_finite.cast[in_dtype]()
                 )
                 var scale_factor_recip = 1.0 / scale_factor.cast[accum_dtype]()
 
@@ -966,6 +1057,26 @@ def main() raises:
             DType.bfloat16,
             48,
         ](ctx, Int(300), Idx[192], live_rows=111)
+        # Past that cap on a 148-SM part, so its blocks grid-stride too.
+        test_dynamic_fp8_quant_row_bounded[
+            DType.float8_e4m3fn,
+            DType.bfloat16,
+            DType.bfloat16,
+            48,
+        ](ctx, Int(2400), Idx[192], live_rows=2371)
+
+        # An MoE down-projection input at decode: 16 groups of 128 columns,
+        # float32 scales, in a receive buffer taller than the grid-row cap.
+        # The live counts are none, one row, a prime count, a full decode
+        # step's 1536 routed rows on one rank, and a prime count past the
+        # cap, so some blocks run a second row tile.
+        for live_rows in [0, 1, 383, 1536, 1787]:
+            test_dynamic_fp8_quant_row_bounded[
+                DType.float8_e4m3fn,
+                DType.bfloat16,
+                DType.float32,
+                128,
+            ](ctx, Int(1790), Idx[2048], live_rows=live_rows)
         test_dynamic_fp8_quant[
             DType.float8_e4m3fn,
             DType.bfloat16,
@@ -1288,3 +1399,9 @@ def main() raises:
                 DType.float32,
                 128,
             ](ctx, Int(1), Idx[256], 1e-4)
+            test_dynamic_fp8_quant_pow2_scales[DType.bfloat16, 128](
+                ctx, Int(1), Idx[4096]
+            )
+            test_dynamic_fp8_quant_pow2_scales[DType.bfloat16, 128](
+                ctx, Int(43), Idx[1024]
+            )

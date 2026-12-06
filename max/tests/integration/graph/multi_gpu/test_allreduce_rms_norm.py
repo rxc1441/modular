@@ -14,10 +14,10 @@
 """Multi-GPU execution test for the fused allreduce + RMSNorm graph op.
 
 Runs the Mojo handler against an independent numpy fp64 reference of the
-semantics of the dispatch arm it takes on this target: on AMD the payloads
-below fuse, and the norm consumes the exact float32 peer sum; on other
-targets the op is today's unfused chain, whose allreduce rounds the sum to
-bfloat16 before the norm reads it. The gamma cast order is selected by
+semantics of the dispatch arm it takes on this target: on AMD, and on
+2xB200 for the payloads Lamport takes, the payloads below fuse, and the norm
+consumes the exact float32 peer sum; otherwise the op is the unfused chain,
+whose allreduce rounds the sum to bfloat16 before the norm reads it. The gamma cast order is selected by
 ``multiply_before_cast`` either way. The row counts cross the kernel's
 dispatch arms at two ranks and the production column count: 1 and 8 rows
 take the 1-stage kernel, 40 rows exceeds the 128 KB per-rank threshold and
@@ -45,6 +45,7 @@ from max.driver import (
     Accelerator,
     Buffer,
     accelerator_api,
+    accelerator_architecture_name,
     accelerator_count,
 )
 from max.dtype import DType
@@ -66,15 +67,26 @@ MAX_BF16_ULPS = 2
 MAX_FLIPPED_FRACTION = 0.02
 # The dispatch's fuse threshold (AR_NORM_FUSE_THRESHOLD in
 # comm/allreduce_residual_rmsnorm.mojo): 512 rows x 3584 cols of bfloat16.
-# A payload at or below it fuses on an AMD host with P2P; above it -- and
-# everywhere on other targets, where the threshold is 0 -- the op runs the
-# two-launch chain.
+# A payload at or below it fuses on an AMD host with P2P; above it the op
+# runs the two-launch chain.
 FUSE_THRESHOLD_BYTES = 512 * 3584 * 2
+# On 2xB200 the payloads the allreduce tuning table sends to Lamport fuse
+# instead, up to the Lamport workspace; other NVIDIA targets never fuse.
+LAMPORT_MAX_BYTES = 1024 * 1024
+# The Lamport kernel runs one block per row on 2 GPUs, one 8-wide bfloat16
+# pack per thread.
+LAMPORT_MAX_COLS = 1024 * 8
 # The fused kernel tiles at most 8192 columns with 8-wide vectors, or 16384
 # with 16-wide vectors when the width is a multiple of 16. Wider or
 # unaligned-wide column counts must take the two-launch arm instead of
 # raising.
 UNTILEABLE_COLS = [16400, 8200]
+
+
+def _skip_unless_two_gpus() -> None:
+    """Skips the calling test on a host with fewer than ``NUM_GPUS``."""
+    if NUM_GPUS > accelerator_count():
+        pytest.skip(f"Not enough GPUs ({NUM_GPUS}) for allreduce_rms_norm.")
 
 
 def _fuses_on_target(rows: int, cols: int = COLS) -> bool:
@@ -83,10 +95,15 @@ def _fuses_on_target(rows: int, cols: int = COLS) -> bool:
     Assumes peer access between the test's GPUs; without it the op always
     takes the two-launch arm.
     """
+    if accelerator_api() == "hip":
+        return rows * cols * 2 <= FUSE_THRESHOLD_BYTES and (
+            cols <= 8192 or (cols <= 16384 and cols % 16 == 0)
+        )
     return (
-        accelerator_api() == "hip"
-        and rows * cols * 2 <= FUSE_THRESHOLD_BYTES
-        and (cols <= 8192 or (cols <= 16384 and cols % 16 == 0))
+        accelerator_architecture_name().startswith("sm_100")
+        and rows * cols * 2 <= LAMPORT_MAX_BYTES
+        and cols % 8 == 0
+        and cols <= LAMPORT_MAX_COLS
     )
 
 
@@ -136,15 +153,23 @@ def _ar_rms_norm_graph(
     cols: int,
     multiply_before_cast: bool,
     output_summed: bool = False,
+    dtype: DType = DType.bfloat16,
+    gamma_dtype: DType | None = None,
 ) -> Graph:
-    """Builds the op graph with a symbolic row count, fed as data."""
+    """Builds the op graph with a symbolic row count, fed as data.
+
+    ``gamma_dtype`` defaults to ``dtype``; it differs only for the arms that
+    read a narrower weight than their input.
+    """
+    if gamma_dtype is None:
+        gamma_dtype = dtype
     devices = signals.devices
     input_types: list[TensorType | BufferType] = [
-        TensorType(dtype=DType.bfloat16, shape=["rows", cols], device=device)
+        TensorType(dtype=dtype, shape=["rows", cols], device=device)
         for device in devices
     ]
     input_types += [
-        TensorType(dtype=DType.bfloat16, shape=[cols], device=device)
+        TensorType(dtype=gamma_dtype, shape=[cols], device=device)
         for device in devices
     ]
     input_types += signals.input_types()
@@ -372,8 +397,7 @@ class _GraphCache:
 
 @pytest.fixture(scope="module")
 def graphs() -> _GraphCache:
-    if NUM_GPUS > accelerator_count():
-        pytest.skip(f"Not enough GPUs ({NUM_GPUS}) for allreduce_rms_norm.")
+    _skip_unless_two_gpus()
     return _GraphCache()
 
 
@@ -415,8 +439,8 @@ def test_allreduce_rms_norm_execution(
 
     The reference must follow the arm the dispatch takes on this target:
     these payloads all sit under the fuse threshold, so they fuse on AMD
-    (the norm reads the unrounded float32 sum) and run the two-launch chain
-    elsewhere (the norm reads the bfloat16-rounded sum).
+    and 2xB200 (the norm reads the unrounded float32 sum) and run the
+    two-launch chain elsewhere (the norm reads the bfloat16-rounded sum).
     """
     outputs, host_shards, host_gammas = _execute(
         graphs, rows, multiply_before_cast
@@ -446,9 +470,9 @@ def test_allreduce_rms_norm_non_divisible_rows(
     the fused 1-stage kernel, 37-511 the fused 2-stage kernel (whose rank
     shard is ceildiv(rows, 2) rows, so an odd batch leaves one rank owning a
     partial shard and its last scratch slot unused), and 513 and 600 run
-    above the fuse gate as today's two-launch chain.
+    above the fuse gate as today's two-launch chain. On 2xB200, 3-129 fuse
+    through Lamport and 511 on run the two-launch chain.
     """
-    # Off AMD the op always runs the two-launch chain.
     two_launch = not _fuses_on_target(rows)
     outputs, host_shards, host_gammas = _execute(
         graphs, rows, multiply_before_cast, output_summed=two_launch
@@ -576,8 +600,7 @@ def test_allreduce_rms_norm_vendor_ccl(multiply_before_cast: bool) -> None:
     writes `summed` and the separate norm reads the bfloat16-rounded sum,
     the same semantics as the two-launch arm.
     """
-    if NUM_GPUS > accelerator_count():
-        pytest.skip(f"Not enough GPUs ({NUM_GPUS}) for allreduce_rms_norm.")
+    _skip_unless_two_gpus()
 
     signals = Signals(devices=[DeviceRef.GPU(id=i) for i in range(NUM_GPUS)])
     devices = [Accelerator(n) for n in range(NUM_GPUS)]
@@ -595,3 +618,85 @@ def test_allreduce_rms_norm_vendor_ccl(multiply_before_cast: bool) -> None:
             multiply_before_cast,
             f"rows={rows} vendor CCL (mbc={multiply_before_cast})",
         )
+
+
+# A float32 input fuses under the same byte threshold as bfloat16, so the cut
+# falls at half the rows.
+FP32_FUSE_MAX_ROWS = FUSE_THRESHOLD_BYTES // (COLS * 4)
+# The fused kernel and the two-launch chain each sum the peers and the mean
+# square in float32, in different orders; both sit within a few float32 ULPs
+# of the fp64 reference.
+FP32_RTOL = 1e-5
+
+
+@pytest.mark.parametrize(
+    "rows",
+    # 1 and 3 take the fused 1-stage kernel at two ranks, 32 (K3's decode
+    # step) through 256 the fused 2-stage kernel, 257 the two-launch chain
+    # (a plain allreduce, then a standalone norm).
+    [1, 3, 32, 37, FP32_FUSE_MAX_ROWS, FP32_FUSE_MAX_ROWS + 1],
+)
+@pytest.mark.parametrize("gamma_dtype", [DType.float32, DType.bfloat16])
+def test_allreduce_rms_norm_float32(rows: int, gamma_dtype: DType) -> None:
+    """Float32 in/out, K3's routed-expert latent, against an fp64 reference.
+
+    With float32 data the cast order selects nothing, so the graph is built
+    with one setting of it and only the gamma's dtype doubles the arms. The
+    rows stay symbolic, so they share one compiled graph. A bfloat16 gamma is
+    K3's production form (its routed-expert norm weight is bfloat16 on a
+    float32 latent): every arm widens it exactly, so it must match the
+    reference built from the same rounded weight.
+    """
+    _skip_unless_two_gpus()
+
+    signals = Signals(devices=[DeviceRef.GPU(id=i) for i in range(NUM_GPUS)])
+    devices = [Accelerator(n) for n in range(NUM_GPUS)]
+    model = InferenceSession(devices=[CPU(), *devices]).load(
+        _ar_rms_norm_graph(
+            signals,
+            COLS,
+            False,
+            dtype=DType.float32,
+            gamma_dtype=gamma_dtype,
+        )
+    )
+
+    rng = np.random.default_rng(rows)
+    shards = [
+        rng.standard_normal((rows, COLS)).astype(np.float32)
+        for _ in range(NUM_GPUS)
+    ]
+    gamma = (((np.arange(COLS) % 7) * 0.01) + 0.5).astype(np.float32)
+    outputs = model.execute(
+        *[
+            Buffer.from_numpy(s).to(d)
+            for s, d in zip(shards, devices, strict=True)
+        ],
+        *[
+            _to_device_bf16(gamma, d)
+            if gamma_dtype == DType.bfloat16
+            else Buffer.from_numpy(gamma).to(d)
+            for d in devices
+        ],
+        *signals.buffers(),
+    )
+    got = []
+    for out in outputs:
+        assert isinstance(out, Buffer)
+        got.append(out.to(CPU()).to_numpy())
+
+    sums = _peer_sum(shards)
+    want = (
+        sums
+        / np.sqrt(np.mean(sums * sums, axis=-1, keepdims=True) + EPS)
+        * (_bf16(gamma) if gamma_dtype == DType.bfloat16 else gamma).astype(
+            np.float64
+        )
+    )
+    for dev_idx in range(NUM_GPUS):
+        np.testing.assert_allclose(
+            got[dev_idx], want, rtol=FP32_RTOL, atol=FP32_RTOL
+        )
+    assert np.array_equal(got[0], got[1]), (
+        f"rows={rows}: the two GPUs hold different allreduced outputs"
+    )

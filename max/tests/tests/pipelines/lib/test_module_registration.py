@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import pickle
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 from max import tree
 from max._artifact.value_types import treedef_to_json
+from max._artifact.vision import VisionMetadata
 from max.driver import CPU, Buffer
 from max.dtype import DType
 from max.engine import InferenceSession
@@ -33,7 +34,13 @@ from max.graph.weights import WeightData, WeightsFormat
 from max.nn import Module
 from max.nn.ep_config import EPConfig
 from max.nn.kv_cache import KVCacheInputsPerDevice
-from max.nn.legacy.graph_groups import DecoderGraphInputs, VisionMerge
+from max.nn.legacy.graph_groups import (
+    BatchContext,
+    DecoderGraphInputs,
+    DecoderGraphScratch,
+    MRoPEPositions,
+    VisionMerge,
+)
 from max.nn.outputs import ReturnHiddenStates, ReturnLogits
 from max.pipelines.context import TextContext
 from max.pipelines.lib import (
@@ -44,6 +51,7 @@ from max.pipelines.lib import (
     WeightTransform,
 )
 from max.pipelines.lib.decoder_scratch import build_decoder_scratch
+from max.pipelines.lib.graph_specs import _EagerCallable
 from max.pipelines.lib.interfaces.arch_config import ModelOutputConfig
 from max.pipelines.lib.interfaces.batch_processor import BatchProcessorRuntime
 from max.pipelines.lib.interfaces.pipeline_model import PipelineModel
@@ -54,12 +62,14 @@ from max.pipelines.lib.module_registration import (
     ModuleV3DecoderPipelineModel,
     RegisteredDecoderBuilder,
     _block_diffusion_input_types,
+    _decoder_fields,
     _DecoderGraph,
     _max_canvas_batch,
     _registered_weight_naming,
     bind_decoder_scratch,
     consumes_vision,
     decoder_input_types,
+    decoder_vision_input_types,
     finalize_config,
     graph_name,
     lora_targets,
@@ -81,7 +91,6 @@ from max.pipelines.lib.registration_runtime import (
     ExpertParallelInputs,
     ModuleRuntime,
     batch_context_length_types,
-    ep_input_tree,
     prepare_weights,
     role_weights,
 )
@@ -101,6 +110,7 @@ from max.pipelines.lib.vision_encoder_cache import (
 from max.pipelines.lora import LoRAManagerV3, LoRATargetModule
 from max.pipelines.modeling.types import PipelineTask
 from max.tensor import Tensor, defaults
+from max.tensor.sharding import DeviceMesh, TensorLayout
 from transformers import AutoConfig
 from typing_extensions import Self
 
@@ -191,6 +201,60 @@ class StatefulDecoder(PlainDecoder):
 class ToyVision(PlainDecoder):
     def input_types(self) -> tuple[TensorType, ...]:
         return (X,)
+
+
+_LAYOUT = VisionMetadata({"image": None})
+
+
+class LayoutVision(ToyVision):
+    """Gives a media layout while its config serves images."""
+
+    @classmethod
+    def is_enabled(cls, config: Any) -> bool:
+        return bool(getattr(config, "serves_images", True))
+
+    @classmethod
+    def vision_metadata(
+        cls, pipeline_config: Any, config: Any
+    ) -> VisionMetadata:
+        return _LAYOUT
+
+
+class UncallableLayoutVision(ToyVision):
+    vision_metadata: ClassVar[str] = "not a classmethod"
+
+
+class InstanceLayoutVision(ToyVision):
+    """Gives its layout from an instance, which no caller has."""
+
+    def vision_metadata(
+        self, pipeline_config: Any, config: Any
+    ) -> VisionMetadata:
+        return _LAYOUT
+
+
+class InstancePreprocessVision(ToyVision):
+    """Gives its preprocessing graph from an instance."""
+
+    def vision_preprocess_spec(self, pipeline_config: Any, config: Any) -> None:
+        return None
+
+
+class InstanceVideoPreprocessVision(ToyVision):
+    """Gives its video preprocessing graph from an instance."""
+
+    def vision_preprocess_video_spec(
+        self, pipeline_config: Any, config: Any
+    ) -> None:
+        return None
+
+
+class StaticLayoutVision(ToyVision):
+    """Gives its layout from a staticmethod, which a class call reaches."""
+
+    @staticmethod
+    def vision_metadata(pipeline_config: Any, config: Any) -> VisionMetadata:
+        return _LAYOUT
 
 
 class ToyDenoiser(Module[[BlockDiffusionInputs], BlockDiffusionOutputs]):
@@ -437,6 +501,7 @@ def test_decoder_inputs_take_the_canonical_order() -> None:
         "kv",
         "batch_context_lengths",
         "ep",
+        "hisparse",
         "lora",
         "constants",
         "state",
@@ -451,7 +516,7 @@ def test_optional_decoder_inputs_take_their_canonical_place() -> None:
         kv_params,
         DeviceRef.CPU(),
         vision=VisionInputs(embeddings=X, scatter_indices=X),
-        batch_context_lengths=(X,),
+        batch_context_lengths=BatchContext(length=(X,)),
         ep=NonCallableMock(),
         lora=(X,),
         state=(X,),
@@ -484,7 +549,7 @@ def test_a_decoder_keeps_its_existing_input_layout() -> None:
             )
         ),
         DeviceRef.CPU(),
-        batch_context_lengths=(X,),
+        batch_context_lengths=BatchContext(length=(X,)),
         input_layout=layout,
     )
     assert tuple(types) == layout
@@ -592,11 +657,13 @@ def _context(*tokens: int, position: int = 0) -> TextContext:
 
 
 def _batch_processor(
-    data_parallel_degree: int, page_size: int = 128
+    data_parallel_degree: int,
+    page_size: int = 128,
+    cls: type[DecoderBatchProcessor] = DecoderBatchProcessor,
 ) -> DecoderBatchProcessor:
     pipeline_config = NonCallableMock()
     pipeline_config.model.kv_cache.kv_cache_page_size = page_size
-    return DecoderBatchProcessor(
+    return cls(
         ToyConfig(),
         BatchProcessorRuntime(
             pipeline_config=pipeline_config,
@@ -667,7 +734,7 @@ def test_the_batch_processor_fills_the_optional_inputs_its_graph_takes() -> (
             NonCallableMock(get_symbolic_inputs=lambda: (X,)),
             DeviceRef.CPU(),
             data_parallel_degree=2,
-            batch_context_lengths=(X, X),
+            batch_context_lengths=BatchContext(length=(X, X)),
             ep=NonCallableMock(),
         )
     )
@@ -698,7 +765,7 @@ def test_the_batch_processor_fills_each_devices_context_length() -> None:
             NonCallableMock(get_symbolic_inputs=lambda: (X,)),
             DeviceRef.CPU(),
             data_parallel_degree=2,
-            batch_context_lengths=lengths,
+            batch_context_lengths=BatchContext(total_length=lengths),
         )
     )
     inputs = processor.prepare_initial_token_inputs(
@@ -834,6 +901,23 @@ def test_a_pipeline_model_without_vision_encodes_no_images() -> None:
     assert vision_encoding(object()) is None
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_registered_vision_encoding_requires_a_built_module(
+    enabled: bool,
+) -> None:
+    cls = module_pipeline_model(
+        ToyConfig,
+        ((GraphRole.DECODER, VisionDecoder), (GraphRole.VISION, ToyVision)),
+        ToyVisionBatchProcessor,
+    )
+    model = cls.__new__(cls)
+    processor = ToyVisionBatchProcessor.__new__(ToyVisionBatchProcessor)
+    model._batch_processor = processor
+    if enabled:
+        model._vision_module = ToyVision(ToyConfig())
+    assert vision_encoding(model) is (processor if enabled else None)
+
+
 class VideoCountingBatchProcessor(ToyVisionBatchProcessor):
     def pop_vision_metrics(self) -> None:
         return None
@@ -943,8 +1027,8 @@ def test_multi_device_replicas_take_a_context_length_per_device() -> None:
         SharedReplicaDecoder, 2, 8
     )._batch_context_length_types(config)
     assert shared is not None
-    assert len(shared) == 8
-    assert {(t.dtype, t.device) for t in shared} == {
+    assert len(shared["length"]) == 8
+    assert {(t.dtype, t.device) for t in shared["length"]} == {
         (DType.int32, DeviceRef.CPU())
     }
     # One replica per device: one per replica.
@@ -952,7 +1036,7 @@ def test_multi_device_replicas_take_a_context_length_per_device() -> None:
         SharedReplicaDecoder, 4, 4
     )._batch_context_length_types(config)
     assert per_replica is not None
-    assert len(per_replica) == 4
+    assert len(per_replica["length"]) == 4
 
 
 def test_graph_name_defaults_to_the_class_name() -> None:
@@ -1030,6 +1114,39 @@ def test_a_derived_architecture_keeps_its_own_pipeline_model() -> None:
             "needs input_types",
         ),
         (
+            {
+                GraphRole.DECODER: VisionDecoder,
+                GraphRole.VISION: UncallableLayoutVision,
+            },
+            TypeError,
+            "vision_metadata must be a classmethod or a staticmethod",
+        ),
+        (
+            {
+                GraphRole.DECODER: VisionDecoder,
+                GraphRole.VISION: InstanceLayoutVision,
+            },
+            TypeError,
+            "vision_metadata must be a classmethod or a staticmethod",
+        ),
+        (
+            {
+                GraphRole.DECODER: VisionDecoder,
+                GraphRole.VISION: InstancePreprocessVision,
+            },
+            TypeError,
+            "vision_preprocess_spec must be a classmethod or a staticmethod",
+        ),
+        (
+            {
+                GraphRole.DECODER: VisionDecoder,
+                GraphRole.VISION: InstanceVideoPreprocessVision,
+            },
+            TypeError,
+            "vision_preprocess_video_spec must be a classmethod or a"
+            " staticmethod",
+        ),
+        (
             {GraphRole.DECODER: PlainDecoder, GraphRole.VISION: ToyVision},
             TypeError,
             "doesn't consume image embeddings",
@@ -1067,6 +1184,41 @@ def test_a_malformed_registration_fails(
 ) -> None:
     with pytest.raises(error, match=match):
         module_pipeline_model(ToyConfig, tuple(modules.items()), None)
+
+
+def test_a_registered_vision_module_gives_its_media_layout() -> None:
+    """``max export`` reads the layout through the registration, only while
+    the ``VISION`` module serves the config."""
+    model = module_pipeline_model(
+        ToyConfig,
+        ((GraphRole.DECODER, VisionDecoder), (GraphRole.VISION, LayoutVision)),
+        ToyVisionBatchProcessor,
+    )
+    pipeline_config: Any = SimpleNamespace()
+    assert model.vision_metadata_for(pipeline_config, ToyConfig()) is _LAYOUT
+    assert (
+        model.vision_metadata_for(
+            pipeline_config, SimpleNamespace(serves_images=False)
+        )
+        is None
+    )
+    static = module_pipeline_model(
+        ToyConfig,
+        (
+            (GraphRole.DECODER, VisionDecoder),
+            (GraphRole.VISION, StaticLayoutVision),
+        ),
+        ToyVisionBatchProcessor,
+    )
+    assert static.vision_metadata_for(pipeline_config, ToyConfig()) is _LAYOUT
+    without_hook = module_pipeline_model(
+        ToyConfig,
+        ((GraphRole.DECODER, VisionDecoder), (GraphRole.VISION, ToyVision)),
+        ToyVisionBatchProcessor,
+    )
+    assert (
+        without_hook.vision_metadata_for(pipeline_config, ToyConfig()) is None
+    )
 
 
 def test_a_vision_registration_rejects_a_text_batch_processor() -> None:
@@ -1200,15 +1352,13 @@ class DenoisedConfig(ToyConfig):
     dtype: DType = DType.float32
 
 
-def _denoised_model() -> Any:
-    cls = module_pipeline_model(
-        DenoisedConfig,
-        (
-            (GraphRole.DECODER, PlainDecoder),
-            (GraphRole.BLOCK_DIFFUSION, ToyDenoiser),
-        ),
-        None,
-    )
+def _denoised_model(
+    roles: tuple[tuple[str, type[Module[..., Any]]], ...] = (
+        (GraphRole.DECODER, PlainDecoder),
+        (GraphRole.BLOCK_DIFFUSION, ToyDenoiser),
+    ),
+) -> Any:
+    cls = module_pipeline_model(DenoisedConfig, roles, None)
     model: Any = cls.__new__(cls)
     model.pipeline_config = SimpleNamespace(
         model=SimpleNamespace(pipeline_stage=None, data_parallel_degree=1)
@@ -1220,7 +1370,7 @@ def _denoised_model() -> Any:
     model.devices = [CPU()]
     model.device_refs = [DeviceRef.CPU()]
     model.kv_params = NonCallableMock(get_symbolic_inputs=lambda: (X,))
-    model._runtime = NonCallableMock(spec=ModuleRuntime, ep=None)
+    model._runtime = NonCallableMock(spec=ModuleRuntime, ep=None, mesh=None)
     model._checkpoint = {"gain": np.full(1, 2, dtype=np.float32)}
     return model
 
@@ -1249,6 +1399,21 @@ def test_the_denoiser_compiles_beside_the_encoder_and_runs_one_step() -> None:
     np.testing.assert_array_equal(np.from_dlpack(probs), [2])
     np.testing.assert_array_equal(np.from_dlpack(indices), [0, 6])
     np.testing.assert_array_equal(np.from_dlpack(entropy), [31, 31])
+
+
+def test_an_eager_decoder_stays_out_of_compilation() -> None:
+    model = _denoised_model(((GraphRole.DECODER, PlainDecoder),))
+    model._runs_eagerly = True
+    model._load_state_dict = dict
+    model._create_model_config = lambda state_dict: DenoisedConfig()
+
+    models = model.load_graphs(InferenceSession(devices=[CPU()]))
+
+    assert models == {}
+    decoder = model.compiled_modules[GraphRole.DECODER]
+    assert isinstance(decoder, _EagerCallable)
+    assert isinstance(decoder.module, _DecoderGraph)
+    assert isinstance(decoder.module.model, PlainDecoder)
 
 
 def test_the_block_diffusion_model_reads_the_finalized_config() -> None:
@@ -1322,24 +1487,6 @@ def test_finalize_config_rejects_another_config_type() -> None:
         finalize_config(Wrong(), _HF_CONFIG, {}, ModelOutputConfig())
 
 
-class _TailInputs(ExpertParallelInputs):
-    def input_tree(self, ep: EPConfig) -> object:
-        return ("tail", ep.n_experts)
-
-
-@dataclass(frozen=True)
-class _TailConfig(ShardedExpertsConfig):
-    expert_parallel_inputs: ClassVar[ExpertParallelInputs] = _TailInputs()
-
-
-def test_a_decoder_can_take_the_exchange_in_its_own_layout() -> None:
-    ep = NonCallableMock(spec=EPConfig, n_experts=32)
-    assert type(ShardedExpertsConfig.expert_parallel_inputs) is (
-        ExpertParallelInputs
-    )
-    assert ep_input_tree(_TailConfig(), ep) == ("tail", 32)
-
-
 _EP = NonCallableMock(spec=EPConfig)
 
 
@@ -1377,6 +1524,10 @@ class MeshDecoder(ToyDecoder):
 
 
 def _target_context(started: list[EPConfig], *, ep_size: int) -> Any:
+    def start(ep: EPConfig) -> EPConfig:
+        started.append(ep)
+        return ep
+
     return SimpleNamespace(
         pipeline_config=SimpleNamespace(
             model=SimpleNamespace(data_parallel_degree=1),
@@ -1384,6 +1535,8 @@ def _target_context(started: list[EPConfig], *, ep_size: int) -> Any:
                 max_batch_input_tokens=8,
                 ep_size=ep_size,
                 ep_use_allreduce=False,
+                ep_backend="nvshmem",
+                ep_node_id=-1,
             ),
         ),
         weights=object(),
@@ -1396,7 +1549,7 @@ def _target_context(started: list[EPConfig], *, ep_size: int) -> Any:
         return_logits=ReturnLogits.VARIABLE,
         return_hidden_states=ReturnHiddenStates.ALL_NORMALIZED,
         target_layer_ids=(3, 7),
-        start_ep=started.append,
+        start_ep=start,
     )
 
 
@@ -1435,6 +1588,46 @@ def test_a_composed_decoder_completes_its_config_as_serving_does(
         "scale.weight": weight
     }
     assert builder.checkpoint_weights(context, config) == {}
+
+
+def test_a_modulev3_model_initializes_expert_parallelism_with_max_nn_ep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cls = module_pipeline_model(
+        TargetConfig, ((GraphRole.DECODER, MeshDecoder),), None
+    )
+    model: Any = cls.__new__(cls)
+    model.pipeline_config = SimpleNamespace(
+        model=SimpleNamespace(
+            data_parallel_degree=1, huggingface_config=_HF_CONFIG
+        ),
+        runtime=SimpleNamespace(
+            max_batch_input_tokens=8,
+            ep_size=2,
+            ep_use_allreduce=False,
+            ep_backend="nvshmem",
+            ep_node_id=-1,
+        ),
+    )
+    model.arch_config = TargetConfig()
+    model.return_logits = ReturnLogits.LAST_TOKEN
+    model.return_hidden_states = ReturnHiddenStates.NONE
+    model.memory_plan = SimpleNamespace(planned_max_batch_total_tokens=32)
+    model.devices = [CPU(), CPU()]
+    model.max_batch_size = 4
+    model._session = NonCallableMock(spec=InferenceSession)
+    started: list[object] = []
+
+    def initialize(
+        self: object, session: object, ep: object, mesh: object
+    ) -> tuple[object, None, dict[str, object]]:
+        started.append(ep)
+        return ep, None, {}
+
+    monkeypatch.setattr(ExpertParallelInputs, "initialize", initialize)
+    config = model._create_model_config({})
+    assert started == [_EP]
+    assert config.runtime.ep is _EP
 
 
 def test_a_composed_decoder_takes_no_expert_parallelism_unasked(
@@ -1616,7 +1809,7 @@ def _staged_model(
     model.devices = [CPU()]
     model.device_refs = [DeviceRef.CPU()]
     model.kv_params = NonCallableMock(get_symbolic_inputs=lambda: (X,))
-    model._runtime = NonCallableMock(spec=ModuleRuntime, ep=None)
+    model._runtime = NonCallableMock(spec=ModuleRuntime, ep=None, mesh=None)
     model._checkpoint = {
         f"layer_{i}.weight": np.full(2, i + 2, dtype=np.float32)
         for i in range(2)
@@ -1691,6 +1884,59 @@ def test_the_bound_inputs_keep_a_nested_stage_boundary_last() -> None:
     )
     inputs.stage_boundary = {"skip": (skip,), "h": h}
     assert inputs.buffers[-2:] == (h, skip)
+
+
+class DeclaredVisionDecoder(StagedVisionDecoder):
+    """Declares image inputs on device zero whether or not images are served."""
+
+    @classmethod
+    def vision_input_types(
+        cls, config: StagedConfig, mesh: DeviceMesh
+    ) -> VisionInputs[TensorType]:
+        return VisionInputs(
+            embeddings=TensorType(
+                DType.float32, ["num_image_tokens", 2], device=DeviceRef.CPU()
+            ),
+            scatter_indices=TensorType(
+                DType.int32, ["total_image_tokens"], device=DeviceRef.CPU()
+            ),
+        )
+
+
+class DeclaredVisionLayoutDecoder(StagedVisionDecoder):
+    """Declares image inputs replicated on its mesh."""
+
+    @classmethod
+    def vision_input_types(
+        cls, config: StagedConfig, mesh: DeviceMesh
+    ) -> VisionInputs[TensorLayout]:
+        return decoder_vision_input_types(mesh, DType.float32, 2)
+
+
+@pytest.mark.parametrize(
+    "decoder", [DeclaredVisionDecoder, DeclaredVisionLayoutDecoder]
+)
+def test_declared_vision_inputs_are_fed_while_the_vision_module_is_off(
+    decoder: type[StagedVisionDecoder],
+) -> None:
+    model = _staged_model(decoder, None, vision=DisabledVision)
+    model._batch_processor = _batch_processor(1)
+    specs = model.graph_specs(StagedConfig())
+    assert GraphRole.VISION not in specs
+    assert vision_encoding(model) is None
+    (input_types,) = specs[GraphRole.DECODER].input_types
+    assert "vision" in input_types
+    declared = sum(
+        leaf.mesh.num_devices if isinstance(leaf, TensorLayout) else 1
+        for leaf in tree.leaves(input_types)
+    )
+    inputs = model.prepare_initial_token_inputs(
+        [[_context(1)]],
+        kv_cache_inputs=(Buffer.zeros((2,), dtype=DType.float32),),
+    )
+    assert len(inputs.buffers) == declared
+    assert [tuple(b.shape) for b in inputs.vision_embeddings] == [(0, 2)]
+    assert [tuple(b.shape) for b in inputs.vision_scatter_indices] == [(0,)]
 
 
 class NestedStagedDecoder(StagedDecoder):
@@ -1776,24 +2022,28 @@ class ContextLengthConfig(StagedConfig, DeploymentConfig):
     takes_batch_context_lengths: ClassVar[bool] = True
 
 
-class DeviceContextLengthDecoder(PlainDecoder):
-    device_context_length_dtype: ClassVar[DType] = DType.uint32
+class TotalContextLengthDecoder(PlainDecoder):
+    takes_total_context_length: ClassVar[bool] = True
 
 
-def test_a_decoder_can_take_a_context_length_per_device() -> None:
-    def lengths(decoder: type[Module[..., Any]]) -> list[object]:
+def test_a_decoder_can_take_the_total_context_length() -> None:
+    def lengths(decoder: type[Module[..., Any]]) -> dict[str, list[object]]:
         spec = _staged_model(decoder, None).graph_specs(ContextLengthConfig())[
             GraphRole.DECODER
         ]
         (inputs,) = spec.input_types
         assert isinstance(inputs, DecoderGraphInputs)
-        return list(inputs["batch_context_lengths"])
+        group = inputs["batch_context_lengths"]
+        assert isinstance(group, BatchContext)
+        return {field: list(types) for field, types in group.items()}
 
     cpu = DeviceRef.CPU()
-    assert lengths(PlainDecoder) == [TensorType(DType.int32, [1], device=cpu)]
-    assert lengths(DeviceContextLengthDecoder) == [
-        TensorType(DType.uint32, [1], device=cpu)
-    ]
+    assert lengths(PlainDecoder) == {
+        "length": [TensorType(DType.int32, [1], device=cpu)]
+    }
+    assert lengths(TotalContextLengthDecoder) == {
+        "total_length": [TensorType(DType.uint32, [1], device=cpu)]
+    }
 
 
 def test_a_decoder_without_stages_refuses_one() -> None:
@@ -1869,7 +2119,9 @@ def test_workspace_follows_the_state_inputs() -> None:
         kv_params, DeviceRef.CPU(), state=(X,), scratch=(_SCRATCH,)
     )
     assert list(types)[-2:] == ["state", "scratch"]
-    assert types["scratch"] == (_SCRATCH,)
+    scratch = types["scratch"]
+    assert isinstance(scratch, DecoderGraphScratch)
+    assert scratch == {"buffers": (_SCRATCH,)}
 
 
 def test_every_batch_passes_the_same_workspace_last() -> None:
@@ -1921,7 +2173,7 @@ class ScratchReader(Module[[DecoderInputs], DecoderOutputs]):
 
 def test_the_graph_hands_the_decoder_its_workspace() -> None:
     workspace = BufferType(DType.float32, [1, 2], device=DeviceRef.CPU())
-    types = _toy_input_types(scratch=(workspace,))
+    types = _toy_input_types(scratch=DecoderGraphScratch(buffers=(workspace,)))
     types["kv"] = (X,)
     run = _DecoderGraph(ScratchReader(ToyConfig())).compile(types)
     (logits,) = run.execute_raw(
@@ -1949,7 +2201,11 @@ def _deployed_model(config: RuntimeRecordingConfig) -> Any:
             data_parallel_degree=1, huggingface_config=_HF_CONFIG
         ),
         runtime=SimpleNamespace(
-            max_batch_input_tokens=8, ep_size=1, ep_use_allreduce=False
+            max_batch_input_tokens=8,
+            ep_size=1,
+            ep_use_allreduce=False,
+            ep_backend="nvshmem",
+            ep_node_id=-1,
         ),
     )
     model.pipeline_config = pipeline_config
@@ -2002,6 +2258,46 @@ def test_bound_token_positions_follow_each_context() -> None:
     )
     assert inputs.token_positions is not None
     np.testing.assert_array_equal(inputs.token_positions.to_numpy(), [3, 4, 8])
+    assert inputs.input_fields().token_positions is inputs.token_positions
+
+
+class _MRoPEBatchProcessor(DecoderBatchProcessor):
+    """Fills each token's three axes with its absolute position."""
+
+    def token_positions(
+        self, context_batch: Sequence[TextContext], position_type: TensorType
+    ) -> np.ndarray:
+        flat = super().token_positions(context_batch, position_type)
+        return np.stack([flat, flat + 10, flat + 20])
+
+
+def test_multi_axis_token_positions_are_an_mrope_positions_group() -> None:
+    position_type = TensorType(
+        DType.int64, [3, "total_seq_len"], device=DeviceRef.CPU()
+    )
+    types = decoder_input_types(
+        NonCallableMock(get_symbolic_inputs=lambda: (X,)),
+        DeviceRef.CPU(),
+        token_positions=position_type,
+    )
+    # A serving engine feeds M-RoPE positions by the group's kind.
+    group = types["token_positions"]
+    assert isinstance(group, MRoPEPositions)
+    assert dict(group) == {"position_ids": position_type}
+
+    processor = _batch_processor(1, cls=_MRoPEBatchProcessor)
+    processor.bind_input_tree(types)
+    inputs = processor.prepare_initial_token_inputs(
+        [[_context(1, 2, position=5), _context(3, position=9)]],
+        kv_cache_inputs=NonCallableMock(spec=KVCacheInputsPerDevice),
+    )
+    assert inputs.token_positions is not None
+    np.testing.assert_array_equal(
+        inputs.token_positions.to_numpy(),
+        [[3, 4, 8], [13, 14, 18], [23, 24, 28]],
+    )
+    # The decoder reads them as one tensor.
+    assert _decoder_fields(types)["token_positions"] is position_type
     assert inputs.input_fields().token_positions is inputs.token_positions
 
 

@@ -2,12 +2,12 @@
 
 // Recursive expansions.
 
-// expected-note @below {{function instantiation failed}}
+// expected-note @below @times(129) {{function instantiation failed}}
 // expected-note-re @below {{elaborator expansion is {{[0-9]+}} levels deep - infinite recursion?}}
-// expected-note-re @below {{error recurses {{[0-9]+}} times}}
-// expected-note @below {{remaining errors after}}
+// expected-note-re @below @times(128) {{error recurses {{[0-9]+}} times}}
+// expected-note @below @times(128) {{remaining errors after}}
 kgen.generator @genItf3<x>() {
-  // expected-note @+1 {{call expansion failed}}
+  // expected-note @+1 @times(128) {{call expansion failed}}
   kgen.call @genItf3<add(x, 1)>() : () -> ()
   hlcf.return
 }
@@ -27,7 +27,7 @@ kgen.generator @use_Itf3two() {
 // expected-error @below {{function instantiation failed}}
 kgen.generator @sizeof_unknown() {
   // expected-note @below {{could not simplify operator get_sizeof}}
-  %0 = kgen.param.constant: index = <get_sizeof(!opaque<"type">, #target)>
+  %0 = kgen.param.constant: scalar<index> = <get_sizeof(!opaque<"type">, #target)>
   hlcf.return
 }
 
@@ -241,11 +241,11 @@ kgen.generator export @gen_structs() {
 
 // expected-note @below {{function instantiation failed}}
 // expected-note @below {{cannot concretize name in 'llvm_metadata'}}
-kgen.generator export @metadata<x>(){
-  hlcf.return
-} <fnAttrs = [
+kgen.generator export @metadata<x>() <fnAttrs = [
   #pop.array<x> : !pop.array<1, index>,  #pop.array<x> : !pop.array<1, index>
-]>
+]> {
+  hlcf.return
+}
 
 // expected-error @below {{function instantiation failed}}
 kgen.generator @metadata_caller() {
@@ -308,7 +308,7 @@ kgen.generator export @main() {
 
 // -----
 // COM: MOCO-2892 unbound parameter causing interpret crash fix.
-// expected-note @below {{struct not a writeable type, got #kgen.unbound}}
+// expected-note @below {{struct not a writeable type, got #kgen.unknown}}
 kgen.generator @fn(%arg0: !kgen.pointer<struct<(index) memoryOnly>> imm_mem, %arg1: index) -> index {
   %0 = kgen.struct.gep %arg0[0]: <struct<(index) memoryOnly>>
   %1 = pop.load %0: !kgen.pointer<index>
@@ -319,7 +319,7 @@ kgen.generator @fn(%arg0: !kgen.pointer<struct<(index) memoryOnly>> imm_mem, %ar
 // expected-error @below {{function instantiation failed}}
 kgen.generator export @main() -> index {
   // expected-note @below {{failed to compile-time evaluate function call}}
-  kgen.param.apply x = [(!kgen.pointer<struct<(index) memoryOnly>>, index) -> index: @fn](store_to_mem(?), 1)
+  kgen.param.apply x = [(!kgen.pointer<struct<(index) memoryOnly>>, index) -> index: @fn](store_to_mem(*?), 1)
   %0 = kgen.param.constant = <x>
   hlcf.return %0: index
 }
@@ -460,8 +460,8 @@ kgen.generator @"clash::b"() {
 
 // expected-note @below {{failed to interpret function @negative_alloc_size}}
 kgen.generator @negative_alloc_size() -> !kgen.pointer<index> {
-  %idx8 = index.constant 8
-  %idx_neg = index.constant -1
+  %idx8 = kgen.param.constant: scalar<index> = <8>
+  %idx_neg = kgen.param.constant: scalar<index> = <-1>
   // expected-note @below {{failed to interpret operation pop.aligned_alloc}}
   // expected-note @below {{alloc has negative size}}
   %0 = pop.aligned_alloc %idx8, %idx_neg : <index>
@@ -559,15 +559,44 @@ kgen.generator export @nary_identical_unknown_with_target() -> !kgen.scalar<bool
 // -----
 
 // Test that a constant shift-right amount outside the operand's bit width gets
-// a clear diagnostic from validateForElaborator instead of the generic
-// "could not simplify operator" note.
+// a clear diagnostic instead of the generic "could not simplify operator" note.
 //
-// `shl` with matching types folds to zero before reaching validateForElaborator,
+// `shl` with matching types folds to zero before reaching evaluateWithContext,
 // so it cannot produce this diagnostic and is not tested here.
 
 // expected-error @below {{function instantiation failed}}
 kgen.generator @shift_out_of_range_shr() {
   // expected-note @below {{shift amount 9 is outside the valid range 0..7 for scalar<ui8>}}
   %0 = kgen.param.constant: !kgen.scalar<ui8> = <shr(1, 9)>
+  hlcf.return
+}
+
+// -----
+
+// Test that the shift diagnostic uses the target's index bit width for
+// scalar<index> operands. With a 32-bit index target, shifting by 32 is out of
+// range.
+
+module attributes {M.target_info = #M.target<triple = "", arch = "", features = "", data_layout = "", simd_bit_width = 128, index_bit_width = 32>, kgen.env = #kgen.env<{}>} {
+// expected-error @below {{function instantiation failed}}
+kgen.generator @shift_out_of_range_shr_index_32bit() {
+  // expected-note @below {{shift amount 32 is outside the valid range 0..31 for scalar<index>}}
+  %0 = kgen.param.constant: !kgen.scalar<index> = <shr(1, 32)>
+  hlcf.return
+}
+}
+
+// -----
+
+// `get_source_name` on a symbol that names no generator reports an error.
+
+kgen.func @concrete() {
+  hlcf.return
+}
+
+// expected-error @below {{function instantiation failed}}
+kgen.generator @get_source_name_of_concrete_func() {
+  // expected-note @below {{'get_source_name' function argument does not name a function generator}}
+  %0 = kgen.param.constant: string = <#kgen.get_source_name<#kgen.gen<#kgen.func.symbol<@concrete>> : !kgen.generator<() -> ()>>>
   hlcf.return
 }

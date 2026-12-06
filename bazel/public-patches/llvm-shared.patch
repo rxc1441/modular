@@ -1,8 +1,8 @@
 diff --git a/llvm/include/llvm/ADT/APFloat.h b/llvm/include/llvm/ADT/APFloat.h
-index 6655720..7d6e27c 100644
+index 2d7eba0..5e9e221 100644
 --- a/llvm/include/llvm/ADT/APFloat.h
 +++ b/llvm/include/llvm/ADT/APFloat.h
-@@ -1641,7 +1641,7 @@ public:
+@@ -1674,7 +1674,7 @@ public:
    LLVM_ABI void print(raw_ostream &) const;
  
  #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
@@ -12,10 +12,10 @@ index 6655720..7d6e27c 100644
  
    /// If this value is normal and has an exact, normal, multiplicative inverse,
 diff --git a/llvm/include/llvm/ADT/SmallVector.h b/llvm/include/llvm/ADT/SmallVector.h
-index 9fb90e0b1ed4..d411f3ef59cb 100644
+index 7bf63c9..bbbc302 100644
 --- a/llvm/include/llvm/ADT/SmallVector.h
 +++ b/llvm/include/llvm/ADT/SmallVector.h
-@@ -1406,9 +1406,9 @@ template <typename Out, typename R> SmallVector<Out> to_vector_of(R &&Range) {
+@@ -1413,9 +1413,9 @@ template <typename Out, typename R> SmallVector<Out> to_vector_of(R &&Range) {
  }
  
  // Explicit instantiations
@@ -28,7 +28,7 @@ index 9fb90e0b1ed4..d411f3ef59cb 100644
  
  // Provide DenseMapInfo for SmallVector of a type which has info.
 diff --git a/llvm/include/llvm/Analysis/CGSCCPassManager.h b/llvm/include/llvm/Analysis/CGSCCPassManager.h
-index f2ce8158675a..6496f7ed6f62 100644
+index f2ce815..6496f7e 100644
 --- a/llvm/include/llvm/Analysis/CGSCCPassManager.h
 +++ b/llvm/include/llvm/Analysis/CGSCCPassManager.h
 @@ -132,8 +132,9 @@ PassManager<LazyCallGraph::SCC, CGSCCAnalysisManager, LazyCallGraph &,
@@ -67,7 +67,7 @@ index e1a11e2..f3e0cab 100644
    generator_type Generator;
  
 diff --git a/llvm/lib/Analysis/CGSCCPassManager.cpp b/llvm/lib/Analysis/CGSCCPassManager.cpp
-index fa2c5abc0718..49500f888aa8 100644
+index fa2c5ab..49500f8 100644
 --- a/llvm/lib/Analysis/CGSCCPassManager.cpp
 +++ b/llvm/lib/Analysis/CGSCCPassManager.cpp
 @@ -46,8 +46,9 @@ AnalysisKey ShouldNotRunFunctionPassesAnalysis::Key;
@@ -82,11 +82,24 @@ index fa2c5abc0718..49500f888aa8 100644
  template class LLVM_EXPORT_TEMPLATE
      InnerAnalysisManagerProxy<CGSCCAnalysisManager, Module>;
  template class LLVM_EXPORT_TEMPLATE OuterAnalysisManagerProxy<
+diff --git a/llvm/lib/CodeGen/GlobalISel/Combiner.cpp b/llvm/lib/CodeGen/GlobalISel/Combiner.cpp
+index 3b051aa..5e928d6 100644
+--- a/llvm/lib/CodeGen/GlobalISel/Combiner.cpp
++++ b/llvm/lib/CodeGen/GlobalISel/Combiner.cpp
+@@ -34,7 +34,7 @@ STATISTIC(NumThreeOrMoreIterations,
+           "Number of functions with three or more iterations");
+ 
+ namespace llvm {
+-cl::OptionCategory GICombinerOptionCategory(
++LLVM_ABI cl::OptionCategory GICombinerOptionCategory(
+     "GlobalISel Combiner",
+     "Control the rules which are enabled. These options all take a comma "
+     "separated list of rules to disable and may be specified by number "
 diff --git a/llvm/lib/MC/MCContext.cpp b/llvm/lib/MC/MCContext.cpp
-index a0031e18fec2..71c51b033e9a 100644
+index e49d106..e6caf09 100644
 --- a/llvm/lib/MC/MCContext.cpp
 +++ b/llvm/lib/MC/MCContext.cpp
-@@ -272,7 +272,8 @@ MCSymbol *MCContext::getOrCreateLSDASymbol(const Twine &FuncName) {
+@@ -271,7 +271,8 @@ MCSymbol *MCContext::getOrCreateLSDASymbol(const Twine &FuncName) {
                             FuncName);
  }
  
@@ -97,7 +110,7 @@ index a0031e18fec2..71c51b033e9a 100644
  }
  
 diff --git a/llvm/lib/Support/SmallVector.cpp b/llvm/lib/Support/SmallVector.cpp
-index dceea4fbc630..ccccf226404c 100644
+index dceea4f..ccccf22 100644
 --- a/llvm/lib/Support/SmallVector.cpp
 +++ b/llvm/lib/Support/SmallVector.cpp
 @@ -164,14 +164,14 @@ void SmallVectorBase<Size_T>::grow_pod(void *FirstEl, size_t MinSize,
@@ -118,7 +131,7 @@ index dceea4fbc630..ccccf226404c 100644
  // Assertions to ensure this #if stays in sync with SmallVectorSizeType.
  static_assert(sizeof(SmallVectorSizeType<char>) == sizeof(uint64_t),
 diff --git a/utils/bazel/llvm-project-overlay/clang/BUILD.bazel b/utils/bazel/llvm-project-overlay/clang/BUILD.bazel
-index 3bcf9319143a..f790fb3bcb97 100644
+index e08a914..87149cb 100644
 --- a/utils/bazel/llvm-project-overlay/clang/BUILD.bazel
 +++ b/utils/bazel/llvm-project-overlay/clang/BUILD.bazel
 @@ -6,7 +6,7 @@ load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
@@ -138,7 +151,7 @@ index 3bcf9319143a..f790fb3bcb97 100644
  load("//mlir:tblgen.bzl", "gentbl_cc_library", "gentbl_sharded_op_defs", "td_library")
  
  package(
-@@ -2320,6 +2321,20 @@ cc_library(
+@@ -2330,6 +2331,20 @@ cc_library(
      ],
  )
  
@@ -160,7 +173,7 @@ index 3bcf9319143a..f790fb3bcb97 100644
      name = "directory_watcher",
      srcs = glob([
 diff --git a/utils/bazel/llvm-project-overlay/lldb/BUILD.bazel b/utils/bazel/llvm-project-overlay/lldb/BUILD.bazel
-index b03c9984bfba..d1d0d830f708 100644
+index a67d22d..6eeca99 100644
 --- a/utils/bazel/llvm-project-overlay/lldb/BUILD.bazel
 +++ b/utils/bazel/llvm-project-overlay/lldb/BUILD.bazel
 @@ -12,6 +12,7 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_import", "cc_library", "objc_lib
@@ -171,7 +184,7 @@ index b03c9984bfba..d1d0d830f708 100644
  load("//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
  
  package(
-@@ -788,6 +789,14 @@ genrule(
+@@ -789,6 +790,14 @@ genrule(
  # cc_binary instead of cc_shared_library since the latter expects you to
  # re-export all transitive dependencies vs them being relinked into other
  # binaries.
@@ -186,7 +199,7 @@ index b03c9984bfba..d1d0d830f708 100644
  cc_binary(
      name = "lldb{}".format(PACKAGE_VERSION),
      additional_linker_inputs = select({
-@@ -799,6 +808,7 @@ cc_binary(
+@@ -800,6 +809,7 @@ cc_binary(
          ],
          "//conditions:default": [],
      }),
@@ -194,7 +207,7 @@ index b03c9984bfba..d1d0d830f708 100644
      linkopts = select({
          "@platforms//os:linux": [
              "-Wl,--export-dynamic-symbol-list=$(location :gen_exports_file_linux)",
-@@ -821,6 +831,13 @@ cc_binary(
+@@ -822,6 +832,13 @@ cc_binary(
  cc_import(
      name = "liblldb.wrapper",
      shared_library = "lldb{}".format(PACKAGE_VERSION),
@@ -208,7 +221,7 @@ index b03c9984bfba..d1d0d830f708 100644
  )
  
  gentbl_cc_library(
-@@ -846,6 +863,7 @@ cc_binary(
+@@ -847,6 +864,7 @@ cc_binary(
          "tools/driver/*.cpp",
          "tools/driver/*.h",
      ]),
@@ -216,7 +229,7 @@ index b03c9984bfba..d1d0d830f708 100644
      deps = [
          ":Headers",
          ":liblldb.wrapper",
-@@ -1102,6 +1120,7 @@ cc_binary(
+@@ -1103,6 +1121,7 @@ cc_binary(
      additional_linker_inputs = [
          ":lldb-dap-plist",
      ],
@@ -224,7 +237,7 @@ index b03c9984bfba..d1d0d830f708 100644
      includes = ["tools/lldb-dap"],
      linkopts = select({
          "@platforms//os:macos": [
-@@ -1140,6 +1159,7 @@ cc_binary(
+@@ -1141,6 +1160,7 @@ cc_binary(
      additional_linker_inputs = [
          ":lldb-mcp-plist",
      ],
@@ -233,7 +246,7 @@ index b03c9984bfba..d1d0d830f708 100644
      linkopts = select({
          "@platforms//os:macos": [
 diff --git a/utils/bazel/llvm-project-overlay/lldb/source/Plugins/plugin_config.bzl b/utils/bazel/llvm-project-overlay/lldb/source/Plugins/plugin_config.bzl
-index 10d58c41c926..c726666c4861 100644
+index f8dc57b..8549501 100644
 --- a/utils/bazel/llvm-project-overlay/lldb/source/Plugins/plugin_config.bzl
 +++ b/utils/bazel/llvm-project-overlay/lldb/source/Plugins/plugin_config.bzl
 @@ -5,8 +5,9 @@
@@ -247,7 +260,7 @@ index 10d58c41c926..c726666c4861 100644
      "ABIAArch64",
      "ABIARM",
      "ABILoongArch",
-@@ -114,6 +115,28 @@ DEFAULT_PLUGINS = [
+@@ -115,6 +116,28 @@ DEFAULT_PLUGINS = [
      "UnwindAssemblyX86",
  ]
  
@@ -277,7 +290,7 @@ index 10d58c41c926..c726666c4861 100644
  # including optional ones selected in BUILD.bazel. These are kept separate so
  # that reordering DEFAULT_PLUGINS cannot move them earlier.
 diff --git a/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel b/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
-index 20ec8dc..289592f 100644
+index 4f2f1d9..4da8219 100644
 --- a/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
 +++ b/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
 @@ -8,12 +8,14 @@ load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
@@ -315,7 +328,7 @@ index 20ec8dc..289592f 100644
  exports_files([
      "LICENSE.TXT",
      "cmake/modules/llvm-driver-template.cpp.in",
-@@ -950,6 +965,9 @@ cc_library(
+@@ -945,6 +960,9 @@ cc_library(
  cc_binary(
      name = "llvm",
      srcs = glob(["tools/llvm-driver/*.cpp"]),
@@ -325,7 +338,7 @@ index 20ec8dc..289592f 100644
      deps = [
          ":Support",
          ":llvm_driver_tools_def_lib",
-@@ -4621,6 +4639,139 @@ cc_library(
+@@ -4769,6 +4787,143 @@ cc_library(
      ],
  )
  
@@ -336,6 +349,7 @@ index 20ec8dc..289592f 100644
 +# transitively.
 +cc_shared_library(
 +    name = "LLVM",
++    additional_linker_inputs = ["@@//bazel/internal:libLLVM.map"],
 +    # Modular-specific and temporary: Support, TargetParser and their
 +    # dependencies live in a separate shared library that the runtime
 +    # libraries also link against, so a process loading both has one copy of
@@ -351,7 +365,10 @@ index 20ec8dc..289592f 100644
 +    tags = ["manual"],
 +    user_link_flags = select({
 +        # llvm/tools/llvm-shlib/CMakeLists.txt sets this if the linker supports it, matching here.
-+        "@platforms//os:linux": ["-Wl,-Bsymbolic-functions"],
++        "@platforms//os:linux": [
++            "-Wl,-Bsymbolic-functions",
++            "-Wl,--version-script,$(location @@//bazel/internal:libLLVM.map)",
++        ],
 +        "//conditions:default": [],
 +    }) + select({
 +        # //third-party:libxml2 links the system libxml2 with a linkopt alone,
@@ -382,7 +399,6 @@ index 20ec8dc..289592f 100644
 +        ":Coroutines",
 +        ":Coverage",
 +        ":DTLTO",
-+        ":DWARFCFIChecker",
 +        ":DWARFLinker",
 +        ":DWARFLinkerBase",
 +        ":DWARFLinkerParallel",
@@ -441,6 +457,7 @@ index 20ec8dc..289592f 100644
 +        ":Remarks",
 +        ":SandboxIR",
 +        ":Scalar",
++        ":SparcTargetParser",
 +        ":Symbolize",
 +        ":Target",
 +        ":Telemetry",
@@ -465,15 +482,15 @@ index 20ec8dc..289592f 100644
  cc_library(
      name = "pass_registry_def",
      copts = llvm_copts,
-@@ -5443,6 +5594,7 @@ cc_binary(
-     name = "llc",
-     srcs = ["tools/llc/llc.cpp"],
+@@ -5561,6 +5716,7 @@ cc_binary(
+         "tools/llc/*.h",
+     ]),
      copts = llvm_copts,
 +    dynamic_deps = llvm_dylib_deps(),
      stamp = 0,
      deps = [
-         ":Support",
-@@ -5566,6 +5718,7 @@ cc_binary(
+         ":AllTargetsAsmParsers",
+@@ -5721,6 +5877,7 @@ cc_binary(
          "tools/llvm-as/*.cpp",
      ]),
      copts = llvm_copts,
@@ -481,7 +498,7 @@ index 20ec8dc..289592f 100644
      stamp = 0,
      deps = [
          ":Analysis",
-@@ -5820,6 +5973,9 @@ cc_library(
+@@ -5975,6 +6132,9 @@ cc_library(
  
  llvm_driver_cc_binary(
      name = "llvm-debuginfod-find",
@@ -491,7 +508,7 @@ index 20ec8dc..289592f 100644
      stamp = 0,
      deps = [":llvm-debuginfod-find-lib"],
  )
-@@ -5830,6 +5986,7 @@ cc_binary(
+@@ -5985,6 +6145,7 @@ cc_binary(
          "tools/llvm-dis/*.cpp",
      ]),
      copts = llvm_copts,
@@ -499,7 +516,7 @@ index 20ec8dc..289592f 100644
      stamp = 0,
      deps = [
          ":Analysis",
-@@ -6546,6 +6703,9 @@ cc_library(
+@@ -6701,6 +6862,9 @@ cc_library(
  
  llvm_driver_cc_binary(
      name = "llvm-objdump",
@@ -509,7 +526,7 @@ index 20ec8dc..289592f 100644
      stamp = 0,
      deps = [":llvm-objdump-lib"],
  )
-@@ -6959,6 +7119,9 @@ cc_library(
+@@ -7114,6 +7278,9 @@ cc_library(
  
  llvm_driver_cc_binary(
      name = "llvm-symbolizer",
@@ -519,7 +536,7 @@ index 20ec8dc..289592f 100644
      stamp = 0,
      deps = [":llvm-symbolizer-lib"],
  )
-@@ -7039,6 +7202,7 @@ cc_library(
+@@ -7194,6 +7361,7 @@ cc_library(
  
  cc_binary(
      name = "opt",
@@ -528,10 +545,10 @@ index 20ec8dc..289592f 100644
      deps = [":opt-driver"],
  )
 diff --git a/utils/bazel/llvm-project-overlay/llvm/binary_alias.bzl b/utils/bazel/llvm-project-overlay/llvm/binary_alias.bzl
-index 0108742f345e..6bc0ea0e1c9b 100644
+index ffeb19c..89a8534 100644
 --- a/utils/bazel/llvm-project-overlay/llvm/binary_alias.bzl
 +++ b/utils/bazel/llvm-project-overlay/llvm/binary_alias.bzl
-@@ -17,8 +17,18 @@ def _binary_alias_impl(ctx):
+@@ -18,8 +18,17 @@ def _binary_alias_impl(ctx):
          is_executable = True,
      )
  
@@ -545,13 +562,13 @@ index 0108742f345e..6bc0ea0e1c9b 100644
 +    ]
 +
      return [DefaultInfo(
-         executable = ctx.outputs.executable,
-+        files = depset([ctx.outputs.executable] + shared_libraries),
+-        files = depset([out]),
++        files = depset([out] + shared_libraries),
+         executable = out,
          runfiles = ctx.attr.binary[DefaultInfo].default_runfiles,
      )]
- 
 diff --git a/utils/bazel/llvm-project-overlay/llvm/config.bzl b/utils/bazel/llvm-project-overlay/llvm/config.bzl
-index c6fe876f4b5e..03e7521a5dff 100644
+index c6fe876..03e7521 100644
 --- a/utils/bazel/llvm-project-overlay/llvm/config.bzl
 +++ b/utils/bazel/llvm-project-overlay/llvm/config.bzl
 @@ -28,6 +28,7 @@ def native_arch_defines(arch, triple):
@@ -571,7 +588,7 @@ index c6fe876f4b5e..03e7521a5dff 100644
      "LLVM_ENABLE_PLUGINS=0",
      "LLVM_ENABLE_THREADS=0",
 diff --git a/utils/bazel/llvm-project-overlay/llvm/driver.bzl b/utils/bazel/llvm-project-overlay/llvm/driver.bzl
-index 3cbff1b1de5c..e328d7486a4e 100644
+index 3cbff1b..e328d74 100644
 --- a/utils/bazel/llvm-project-overlay/llvm/driver.bzl
 +++ b/utils/bazel/llvm-project-overlay/llvm/driver.bzl
 @@ -7,6 +7,7 @@
@@ -608,7 +625,7 @@ index 3cbff1b1de5c..e328d7486a4e 100644
      )
 diff --git a/utils/bazel/llvm-project-overlay/llvm/dylib.bzl b/utils/bazel/llvm-project-overlay/llvm/dylib.bzl
 new file mode 100644
-index 000000000000..61dca15e8bc7
+index 0000000..61dca15
 --- /dev/null
 +++ b/utils/bazel/llvm-project-overlay/llvm/dylib.bzl
 @@ -0,0 +1,61 @@
@@ -674,7 +691,7 @@ index 000000000000..61dca15e8bc7
 +    provides = [CcInfo],
 +)
 diff --git a/utils/bazel/llvm-project-overlay/llvm/include/llvm/Config/llvm-config.h b/utils/bazel/llvm-project-overlay/llvm/include/llvm/Config/llvm-config.h
-index 55bc3a1f2e0e..ff484a16433e 100644
+index 55bc3a1..ff484a1 100644
 --- a/utils/bazel/llvm-project-overlay/llvm/include/llvm/Config/llvm-config.h
 +++ b/utils/bazel/llvm-project-overlay/llvm/include/llvm/Config/llvm-config.h
 @@ -117,7 +117,7 @@
@@ -687,51 +704,13 @@ index 55bc3a1f2e0e..ff484a16433e 100644
  /* Define if building LLVM with LLVM_FORCE_USE_OLD_TOOLCHAIN_LIBS */
  /* #undef LLVM_FORCE_USE_OLD_TOOLCHAIN ${LLVM_FORCE_USE_OLD_TOOLCHAIN} */
 diff --git a/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel b/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
-index 717411eac9fc..098a67837a40 100644
+index 504af15..4b4ec0c 100644
 --- a/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
 +++ b/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
-@@ -7,8 +7,10 @@
- 
- load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
- load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
-+load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
- load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
- load("@rules_python//python:defs.bzl", "py_binary")
-+load("//llvm:dylib.bzl", "llvm_dylib_deps")
- load("//llvm:targets.bzl", "llvm_targets")
- load(
-     ":build_defs.bzl",
-@@ -16,6 +18,7 @@ load(
-     "if_cuda_available",
-     "mlir_c_api_cc_library",
- )
-+load(":dylib.bzl", "MLIR_DYLIB_LIBS")
- load(":linalggen.bzl", "genlinalg")
- load(":tblgen.bzl", "gentbl_cc_library", "gentbl_sharded_op_defs", "gentbl_sharded_ops", "td_library")
- 
-@@ -5363,14 +5366,61 @@ cc_library(
+@@ -5378,14 +5378,42 @@ cc_library(
      ],
  )
  
-+# MLIR as a single shared library, like CMake's libMLIR (MLIR_LINK_MLIR_DYLIB),
-+# so a process that loads several shared libraries built on MLIR has one copy
-+# of its process-wide state. Linked against libLLVM under
-+# --@llvm-project//llvm:link_llvm_dylib. Only direct deps are whole-archived,
-+# so every library is listed in dylib.bzl rather than reached transitively.
-+cc_shared_library(
-+    name = "MLIR",
-+    dynamic_deps = llvm_dylib_deps(),
-+    exports_filter = ["//mlir:__subpackages__"],
-+    tags = ["manual"],
-+    # Like libLLVM: MLIR is built with default visibility, so without this
-+    # every call within the library goes through the PLT.
-+    user_link_flags = select({
-+        "@platforms//os:linux": ["-Wl,-Bsymbolic-functions"],
-+        "//conditions:default": [],
-+    }),
-+    deps = MLIR_DYLIB_LIBS,
-+)
-+
 +# Narrow pieces of :Support for code that must not link MLIR's process-wide
 +# state (the TypeID registry, StorageUniquer) just to use these. :Support lists
 +# their headers too, so its dependents are unaffected.
@@ -775,510 +754,11 @@ index 717411eac9fc..098a67837a40 100644
  )
  
  cc_library(
-diff --git a/utils/bazel/llvm-project-overlay/mlir/dylib.bzl b/utils/bazel/llvm-project-overlay/mlir/dylib.bzl
-new file mode 100644
-index 000000000000..bf3be222d71e
---- /dev/null
-+++ b/utils/bazel/llvm-project-overlay/mlir/dylib.bzl
-@@ -0,0 +1,493 @@
-+# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
-+# See https://llvm.org/LICENSE.txt for license information.
-+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-+
-+"""The libraries linked into libMLIR, the MLIR shared library.
-+
-+The TableGen libraries are left out, as in CMake's libMLIR: they register
-+global command line options such as -I in every process that loads them. So are
-+the C API's *Objects variants, which duplicate the plain targets for the Python
-+bindings.
-+"""
-+
-+MLIR_DYLIB_LIBS = [
-+    ":AMDGPUDialect",
-+    ":AMDGPUEnumsIncGen",
-+    ":AMDGPUIncGen",
-+    ":AMDGPUToROCDL",
-+    ":AMDGPUUtils",
-+    ":AffineAnalysis",
-+    ":AffineDialect",
-+    ":AffineMemoryOpInterfacesIncGen",
-+    ":AffineOpsIncGen",
-+    ":AffinePassIncGen",
-+    ":AffineToStandard",
-+    ":AffineTransforms",
-+    ":AffineUtils",
-+    ":AlignmentAttrInterface",
-+    ":AlignmentAttrInterfaceIncGen",
-+    ":AllocationOpInterface",
-+    ":AllocationOpInterfaceIncGen",
-+    ":Analysis",
-+    ":ArithAndMathToAPFloat",
-+    ":ArithAttrToLLVMConversion",
-+    ":ArithBaseIncGen",
-+    ":ArithCanonicalizationIncGen",
-+    ":ArithDialect",
-+    ":ArithOpsIncGen",
-+    ":ArithOpsInterfacesIncGen",
-+    ":ArithPassIncGen",
-+    ":ArithToAMDGPU",
-+    ":ArithToArmSME",
-+    ":ArithToEmitC",
-+    ":ArithToLLVM",
-+    ":ArithToSPIRV",
-+    ":ArithTransforms",
-+    ":ArithUtils",
-+    ":ArmNeon2dToIntr",
-+    ":ArmNeonDialect",
-+    ":ArmNeonIncGen",
-+    ":ArmNeonTransforms",
-+    ":ArmSMEDialect",
-+    ":ArmSMEEnums",
-+    ":ArmSMEIncGen",
-+    ":ArmSMEIntrinsicOpsIncGen",
-+    ":ArmSMEOpInterfaces",
-+    ":ArmSMEOpInterfacesIncGen",
-+    ":ArmSMEOpsIncGen",
-+    ":ArmSMEToLLVM",
-+    ":ArmSMEToSCF",
-+    ":ArmSMETransforms",
-+    ":ArmSMETransformsPassIncGen",
-+    ":ArmSVEDialect",
-+    ":ArmSVEIncGen",
-+    ":ArmSVEPassIncGen",
-+    ":ArmSVETransforms",
-+    ":AsmParser",
-+    ":AsmParserTokenKinds",
-+    ":AsyncDialect",
-+    ":AsyncOpsIncGen",
-+    ":AsyncPassIncGen",
-+    ":AsyncToLLVM",
-+    ":AsyncTransforms",
-+    ":AtomicInterfaces",
-+    ":AtomicInterfacesIncGen",
-+    ":BasicPtxBuilderIntGen",
-+    ":BufferDeallocationOpInterfaceIncGen",
-+    ":BufferViewFlowOpInterfaceIncGen",
-+    ":BufferizableOpInterfaceIncGen",
-+    ":BufferizationBaseIncGen",
-+    ":BufferizationDialect",
-+    ":BufferizationEnumsIncGen",
-+    ":BufferizationInterfaces",
-+    ":BufferizationOpsIncGen",
-+    ":BufferizationPassIncGen",
-+    ":BufferizationToMemRef",
-+    ":BufferizationTransforms",
-+    ":BufferizationTypeInterfacesIncGen",
-+    ":BuiltinAttributeInterfacesIncGen",
-+    ":BuiltinAttributesIncGen",
-+    ":BuiltinDialectBytecodeGen",
-+    ":BuiltinDialectIncGen",
-+    ":BuiltinLocationAttributesIncGen",
-+    ":BuiltinOpsIncGen",
-+    ":BuiltinToLLVMIRTranslation",
-+    ":BuiltinTypeInterfacesIncGen",
-+    ":BuiltinTypesIncGen",
-+    ":BytecodeDialectInterfaceIncGen",
-+    ":BytecodeOpInterface",
-+    ":BytecodeOpInterfaceIncGen",
-+    ":BytecodeReader",
-+    ":BytecodeWriter",
-+    ":CAPIIR",
-+    ":CAPIIRHeaders",
-+    ":CAPITransforms",
-+    ":CAPITransformsHeaders",
-+    ":CallOpInterfaces",
-+    ":CallOpInterfacesIncGen",
-+    ":CastInterfaces",
-+    ":CastInterfacesIncGen",
-+    ":CommonFolders",
-+    ":ComplexAttributesIncGen",
-+    ":ComplexBaseIncGen",
-+    ":ComplexCommon",
-+    ":ComplexDialect",
-+    ":ComplexOpsIncGen",
-+    ":ComplexToLLVM",
-+    ":ComplexToLibm",
-+    ":ComplexToROCDLLibraryCalls",
-+    ":ComplexToSPIRV",
-+    ":ComplexToStandard",
-+    ":ControlFlowDialect",
-+    ":ControlFlowInterfaces",
-+    ":ControlFlowInterfacesIncGen",
-+    ":ControlFlowOpsIncGen",
-+    ":ControlFlowToLLVM",
-+    ":ControlFlowToSCF",
-+    ":ControlFlowToSPIRV",
-+    ":ConversionPassIncGen",
-+    ":ConversionPasses",
-+    ":ConvertToEmitC",
-+    ":ConvertToEmitCInterface",
-+    ":ConvertToEmitCPatternInterfaceIncGen",
-+    ":ConvertToLLVM",
-+    ":ConvertToLLVMInterface",
-+    ":DLTIAttrsIncGen",
-+    ":DLTIBaseIncGen",
-+    ":DLTIDialect",
-+    ":DataLayoutInterfaces",
-+    ":DataLayoutInterfacesIncGen",
-+    ":Debug",
-+    ":DestinationStyleOpInterface",
-+    ":DestinationStyleOpInterfaceIncGen",
-+    ":Dialect",
-+    ":DialectFoldInterfaceIncGen",
-+    ":DialectUtils",
-+    ":DialectUtilsIncGen",
-+    ":EmitCAttributesIncGen",
-+    ":EmitCCommon",
-+    ":EmitCDialect",
-+    ":EmitCInterfacesIncGen",
-+    ":EmitCOpsIncGen",
-+    ":EmitCPassIncGen",
-+    ":EmitCTransforms",
-+    ":ExecutionEngineUtils",
-+    ":FuncDialect",
-+    ":FuncIncGen",
-+    ":FuncToEmitC",
-+    ":FuncToLLVM",
-+    ":FuncToSPIRV",
-+    ":FuncTransforms",
-+    ":FuncTransformsPassIncGen",
-+    ":FuncUtils",
-+    ":FunctionInterfaces",
-+    ":FunctionInterfacesIncGen",
-+    ":GPUBaseIncGen",
-+    ":GPUCommonTransforms",
-+    ":GPUCompilationAttrInterfacesIncGen",
-+    ":GPUDialect",
-+    ":GPUOpsIncGen",
-+    ":GPUPassIncGen",
-+    ":GPUToGPURuntimeTransforms",
-+    ":GPUToLLVMIRTranslation",
-+    ":GPUToLLVMSPVTransforms",
-+    ":GPUToNVVMTransforms",
-+    ":GPUToROCDLTGen",
-+    ":GPUToROCDLTransforms",
-+    ":GPUToSPIRV",
-+    ":GPUTransforms",
-+    ":GPUUtils",
-+    ":IR",
-+    ":IRDLAttributesIncGen",
-+    ":IRDLDialect",
-+    ":IRDLEnumsIncGen",
-+    ":IRDLIncGen",
-+    ":IRDLInterfacesIncGen",
-+    ":IRDLOpsIncGen",
-+    ":IRDLTypesIncGen",
-+    ":IndexDialect",
-+    ":IndexEnumsIncGen",
-+    ":IndexOpsIncGen",
-+    ":IndexToLLVM",
-+    ":IndexToSPIRV",
-+    ":IndexingMapOpInterface",
-+    ":IndexingMapOpInterfaceIncGen",
-+    ":InferIntDivisibilityOpInterface",
-+    ":InferIntDivisibilityOpInterfaceIncGen",
-+    ":InferIntRangeCommon",
-+    ":InferIntRangeInterface",
-+    ":InferIntRangeInterfaceIncGen",
-+    ":InferStridedMetadataInterface",
-+    ":InferStridedMetadataInterfaceIncGen",
-+    ":InferTypeOpInterface",
-+    ":InferTypeOpInterfaceIncGen",
-+    ":InliningUtils",
-+    ":LLVMAllOpsIncGen",
-+    ":LLVMCommonConversion",
-+    ":LLVMConversionIncGen",
-+    ":LLVMDialect",
-+    ":LLVMDialectBytecodeIncGen",
-+    ":LLVMDialectInterfaceIncGen",
-+    ":LLVMIRTransforms",
-+    ":LLVMIRTransformsDIExpressionLegalization",
-+    ":LLVMIRTransformsDIExpressionRewriter",
-+    ":LLVMIRTransformsLegalizeForExport",
-+    ":LLVMIntrinsicConversionIncGen",
-+    ":LLVMIntrinsicOpsIncGen",
-+    ":LLVMOpsIncGen",
-+    ":LLVMPassIncGen",
-+    ":LLVMToLLVMIRTranslation",
-+    ":LLVMTranslationDialectInterfaceIncGen",
-+    ":LLVMTypesIncGen",
-+    ":LinalgDialect",
-+    ":LinalgEnumsIncGen",
-+    ":LinalgInterfaces",
-+    ":LinalgInterfacesIncGen",
-+    ":LinalgNamedStructuredOpsYamlIncGen",
-+    ":LinalgOpsIncGen",
-+    ":LinalgPassIncGen",
-+    ":LinalgRelayoutOpsIncGen",
-+    ":LinalgStructuredOpsIncGen",
-+    ":LinalgToStandard",
-+    ":LinalgTransforms",
-+    ":LinalgUtils",
-+    ":LoopLikeInterface",
-+    ":LoopLikeInterfaceIncGen",
-+    ":MLIRShapeCanonicalizationIncGen",
-+    ":MLProgramAttributesIncGen",
-+    ":MLProgramDialect",
-+    ":MLProgramOpsIncGen",
-+    ":MLProgramTypesIncGen",
-+    ":MPIAttrsIncGen",
-+    ":MPIDialect",
-+    ":MPIIncGen",
-+    ":MPIOpsIncGen",
-+    ":MPITypesIncGen",
-+    ":MaskableOpInterface",
-+    ":MaskableOpInterfaceIncGen",
-+    ":MaskingOpInterface",
-+    ":MaskingOpInterfaceIncGen",
-+    ":MathBaseIncGen",
-+    ":MathDialect",
-+    ":MathOpsIncGen",
-+    ":MathPassIncGen",
-+    ":MathToEmitC",
-+    ":MathToFuncs",
-+    ":MathToLLVM",
-+    ":MathToLibm",
-+    ":MathToNVVM",
-+    ":MathToROCDL",
-+    ":MathToSPIRV",
-+    ":MathToXeVM",
-+    ":MathTransforms",
-+    ":MemOpInterfaces",
-+    ":MemOpInterfacesIncGen",
-+    ":MemRefBaseIncGen",
-+    ":MemRefDialect",
-+    ":MemRefOpsIncGen",
-+    ":MemRefPassIncGen",
-+    ":MemRefToEmitC",
-+    ":MemRefToLLVM",
-+    ":MemRefToSPIRV",
-+    ":MemRefTransforms",
-+    ":MemRefUtils",
-+    ":MemoryAccessOpInterfacesIncGen",
-+    ":MemorySlotInterfaces",
-+    ":MemorySlotInterfacesIncGen",
-+    ":MemorySlotUtils",
-+    ":MlirLspServerSupportLib",
-+    ":MlirOptLib",
-+    ":NVGPUDialect",
-+    ":NVGPUIncGen",
-+    ":NVGPUOpsIncGen",
-+    ":NVGPUToNVVM",
-+    ":NVGPUTypesIncGen",
-+    ":NVGPUUtils",
-+    ":NVVMConversionIncGen",
-+    ":NVVMDialect",
-+    ":NVVMOpSrcs__gentbl_cc_lib",
-+    ":NVVMOpsIncGen",
-+    ":NVVMRequiresSMTraitsIncGen",
-+    ":NVVMTarget",
-+    ":NVVMToLLVM",
-+    ":NVVMToLLVMIRTranslation",
-+    ":OpAsmInterfaceIncGen",
-+    ":OpenACCAnalysis",
-+    ":OpenACCAnalysisHeaders",
-+    ":OpenACCDialect",
-+    ":OpenACCMPOpsInterfacesIncGen",
-+    ":OpenACCOpsIncGen",
-+    ":OpenACCOpsInterfacesIncGen",
-+    ":OpenACCPassIncGen",
-+    ":OpenACCToLLVM",
-+    ":OpenACCToSCF",
-+    ":OpenACCTypeInterfacesIncGen",
-+    ":OpenACCTypesIncGen",
-+    ":OpenACCUtils",
-+    ":OpenMPDialect",
-+    ":OpenMPInterfacesIncGen",
-+    ":OpenMPOpsIncGen",
-+    ":OpenMPToLLVM",
-+    ":OpenMPTypeInterfacesIncGen",
-+    ":PDLDialect",
-+    ":PDLInterpDialect",
-+    ":PDLInterpOpsIncGen",
-+    ":PDLOpsIncGen",
-+    ":PDLToPDLInterp",
-+    ":PDLTypesIncGen",
-+    ":ParallelCombiningOpInterface",
-+    ":ParallelCombiningOpInterfaceIncGen",
-+    ":ParseUtilities",
-+    ":Parser",
-+    ":Pass",
-+    ":PluginsLib",
-+    ":PtrAttrsIncGen",
-+    ":PtrDialect",
-+    ":PtrDialectIncGen",
-+    ":PtrMemorySpaceInterfacesIncGen",
-+    ":PtrOpsEnumsGen",
-+    ":PtrOpsIncGen",
-+    ":QuantDialectBytecodeGen",
-+    ":QuantOps",
-+    ":QuantOpsIncGen",
-+    ":QuantStorageTypeInterfaceIncGen",
-+    ":ROCDLConversionIncGen",
-+    ":ROCDLDialect",
-+    ":ROCDLOpsIncGen",
-+    ":ROCDLTarget",
-+    ":ROCDLToLLVMIRTranslation",
-+    ":RaiseWasmToMLIR",
-+    ":ReconcileUnrealizedCasts",
-+    ":RegionKindInterfaceIncGen",
-+    ":RelayoutOpInterface",
-+    ":RelayoutOpInterfaceIncGen",
-+    ":RemarkStreamer",
-+    ":Rewrite",
-+    ":RuntimeVerifiableOpInterface",
-+    ":RuntimeVerifiableOpInterfaceIncGen",
-+    ":SCFDeviceMappingInterfacesIncGen",
-+    ":SCFDialect",
-+    ":SCFIncGen",
-+    ":SCFPassIncGen",
-+    ":SCFToAffine",
-+    ":SCFToControlFlow",
-+    ":SCFToEmitC",
-+    ":SCFToGPU",
-+    ":SCFToOpenMP",
-+    ":SCFToSPIRV",
-+    ":SCFTransforms",
-+    ":SCFUtils",
-+    ":SPIRVAttrUtilsGen",
-+    ":SPIRVAttributesIncGen",
-+    ":SPIRVAvailabilityIncGen",
-+    ":SPIRVBinaryUtils",
-+    ":SPIRVCanonicalizationIncGen",
-+    ":SPIRVCommonAttrToLLVMConversion",
-+    ":SPIRVCommonConversion",
-+    ":SPIRVConversion",
-+    ":SPIRVDialect",
-+    ":SPIRVImageInterfaces",
-+    ":SPIRVImageInterfacesIncGen",
-+    ":SPIRVOpsIncGen",
-+    ":SPIRVSerialization",
-+    ":SPIRVSerializationGen",
-+    ":SPIRVTarget",
-+    ":SPIRVToLLVM",
-+    ":SPIRVUtils",
-+    ":ShapeDialect",
-+    ":ShapeOpsIncGen",
-+    ":ShapeToStandard",
-+    ":ShapeToStandardGen",
-+    ":ShapedOpInterfaces",
-+    ":ShapedOpInterfacesIncGen",
-+    ":ShardDialect",
-+    ":ShardIncGen",
-+    ":ShardToMPIConversion",
-+    ":ShardTransforms",
-+    ":ShardTransformsPassIncGen",
-+    ":ShardingInterface",
-+    ":ShardingInterfaceIncGen",
-+    ":SideEffectInterfaces",
-+    ":SideEffectInterfacesIncGen",
-+    ":SparseTensorAttrDefsIncGen",
-+    ":SparseTensorDialect",
-+    ":SparseTensorEnums",
-+    ":SparseTensorInterfacesIncGen",
-+    ":SparseTensorOpsIncGen",
-+    ":SparseTensorTypesIncGen",
-+    ":SubsetOpInterface",
-+    ":SubsetOpInterfaceIncGen",
-+    ":Support",
-+    ":SupportFileUtilities",
-+    ":SupportLLVM",
-+    ":SymbolInterfacesIncGen",
-+    ":TargetLLVM",
-+    ":TensorDialect",
-+    ":TensorEncodingIncGen",
-+    ":TensorOpsIncGen",
-+    ":TensorPassIncGen",
-+    ":TensorTilingInterfaceImpl",
-+    ":TensorToLinalg",
-+    ":TensorToSPIRV",
-+    ":TensorTransforms",
-+    ":TensorUtils",
-+    ":TilingInterface",
-+    ":TilingInterfaceIncGen",
-+    ":ToLLVMIRTranslation",
-+    ":ToLLVMInterfaceIncGen",
-+    ":TosaDialect",
-+    ":TosaDialectBytecodeGen",
-+    ":TosaDialectIncGen",
-+    ":TosaEnumsIncGen",
-+    ":TosaInterfacesIncGen",
-+    ":TosaPassIncGen",
-+    ":TosaToArith",
-+    ":TosaToLinalg",
-+    ":TosaToMLProgram",
-+    ":TosaToSCF",
-+    ":TosaToSPIRVTosa",
-+    ":TosaToTensor",
-+    ":TransformDialectInterfaces",
-+    ":TransformDialectInterfacesIncGen",
-+    ":TransformDialectMatchInterfacesIncGen",
-+    ":TransformDialectUtils",
-+    ":TransformUtils",
-+    ":Transforms",
-+    ":TransformsDialectInterfaceIncGen",
-+    ":TransformsPassIncGen",
-+    ":TranslateLib",
-+    ":UBDialect",
-+    ":UBOpsIncGen",
-+    ":UBOpsInterfacesIncGen",
-+    ":UBToLLVM",
-+    ":UBToSPIRV",
-+    ":VCIXConversionIncGen",
-+    ":VCIXDialect",
-+    ":VCIXOpsIncGen",
-+    ":VCIXToLLVMIRTranslation",
-+    ":ValueBoundsOpInterface",
-+    ":ValueBoundsOpInterfaceIncGen",
-+    ":VectorAttributesIncGen",
-+    ":VectorDialect",
-+    ":VectorDialectIncGen",
-+    ":VectorEnumsIncGen",
-+    ":VectorInterfaces",
-+    ":VectorInterfacesIncGen",
-+    ":VectorOpsIncGen",
-+    ":VectorPassIncGen",
-+    ":VectorToAMX",
-+    ":VectorToArmSME",
-+    ":VectorToGPU",
-+    ":VectorToLLVM",
-+    ":VectorToSCF",
-+    ":VectorToSPIRV",
-+    ":VectorToXeGPU",
-+    ":VectorTransforms",
-+    ":VectorUtils",
-+    ":ViewLikeInterface",
-+    ":ViewLikeInterfaceIncGen",
-+    ":WasmSSADialect",
-+    ":WasmSSAIncGen",
-+    ":WasmSSAInterfacesIncGen",
-+    ":WasmSSAOpsIncGen",
-+    ":WasmSSATypesIncGen",
-+    ":X86Dialect",
-+    ":X86IncGen",
-+    ":X86InterfacesIncGen",
-+    ":X86Transforms",
-+    ":X86Utils",
-+    ":XeGPUAttrInterfaceIncGen",
-+    ":XeGPUDialect",
-+    ":XeGPUEnumsIncGen",
-+    ":XeGPUIncGen",
-+    ":XeGPUOpInterfaceIncGen",
-+    ":XeGPUToXeVM",
-+    ":XeGPUUtils",
-+    ":XeGPUuArch",
-+    ":XeVMDialect",
-+    ":XeVMOpsIncGen",
-+    ":XeVMTarget",
-+    ":XeVMToLLVM",
-+    ":XeVMToLLVMIRTranslation",
-+    ":config",
-+]
 diff --git a/utils/bazel/llvm-project-overlay/third-party/BUILD.bazel b/utils/bazel/llvm-project-overlay/third-party/BUILD.bazel
-index cec651d356e6..0ede95edbe03 100644
+index 323b1e7..a0a4b4b 100644
 --- a/utils/bazel/llvm-project-overlay/third-party/BUILD.bazel
 +++ b/utils/bazel/llvm-project-overlay/third-party/BUILD.bazel
-@@ -30,7 +30,6 @@ config_setting(
+@@ -29,7 +29,6 @@ config_setting(
      name = "llvm_libxml2_auto_macos",
      constraint_values = ["@platforms//os:macos"],
      flag_values = {":llvm_enable_libxml2": "auto"},

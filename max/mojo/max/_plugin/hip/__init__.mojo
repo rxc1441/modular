@@ -26,7 +26,10 @@ from max.gpu.sync.sync import (
 
 from .._shuffle import shuffle_words
 from .._trait import MaxPlugin, MaxPluginHooks
-from max._driver.max_license.hal._plugin.hip.hip_plugin import HipHalPluginHooks
+from max._driver.max_license.hal.extensions.hip import HIPHALExtensions
+from max._driver.max_license.hal.execution_config.gpu_execution_config import (
+    GPUExecutionConfiguration,
+)
 
 comptime _USE_EXPERIMENTAL_AMD_BLOCK_SYNC_LDS_WITHOUT_SYNC_VMEM = get_defined_bool[
     "USE_EXPERIMENTAL_AMD_BLOCK_SYNC_LDS_WITHOUT_SYNC_VMEM", False
@@ -39,9 +42,9 @@ def _barrier():
         llvm_intrinsic["llvm.amdgcn.s.waitcnt", NoneType](Int32(0xC07F))
         llvm_intrinsic["llvm.amdgcn.s.barrier", NoneType]()
     else:
-        fence[Ordering.RELEASE, scope="workgroup"]()
+        fence[Ordering.release, scope="workgroup"]()
         llvm_intrinsic["llvm.amdgcn.s.barrier", NoneType]()
-        fence[Ordering.ACQUIRE, scope="workgroup"]()
+        fence[Ordering.acquire, scope="workgroup"]()
 
 
 @inline(.always)
@@ -59,16 +62,20 @@ struct HipMaxPlugin(MaxPlugin):
     """Provides default MAX behavior for HIP targets."""
 
     comptime name: __mlir_type.`!kgen.string` = _get_kgen_string["hip"]()
-    comptime HookFor[target: CompilationTarget] = HipMaxPluginHooks[target]
+    comptime HookFor = HipMaxPluginHooks[_]
 
 
-struct HipMaxPluginHooks[target: CompilationTarget](MaxPluginHooks):
-    comptime _raw_mlir_target = Self.target._mlir_value
+struct HipMaxPluginHooks[hooks_target: CompilationTarget](MaxPluginHooks):
     # gfx9 (GCN and CDNA 2 through 4) runs wave64; gfx10 and later, RDNA and
     # CDNA 5, run wave32.
-    comptime warp_size = 64 if Self.target._arch().startswith("gfx9") else 32
+    comptime warp_size = 64 if Self.hooks_target._arch().startswith(
+        "gfx9"
+    ) else 32
 
-    comptime HalHooks = HipHalPluginHooks[Self.target]
+    comptime ExecutionConfigType = GPUExecutionConfiguration[
+        has_constant_memory=True
+    ]
+    comptime extensions = HIPHALExtensions
     comptime barrier_fn: OptionalReg[_BarrierPluginHookFnType] = _barrier
     comptime syncwarp_fn: OptionalReg[_SyncwarpPluginHookFnType] = _syncwarp
 

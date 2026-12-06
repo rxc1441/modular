@@ -22,12 +22,24 @@ modular_cc_test(
         "//Mojo:CompilerRT",
         "//MLRT:Driver/Compilation",
         "//Support:Globals",
-        "@llvm-project//mlir:MLIR",
+        "//bazel/internal:MLIR",
     ],
     deps = [
         ":test_kernels",
         "//Mojo:HostBackend",
         "//Mojo:MojoTooling",
+    ],
+)
+
+modular_cc_test(
+    name = "TransformUtilsTest",
+    srcs = glob(["transform-utils/*.cpp"]),
+    deps = [
+        # `:TransformUtils` uses the KGEN interfaces without linking them.
+        "//Mojo:KGENDialect",
+        "//Mojo:TransformUtils",
+        "@llvm-project//mlir:LLVMDialect",
+        "@llvm-project//mlir:Parser",
     ],
 )
 
@@ -42,6 +54,7 @@ modular_cc_test(
         "//Mojo:POPDialect",
         "//Mojo:ToolCommon",
         "//Mojo:Transforms",
+        "//Support:Threading",
         "@llvm-project//mlir:Parser",
     ],
 )

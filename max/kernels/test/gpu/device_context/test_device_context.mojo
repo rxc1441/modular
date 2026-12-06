@@ -43,6 +43,7 @@ def test_declared_arg_types(ctx: DeviceContext) raises:
         vec_func[ImmUntrackedOrigin, ImmUntrackedOrigin, MutUntrackedOrigin]
     ]()
     comptime arg_types = type_of(compiled).declared_arg_types
+    _ = compiled^
 
     # The list is always present and reports the kernel's arity.
     assert_equal(arg_types.length, 5)
@@ -210,7 +211,7 @@ def test_enqueue_unified(ctx: DeviceContext) raises:
 
     # Execute the kernel on the device.
     #  - notice the simple function call like invocation
-    ctx.enqueue_function(
+    ctx.enqueue_closure(
         vec_closure,
         grid_dim=(length // block_dim),
         block_dim=block_dim,

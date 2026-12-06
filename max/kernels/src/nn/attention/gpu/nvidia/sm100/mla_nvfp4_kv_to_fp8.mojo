@@ -134,9 +134,9 @@ def nvfp4_prefill_workspace[
     //,
     config: MLASparseConfig,
 ](
-    q: TileTensor[address_space=.GENERIC, ...],
+    q: TileTensor[address_space=.generic, ...],
     kv_cache: cache_t,
-    input_row_offsets: TileTensor[.uint32, address_space=.GENERIC, ...],
+    input_row_offsets: TileTensor[.uint32, address_space=.generic, ...],
     ctx: DeviceContext,
 ) raises -> NVFP4PrefillWorkspace:
     """Allocates conversion storage before capturing a helper invocation."""
@@ -318,13 +318,13 @@ def mla_prefill_sparse_nvfp4_via_fp8[
     q_depth: Int,
     causal: Bool = False,
 ](
-    output: TileTensor[mut=True, address_space=.GENERIC, ...],
-    q: TileTensor[address_space=.GENERIC, ...],
+    output: TileTensor[mut=True, address_space=.generic, ...],
+    q: TileTensor[address_space=.generic, ...],
     kv_cache: cache_t,
     indices: _I32Ptr,
     indices_stride: Int,
-    topk_lengths: TileTensor[.uint32, address_space=.GENERIC, ...],
-    input_row_offsets: TileTensor[.uint32, address_space=.GENERIC, ...],
+    topk_lengths: TileTensor[.uint32, address_space=.generic, ...],
+    input_row_offsets: TileTensor[.uint32, address_space=.generic, ...],
     attn_sink_ptr: SinkType,
     scale: Float32,
     ctx: DeviceContext,
@@ -373,7 +373,7 @@ def mla_prefill_sparse_nvfp4_via_fp8[
 
     var buffers: NVFP4PrefillWorkspaceView
     var owned_workspace = Optional[NVFP4PrefillWorkspace](None)
-    if case .Some(supplied) = workspace:
+    if case .some(supplied) = workspace:
         buffers = supplied
     else:
         var owned = NVFP4PrefillWorkspace(
@@ -402,24 +402,19 @@ def mla_prefill_sparse_nvfp4_via_fp8[
         True
     ]().as_unsafe_any_origin()
     ctx.enqueue_function[_convert_pages_kernel[cache_t]](
-        GridBlockAttributeLaunchConfig(
-            grid_dim=num_pages,
-            block_dim=block_threads,
-            attributes=pdl_launch_attributes(PDLLevel.ON),
-        ),
         kv_cache,
         row_offsets,
         fp8_bytes,
         page_slots,
         Int32(pages_per_seq),
-    )
-    var remap_threads = num_tokens * dense_stride // _REMAP_WIDTH
-    ctx.enqueue_function[_remap_kernel[page_size]](
-        GridBlockAttributeLaunchConfig(
-            grid_dim=ceildiv(remap_threads, block_threads),
+        execution_config=GridBlockAttributeLaunchConfig(
+            grid_dim=num_pages,
             block_dim=block_threads,
             attributes=pdl_launch_attributes(PDLLevel.ON),
         ),
+    )
+    var remap_threads = num_tokens * dense_stride // _REMAP_WIDTH
+    ctx.enqueue_function[_remap_kernel[page_size]](
         indices,
         dense_indices,
         page_slots,
@@ -428,6 +423,11 @@ def mla_prefill_sparse_nvfp4_via_fp8[
         Int32(dense_stride),
         Int32(num_tokens),
         Int32(num_blocks),
+        execution_config=GridBlockAttributeLaunchConfig(
+            grid_dim=ceildiv(remap_threads, block_threads),
+            block_dim=block_threads,
+            attributes=pdl_launch_attributes(PDLLevel.ON),
+        ),
     )
 
     # The FP8 kernel addresses rows through the indices alone, so the scratch

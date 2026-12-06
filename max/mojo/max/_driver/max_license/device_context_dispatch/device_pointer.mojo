@@ -10,11 +10,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
-"""Backend-dispatching wrapper for `DevicePointer`.
+"""`DevicePointer`: a host-side pointer into a `DeviceBuffer`.
 
-A `DevicePointer` borrows a `DeviceBuffer` and an offset into it. The wrapper
-holds the backend's pointer and forwards to it, so each backend keeps its own
-notion of buffer identity for comparisons.
+A `DevicePointer` borrows a `DeviceBuffer` and an offset into it. The pointer
+logic is shared by both backends; buffer identity comes from
+`DeviceBuffer._identity()`, and only the Metal buffer handle differs.
 """
 
 from std.builtin.device_passable import (
@@ -28,11 +28,7 @@ from std.sys.info import CompilationTarget
 from max._driver.max_license.device_context_dispatch.device_buffer import (
     DeviceBuffer,
 )
-from max._driver.max_license.device_context_hal.device_context_hal import (
-    HALDevicePointer,
-)
 from .device_context import use_legacy_backend
-from max.gpu.host._legacy.device_context import LegacyDevicePointer
 from max.gpu.host.info import default_accelerator
 
 
@@ -49,19 +45,33 @@ struct DevicePointer[
     TrivialRegisterPassable,
     Writable,
 ):
-    """A pointer into a device buffer.
+    """A host-side representation of a pointer to device memory that resides
+    within a `DeviceBuffer`.
+
+    A `DevicePointer` is a non-owning borrow of a `DeviceBuffer`; it must not
+    outlive the buffer it points into.
+
+    - Supports pointer arithmetic which may result in a new `DevicePointer`
+      instance referring to the same `DeviceBuffer` with a new offset.
+    - Supports equality comparison and ordering of `DevicePointer`s pointing
+      into the same `DeviceBuffer`.
+    - May support accessing device pointer address on supported hardware.
+    - Does not support load/store operations.
+
+    At the device function execution boundary a `DevicePointer` is transformed
+    into a `Pointer` on the device at the point of being handed over to
+    the device driver.
 
     Parameters:
-        mut: Whether the borrowed buffer is mutable.
-        dtype: The element type of the buffer.
-        origin: The origin of the borrowed buffer.
+        mut: Whether the borrow of the underlying `DeviceBuffer` is mutable
+            (inferred from `origin`).
+        dtype: Data dtype to be stored in the pointer.
+        origin: The origin of the borrowed `DeviceBuffer`.
     """
 
-    comptime _Legacy = LegacyDevicePointer[Self.dtype, Self.origin]
-    comptime _HAL = HALDevicePointer[Self.dtype, Self.origin]
-    comptime _Impl = Self._Legacy if use_legacy_backend() else Self._HAL
-
-    var _impl: Self._Impl
+    var _buffer: Pointer[DeviceBuffer[Self.dtype], Self.origin]
+    var _offset: Int
+    var _size: Int
 
     comptime PointeeType: AnyType = Scalar[Self.dtype]
     """The type this pointer points to."""
@@ -75,125 +85,116 @@ struct DevicePointer[
     # Life cycle methods
     # ===-------------------------------------------------------------------===#
 
-    @staticmethod
-    def _legacy_buffer(
-        ref[Self.origin] buffer: DeviceBuffer[Self.dtype],
-    ) -> ref[Self.origin] DeviceBuffer[Self.dtype]._Legacy:
-        return rebind[Pointer[DeviceBuffer[Self.dtype]._Legacy, Self.origin]](
-            Pointer(to=buffer._impl)
-        )[]
-
-    @staticmethod
-    def _hal_buffer(
-        ref[Self.origin] buffer: DeviceBuffer[Self.dtype],
-    ) -> ref[Self.origin] DeviceBuffer[Self.dtype]._HAL:
-        return rebind[Pointer[DeviceBuffer[Self.dtype]._HAL, Self.origin]](
-            Pointer(to=buffer._impl)
-        )[]
-
     def __init__(
         out self, ref[Self.origin] buffer: DeviceBuffer[Self.dtype]
     ) raises:
-        """Points at the start of `buffer`.
+        """Constructs a `DevicePointer` referencing the start of `buffer`.
 
         Args:
-            buffer: The buffer to point into.
+            buffer: The `DeviceBuffer` this pointer references. Must outlive
+                the resulting `DevicePointer`.
 
         Raises:
-            If `buffer` is empty.
+            If `buffer` has size 0.
         """
-        comptime if use_legacy_backend():
-            self._impl = rebind_var[Self._Impl](
-                Self._Legacy(Self._legacy_buffer(buffer))
-            )
-        else:
-            self._impl = rebind_var[Self._Impl](
-                Self._HAL(Self._hal_buffer(buffer))
-            )
+        var size = len(buffer)
+        if size == 0:
+            raise Error("DevicePointer: size of DeviceBuffer must not be 0")
+        self._buffer = Pointer(to=buffer)
+        self._offset = 0
+        self._size = size
 
     def __init__(
         out self,
         ref[Self.origin] buffer: DeviceBuffer[Self.dtype],
         offset: Int,
     ) raises:
-        """Points at `offset` elements into `buffer`.
+        """Constructs a `DevicePointer` into `buffer` at `offset`.
 
         Args:
-            buffer: The buffer to point into.
-            offset: The element offset into the buffer.
+            buffer: The `DeviceBuffer` this pointer references. Must outlive
+                the resulting `DevicePointer`.
+            offset: Element offset from the start of `buffer`.
 
         Raises:
-            If `buffer` is empty or `offset` is out of range.
+            If `buffer` has size 0, or if `offset` is outside the half-open
+            range `[0, len(buffer))`.
         """
-        comptime if use_legacy_backend():
-            self._impl = rebind_var[Self._Impl](
-                Self._Legacy(Self._legacy_buffer(buffer), offset)
+        var size = len(buffer)
+        if size == 0:
+            raise Error("DevicePointer: invalid DeviceBuffer of size '0'")
+        if offset < 0 or offset >= size:
+            raise Error(
+                t"DevicePointer: invalid offset '{offset}' for DeviceBuffer of"
+                t" size '{size}'"
             )
-        else:
-            self._impl = rebind_var[Self._Impl](
-                Self._HAL(Self._hal_buffer(buffer), offset)
-            )
-
-    @doc_hidden
-    def __init__(out self, *, var _impl: Self._Impl):
-        """Wraps an already-constructed backend pointer.
-
-        Args:
-            _impl: The backend pointer to wrap.
-        """
-        self._impl = _impl
+        self._buffer = Pointer(to=buffer)
+        self._offset = offset
+        self._size = size
 
     # ===-------------------------------------------------------------------===#
     # Accessors
     # ===-------------------------------------------------------------------===#
 
     def buffer(self) -> ref[Self.origin] DeviceBuffer[Self.dtype]:
-        """Returns the buffer this pointer points into.
+        """Returns a reference to the `DeviceBuffer` this pointer references.
+
+        The reference is non-owning; the underlying `DeviceBuffer` must
+        outlive `self`.
 
         Returns:
-            A reference to the buffer.
+            A reference to the referenced `DeviceBuffer`.
         """
-        comptime if use_legacy_backend():
-            return rebind[Pointer[DeviceBuffer[Self.dtype], Self.origin]](
-                Pointer(to=rebind[Self._Legacy](self._impl).buffer())
-            )[]
-        else:
-            return rebind[Pointer[DeviceBuffer[Self.dtype], Self.origin]](
-                Pointer(to=rebind[Self._HAL](self._impl).buffer())
-            )[]
+        return self._buffer[]
 
     def offset(self) -> Int:
-        """Returns the element offset into the buffer.
+        """Returns the element offset from the start of the owning buffer.
 
         Returns:
-            The offset.
+            The element offset.
         """
-        comptime if use_legacy_backend():
-            return rebind[Self._Legacy](self._impl).offset()
-        else:
-            return rebind[Self._HAL](self._impl).offset()
+        return self._offset
 
     @doc_hidden
     def unsafe_ptr(
         ref self,
     ) -> Pointer[Scalar[Self.dtype], MutAnyOrigin]:
-        """Returns the raw device address this pointer refers to.
+        """Returns the raw device pointer, if supported by the target.
+
+        On targets that expose raw device pointers (for example CUDA and HIP),
+        this returns the underlying address adjusted by the current offset.
+        On targets that do not (for example Metal), this raises an error.
 
         Returns:
-            A raw pointer to the element.
+            The raw device pointer.
         """
-        comptime if use_legacy_backend():
-            return rebind[Self._Legacy](self._impl).unsafe_ptr()
-        else:
-            return rebind[Self._HAL](self._impl).unsafe_ptr()
+        # TODO: GEX-3693: Assert/raise when target doesn't support raw device
+        # pointer access
+        # `DeviceBuffer.unsafe_ptr()` ties its mutability to the borrow of the
+        # buffer; force mutable to preserve this helper's `MutAnyOrigin`
+        # contract.
+        return (
+            self._buffer[]
+            .unsafe_ptr()
+            .unsafe_offset(self._offset)
+            .unsafe_mut_cast[True]()
+            .as_unsafe_any_origin()
+        )
 
     def _buffer_handle(
         ref self,
     ) -> Optional[OpaquePointer[MutUntrackedOrigin]]:
-        comptime if use_legacy_backend():
-            return rebind[Self._Legacy](self._impl)._buffer_handle()
-        else:
-            return rebind[Self._HAL](self._impl)._buffer_handle()
+        # Metal's argument encoder binds each buffer by its C++ handle. HAL
+        # buffers have none.
+        comptime guard not use_legacy_backend() else:
+            return Optional(
+                self._buffer[]
+                ._legacy_buffer()
+                ._handle.value()
+                .unsafe_bitcast[NoneType]()
+            )
+
+        return None
 
     # ===-------------------------------------------------------------------===#
     # Origin and mutability casts
@@ -258,93 +259,82 @@ struct DevicePointer[
     # ===-------------------------------------------------------------------===#
 
     def __add__(self, n: Int) raises -> Self:
-        """Returns this pointer advanced by `n` elements.
+        """Returns a new `DevicePointer` offset forward by `n` elements.
 
         Args:
-            n: The number of elements to advance by.
+            n: Number of elements to offset by.
 
         Returns:
-            The advanced pointer.
+            A new `DevicePointer` referencing the same `DeviceBuffer` at the
+            new offset.
 
         Raises:
-            If the result is outside the buffer.
+            If the resulting offset is outside the bounds of the owning
+            `DeviceBuffer`.
         """
-        comptime if use_legacy_backend():
-            return Self(
-                _impl=rebind_var[Self._Impl](
-                    rebind[Self._Legacy](self._impl) + n
-                )
-            )
-        else:
-            return Self(
-                _impl=rebind_var[Self._Impl](rebind[Self._HAL](self._impl) + n)
-            )
+        var result = self
+        result += n
+        return result
 
     def __sub__(self, n: Int) raises -> Self:
-        """Returns this pointer moved back by `n` elements.
+        """Returns a new `DevicePointer` offset backward by `n` elements.
 
         Args:
-            n: The number of elements to move back by.
+            n: Number of elements to offset by.
 
         Returns:
-            The moved pointer.
+            A new `DevicePointer` referencing the same `DeviceBuffer` at the
+            new offset.
 
         Raises:
-            If the result is outside the buffer.
+            If the resulting offset is outside the bounds of the owning
+            `DeviceBuffer`.
         """
-        comptime if use_legacy_backend():
-            return Self(
-                _impl=rebind_var[Self._Impl](
-                    rebind[Self._Legacy](self._impl) - n
-                )
-            )
-        else:
-            return Self(
-                _impl=rebind_var[Self._Impl](rebind[Self._HAL](self._impl) - n)
-            )
+        var result = self
+        result -= n
+        return result
 
     def __iadd__(mut self, n: Int) raises:
-        """Advances this pointer by `n` elements.
+        """Offsets this `DevicePointer` forward by `n` elements in place.
 
         Args:
-            n: The number of elements to advance by.
+            n: Number of elements to offset by.
 
         Raises:
-            If the result is outside the buffer.
+            If the resulting offset is outside the bounds of the owning
+            `DeviceBuffer`.
         """
-        comptime if use_legacy_backend():
-            var impl = rebind[Self._Legacy](self._impl)
-            impl.__iadd__(n)
-            self._impl = rebind_var[Self._Impl](impl)
-        else:
-            var impl = rebind[Self._HAL](self._impl)
-            impl.__iadd__(n)
-            self._impl = rebind_var[Self._Impl](impl)
+        var offset = self._offset + n
+        if offset < 0 or offset >= self._size:
+            raise Error(
+                t"DevicePointer: addition of '{n}' results in invalid offset of"
+                t" '{offset}' for DeviceBuffer of size {self._size}"
+            )
+        self._offset = offset
 
     def __isub__(mut self, n: Int) raises:
-        """Moves this pointer back by `n` elements.
+        """Offsets this `DevicePointer` backward by `n` elements in place.
 
         Args:
-            n: The number of elements to move back by.
+            n: Number of elements to offset by.
 
         Raises:
-            If the result is outside the buffer.
+            If the resulting offset is outside the bounds of the owning
+            `DeviceBuffer`.
         """
-        comptime if use_legacy_backend():
-            var impl = rebind[Self._Legacy](self._impl)
-            impl.__isub__(n)
-            self._impl = rebind_var[Self._Impl](impl)
-        else:
-            var impl = rebind[Self._HAL](self._impl)
-            impl.__isub__(n)
-            self._impl = rebind_var[Self._Impl](impl)
+        var offset = self._offset - n
+        if offset < 0 or offset >= self._size:
+            raise Error(
+                t"DevicePointer: subtraction of '{n}' results in invalid offset"
+                t" of '{offset}' for DeviceBuffer of size {self._size}"
+            )
+        self._offset = offset
 
     # ===-------------------------------------------------------------------===#
     # Comparison
     # ===-------------------------------------------------------------------===#
 
-    @__unsafe_nested_origins_read_only
-    def __eq__(self, other: Self) -> Bool:
+    def __eq__(self, other: Self) -> Bool __accesses(imm Self.origin):
         """Returns whether both pointers refer to the same element.
 
         Args:
@@ -353,17 +343,14 @@ struct DevicePointer[
         Returns:
             Whether the pointers are equal.
         """
-        comptime if use_legacy_backend():
-            var lhs = rebind[Self._Legacy](self._impl)
-            var rhs = rebind[Self._Legacy](other._impl)
-            return lhs == rhs
-        else:
-            var lhs = rebind[Self._HAL](self._impl)
-            var rhs = rebind[Self._HAL](other._impl)
-            return lhs == rhs
+        return (
+            self._buffer[]._identity() == other._buffer[]._identity()
+            and self._offset == other._offset
+        )
 
-    @__unsafe_nested_origins_read_only
-    def __eq__(self, other: DevicePointer[Self.dtype, _]) -> Bool:
+    def __eq__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether both pointers refer to the same element.
 
         Args:
@@ -372,17 +359,12 @@ struct DevicePointer[
         Returns:
             Whether the pointers are equal.
         """
-        comptime if use_legacy_backend():
-            var lhs = rebind[Self._Legacy](self._impl)
-            var rhs = rebind[type_of(other)._Legacy](other._impl)
-            return lhs == rhs
-        else:
-            var lhs = rebind[Self._HAL](self._impl)
-            var rhs = rebind[type_of(other)._HAL](other._impl)
-            return lhs == rhs
+        return (
+            self._buffer[]._identity() == other._buffer[]._identity()
+            and self._offset == other._offset
+        )
 
-    @__unsafe_nested_origins_read_only
-    def __ne__(self, other: Self) -> Bool:
+    def __ne__(self, other: Self) -> Bool __accesses(imm Self.origin):
         """Returns whether the pointers refer to different elements.
 
         Args:
@@ -393,8 +375,9 @@ struct DevicePointer[
         """
         return not (self == other)
 
-    @__unsafe_nested_origins_read_only
-    def __ne__(self, other: DevicePointer[Self.dtype, _]) -> Bool:
+    def __ne__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether the pointers refer to different elements.
 
         Args:
@@ -405,8 +388,9 @@ struct DevicePointer[
         """
         return not (self == other)
 
-    @__unsafe_nested_origins_read_only
-    def __lt__(self, other: DevicePointer[Self.dtype, _]) raises -> Bool:
+    def __lt__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) raises -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether this pointer is before `other` in the same buffer.
 
         Args:
@@ -418,17 +402,16 @@ struct DevicePointer[
         Raises:
             If the pointers are into different buffers.
         """
-        comptime if use_legacy_backend():
-            var lhs = rebind[Self._Legacy](self._impl)
-            var rhs = rebind[type_of(other)._Legacy](other._impl)
-            return lhs < rhs
-        else:
-            var lhs = rebind[Self._HAL](self._impl)
-            var rhs = rebind[type_of(other)._HAL](other._impl)
-            return lhs < rhs
+        if self._buffer[]._identity() != other._buffer[]._identity():
+            raise Error(
+                "DevicePointer: less than comparison not supported when the"
+                " underlying DeviceBuffer does not match"
+            )
+        return self._offset < other._offset
 
-    @__unsafe_nested_origins_read_only
-    def __le__(self, other: DevicePointer[Self.dtype, _]) raises -> Bool:
+    def __le__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) raises -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether this pointer is at or before `other`.
 
         Args:
@@ -440,17 +423,16 @@ struct DevicePointer[
         Raises:
             If the pointers are into different buffers.
         """
-        comptime if use_legacy_backend():
-            var lhs = rebind[Self._Legacy](self._impl)
-            var rhs = rebind[type_of(other)._Legacy](other._impl)
-            return lhs <= rhs
-        else:
-            var lhs = rebind[Self._HAL](self._impl)
-            var rhs = rebind[type_of(other)._HAL](other._impl)
-            return lhs <= rhs
+        if self._buffer[]._identity() != other._buffer[]._identity():
+            raise Error(
+                "DevicePointer: less than or equal comparison not supported"
+                " when the underlying DeviceBuffer does not match"
+            )
+        return self._offset <= other._offset
 
-    @__unsafe_nested_origins_read_only
-    def __gt__(self, other: DevicePointer[Self.dtype, _]) raises -> Bool:
+    def __gt__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) raises -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether this pointer is after `other` in the same buffer.
 
         Args:
@@ -462,17 +444,16 @@ struct DevicePointer[
         Raises:
             If the pointers are into different buffers.
         """
-        comptime if use_legacy_backend():
-            var lhs = rebind[Self._Legacy](self._impl)
-            var rhs = rebind[type_of(other)._Legacy](other._impl)
-            return lhs > rhs
-        else:
-            var lhs = rebind[Self._HAL](self._impl)
-            var rhs = rebind[type_of(other)._HAL](other._impl)
-            return lhs > rhs
+        if self._buffer[]._identity() != other._buffer[]._identity():
+            raise Error(
+                "DevicePointer: greater than comparison not supported when the"
+                " underlying DeviceBuffer does not match"
+            )
+        return self._offset > other._offset
 
-    @__unsafe_nested_origins_read_only
-    def __ge__(self, other: DevicePointer[Self.dtype, _]) raises -> Bool:
+    def __ge__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) raises -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether this pointer is at or after `other`.
 
         Args:
@@ -484,14 +465,12 @@ struct DevicePointer[
         Raises:
             If the pointers are into different buffers.
         """
-        comptime if use_legacy_backend():
-            var lhs = rebind[Self._Legacy](self._impl)
-            var rhs = rebind[type_of(other)._Legacy](other._impl)
-            return lhs >= rhs
-        else:
-            var lhs = rebind[Self._HAL](self._impl)
-            var rhs = rebind[type_of(other)._HAL](other._impl)
-            return lhs >= rhs
+        if self._buffer[]._identity() != other._buffer[]._identity():
+            raise Error(
+                "DevicePointer: greater than or equal comparison not supported"
+                " when the underlying DeviceBuffer does not match"
+            )
+        return self._offset >= other._offset
 
     # ===-------------------------------------------------------------------===#
     # Writable and DevicePassable
@@ -503,10 +482,11 @@ struct DevicePointer[
         Args:
             writer: The writer to write to.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).write_to(writer)
-        else:
-            rebind[Self._HAL](self._impl).write_to(writer)
+        writer.write(
+            t"DevicePointer[{Self.dtype}]("
+            t"buffer=DeviceBuffer(size={len(self._buffer[])}), "
+            t"offset={self._offset})"
+        )
 
     def _to_device_type(
         self, mut encoder: Some[DeviceTypeEncoder], target: MutOpaquePointer[_]

@@ -135,9 +135,6 @@ M_driver_status_t M_driver_queue::drainPriorWork() {
 M_driver_status_t M_driver_queue::copyToDevice(M_driver_memory_t dst,
                                                uint64_t dstOffset,
                                                const void *src, uint64_t size) {
-  // TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueCopyToDevice",
-  //                      TRACY_COLOR_PURPLE);
-
   if (src == nullptr)
     return context->device->driver->status.create("Source pointer is null");
   if (size == 0)
@@ -185,8 +182,6 @@ M_driver_status_t M_driver_queue::copyFromDevice(void *dst,
                                                  M_driver_memory_t src,
                                                  uint64_t srcOffset,
                                                  uint64_t size) {
-  // TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueCopyFromDevice",
-  //                      TRACY_COLOR_PURPLE);
   if (dst == nullptr)
     return context->device->driver->status.create(
         "Destination pointer cannot be null");
@@ -456,9 +451,6 @@ M_driver_status_t
 M_driver_queue::execute(M_driver_function_t function,
                         M_driver_queue_execute_config_t *config, void **args,
                         uint64_t *argSizes, uint32_t numArgs) {
-  // TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueFunctionExecDirect",
-  //                      TRACY_COLOR_PURPLE);
-
   if (config->mode != M_DRIVER_QUEUE_EXECUTE_MODE_GPU)
     return M_DRIVER_STATUS_EXECUTE_MODE_NOT_SUPPORTED;
 
@@ -694,7 +686,7 @@ M_driver_status_t
 M_driver_queue::waitFlag(M_driver_flag_t flag, uint64_t value,
                          M_driver_flag_condition_t condition) {
   if (condition != M_DRIVER_FLAG_CONDITION_GEQ)
-    return M_DRIVER_STATUS_UNIMPLEMENTED;
+    return M_DRIVER_STATUS_UNSUPPORTED;
   NS::SharedPtr<MTL::SharedEvent> event = flag->currentEvent();
   // An event's value only rises, so a satisfied wait can never gate again.
   if (event->signaledValue() >= value)
@@ -842,7 +834,8 @@ M_driver_queue_wait_flag(M_driver_queue_t queue, M_driver_flag_t flag,
                          uint64_t value, M_driver_flag_condition_t condition) {
   if (queue == nullptr)
     return M_DRIVER_STATUS_BAD_QUEUE;
-  if (flag == nullptr)
+  // A condition is exactly one bit; 0 or several bits name none.
+  if (flag == nullptr || condition == 0 || (condition & (condition - 1)) != 0)
     return M_DRIVER_STATUS_INVALID_ARG;
   return queue->waitFlag(flag, value, condition);
 }
@@ -877,11 +870,4 @@ M_driver_status_t M_driver_queue_is_stream(M_driver_queue_t queue,
     return M_DRIVER_STATUS_INVALID_ARG;
   *is_stream = false;
   return M_DRIVER_STATUS_SUCCESS;
-}
-
-M_driver_status_t
-M_driver_queue_launch_host_func([[maybe_unused]] M_driver_queue_t queue,
-                                [[maybe_unused]] void (*fn)(void *),
-                                [[maybe_unused]] void *user_data) {
-  return M_DRIVER_STATUS_UNIMPLEMENTED;
 }

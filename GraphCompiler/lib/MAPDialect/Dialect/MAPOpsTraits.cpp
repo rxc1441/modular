@@ -42,16 +42,8 @@ using namespace M::MAP;
 using M::MOGG::parseKernelParamsBody;
 using M::MOGG::printKernelParamsBody;
 
-Value IterOpaqueOp::getOpaqueResult() {
-  for (Value result : getResults())
-    if (isa<MO::OpaqueType>(result.getType()))
-      return result;
-  return {};
-}
-
 unsigned IterOpaqueOp::getNumNonChainResults() {
-  return getNumResults() - (getOutputChain() ? 1 : 0) -
-         (getOpaqueResult() ? 1 : 0);
+  return getNumResults() - (getOutputChain() ? 1 : 0);
 }
 
 Block::BlockArgListType IterOpaqueOp::getOutputBlockArgs() {
@@ -179,15 +171,17 @@ Block::BlockArgListType IterElementwiseOp::getOutputBlockArgs() {
   return getBody().front().getArguments().slice(getInputs().size(), numOutputs);
 }
 
-bool MAP::computesIndex(Operation *op) {
-  auto isIndex = [](Type type) { return isa<IndexType>(type); };
+// Whether `op` produces an index or hands one to its regions: index
+// computation the width inference can't follow.
+bool M::MAP::computesIndex(Operation *op) {
+  auto isIndex = [](Type type) { return isa<MAP::IndexType>(type); };
   return llvm::any_of(op->getResultTypes(), isIndex) ||
          llvm::any_of(op->getRegions(), [&](Region &region) {
            return llvm::any_of(region.getArgumentTypes(), isIndex);
          });
 }
 
-TypedAttr MAP::getMaxSimdWidth(Region &region) {
+TypedAttr MaxSimdWidthInterface::ofRegion(Region &region) {
   MLIRContext *ctx = region.getContext();
   SmallVector<TypedAttr> widths;
   for (Operation &op : region.getOps()) {
@@ -200,7 +194,7 @@ TypedAttr MAP::getMaxSimdWidth(Region &region) {
     if (computesIndex(&op))
       return MOSH::ShapeAttr::getDim(ctx, 1);
     for (Region &nested : op.getRegions())
-      widths.push_back(getMaxSimdWidth(nested));
+      widths.push_back(ofRegion(nested));
   }
   return GCDAttr::getSimplified(ctx, widths);
 }
@@ -329,6 +323,49 @@ SmallVector<MOSH::ShapeAttr> SliceSelectOp::getDynamicShapes() {
   return {sig.getIn(), sig.getOut()};
 }
 
+SmallVector<MOSH::ShapeAttr> ConcatSelectOp::getDynamicShapes() {
+  // Every input's extent, the last's included: the kernel launch checks that
+  // each is a multiple of the vector width before it runs vectors that may
+  // not cross from one input into the next.
+  ArrayRef<MOSH::ShapeAttr> ins = getSpec().getInputShapes();
+  int64_t axis = getSpec().getAxis();
+  if (llvm::all_of(ins, [&](MOSH::ShapeAttr in) {
+        return !ShapedType::isDynamic(in.getIntDims()[axis]);
+      }))
+    return {};
+  return SmallVector<MOSH::ShapeAttr>(ins);
+}
+
+// The width must divide every input's extent along the innermost axis, since a
+// vector starts in the input holding its first element and must end where that
+// input does. Along an outer axis a vector stays in one input, so the extents
+// set no limit. A region reads this index shifted by an input boundary, a
+// multiple of any valid width, so the region's own limit holds as it is.
+//
+//   ins [4, 6],  [4, 10], axis 1  ->  2                    gcd(6, 10)
+//   ins [4, 8],  [4, 16], axis 1  ->  8                    gcd(8, 16)
+//   ins [M, N0], [M, N1], axis 1  ->  #map.gcd<[N0, N1]>   known at run time
+//   ins [2, 8],  [3, 8],  axis 0  ->  no limit from the extents
+TypedAttr ConcatSelectOp::getMaxSimdWidth() {
+  MLIRContext *ctx = getContext();
+  ConcatSpecAttr spec = getSpec();
+  int64_t axis = spec.getAxis();
+  SmallVector<TypedAttr> widths;
+  if (axis == static_cast<int64_t>(spec.getResultShape().getRank()) - 1) {
+    for (MOSH::ShapeAttr in : spec.getInputShapes()) {
+      TypedAttr extent = in.getValues()[axis];
+      // An expression of parameters can't be passed to the kernel as a
+      // width; width 1 is always valid.
+      if (!GCDAttr::isSimdWidth(extent))
+        return MOSH::ShapeAttr::getDim(ctx, 1);
+      widths.push_back(extent);
+    }
+  }
+  for (Region &region : getInputs())
+    widths.push_back(MaxSimdWidthInterface::ofRegion(region));
+  return GCDAttr::getSimplified(ctx, widths);
+}
+
 Value BroadcastIndexOp::createStridedView(OpBuilder &builder, Value tensor,
                                           const IRMapping &) {
   auto inputTy = M::MO::castFromTensorLike(tensor.getType());
@@ -341,6 +378,20 @@ Value BroadcastIndexOp::createStridedView(OpBuilder &builder, Value tensor,
 //===----------------------------------------------------------------------===//
 // map.index.reshape
 //===----------------------------------------------------------------------===//
+
+// A reshape that adds or drops unit dims and keeps the innermost coordinate
+// in place leaves what its readers need as it is; any other is an index the
+// width inference can't follow.
+TypedAttr ReshapeIndexOp::getMaxSimdWidth() {
+  ViewSignatureAttr signature = getSpec().getSignature();
+  int64_t rank = signature.getOut().getRank();
+  std::optional<SmallVector<int64_t>> dims =
+      mapLoopDimsThroughUnitDims(signature.getIn(), signature.getOut(),
+                                 llvm::to_vector(llvm::seq<int64_t>(0, rank)));
+  if (dims && !dims->empty() && dims->back() == rank - 1)
+    return nullptr;
+  return MOSH::ShapeAttr::getDim(getContext(), 1);
+}
 
 SmallVector<MOSH::ShapeAttr> ReshapeIndexOp::getDynamicShapes() {
   MAP::ViewSignatureAttr sig = getSpec().getSignature();
@@ -359,12 +410,16 @@ Value ReshapeIndexOp::createStridedView(OpBuilder &builder, Value tensor,
                                  tensor);
 }
 
+// The view assumes row-major storage.
+bool ReshapeIndexOp::requiresContiguousSource() { return true; }
+
 Value TransposeIndexOp::createStridedView(OpBuilder &builder, Value tensor,
                                           const IRMapping &outerValues) {
   auto inputTy = M::MO::castFromTensorLike(tensor.getType());
   auto resultTy = M::MO::TensorType::get(getSpec().getSignature().getOut(),
                                          inputTy.getElementType());
+  Value permutations = getPermutations();
   return TransposeStrideOp::create(
       builder, getLoc(), resultTy, getSpec(), tensor,
-      outerValues.lookupOrDefault(getPermutations()));
+      permutations ? outerValues.lookupOrDefault(permutations) : Value());
 }

@@ -78,7 +78,22 @@ class PipelineRuntimeConfig(ConfigModel):
             "``--export-mefs``. Every graph is initialized from its artifact "
             "instead of being compiled, so the compiling and the executing run "
             "can happen on different machines. The runs must build the same "
-            "graphs; a mismatch is an error rather than a silent recompile."
+            "graphs: a graph with no artifact raises, and so does an artifact "
+            "built from a different graph, kernel libraries or compile "
+            "options, or by a different MAX build."
+        ),
+    )
+
+    precompiled_mefs_verify_body: bool = Field(
+        default=True,
+        description=(
+            "Whether to check each reused artifact against the graph claiming "
+            "it, raising when the two runs built different programs rather "
+            "than initializing an artifact of some other computation. Turn it "
+            "off for a split whose compiling run builds its graphs under "
+            "virtual devices, whose memory plan and weight staging differ from "
+            "the executing run's even when the reused program is the right "
+            "one."
         ),
     )
 
@@ -122,6 +137,24 @@ class PipelineRuntimeConfig(ConfigModel):
         description=(
             "Whether to use allreduce for the cross-device communication in "
             "expert parallelism."
+        ),
+    )
+
+    ep_backend: str = Field(
+        default="nvshmem",
+        description=(
+            "The expert-parallel token exchange's backend: ``nvshmem``, or "
+            "the name of an alternate backend registered in "
+            "``max.nn.ep_backend``."
+        ),
+    )
+
+    ep_node_id: int = Field(
+        default=-1,
+        description=(
+            "This node's 0-based ID when expert parallelism spans nodes. An "
+            "export across nodes needs it, since each node's graph holds "
+            "only its own experts."
         ),
     )
 
@@ -559,6 +592,17 @@ class PipelineRuntimeConfig(ConfigModel):
             "When ``True`` (default), the server uses the ModuleV3 architecture when "
             "available and falls back to the graph API architecture. When ``False``, "
             "the server uses the graph API architecture when available."
+        ),
+    )
+
+    eager: bool = Field(
+        default=False,
+        description=(
+            "Run the decoder op by op instead of as a compiled graph, so a "
+            "debugger stopped inside a module's ``forward()`` sees real "
+            "values. Meant for debugging with ``max generate`` and "
+            "``AutoModel``, and much slower than the compiled graph. Runs "
+            "ModuleV3 architectures. The sampler stays compiled."
         ),
     )
 

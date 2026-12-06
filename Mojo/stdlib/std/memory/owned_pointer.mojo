@@ -62,6 +62,10 @@ struct OwnedPointer[T: AnyType](
 
     var _inner: ThinAllocation[Self.T]
 
+    comptime _InteriorOrigin[origin: Origin] = origin._get_owned_interior[
+        "value"
+    ]
+
     # ===-------------------------------------------------------------------===#
     # Life cycle methods
     # ===-------------------------------------------------------------------===#
@@ -124,7 +128,7 @@ struct OwnedPointer[T: AnyType](
         " in-place initializers."
     )
     def __init__[
-        _T: Copyable, U: NoneType = None
+        _T: Copyable, _low_priority: NoneType = None
     ](out self: OwnedPointer[_T], value: _T) where not conforms_to(
         _T, ImplicitlyCopyable
     ):
@@ -132,7 +136,8 @@ struct OwnedPointer[T: AnyType](
 
         Parameters:
             _T: The type of the data to store.
-            U: A dummy type parameter, to lower the selection priority of this ctor.
+            _low_priority: A dummy parameter that lowers the selection priority of
+                this constructor.
 
         Args:
             value: The value to copy into the `OwnedPointer`.
@@ -236,11 +241,10 @@ struct OwnedPointer[T: AnyType](
     # Operator dunders
     # ===-------------------------------------------------------------------===#
 
-    @__unsafe_nested_origins_read_only
     def __getitem__(
-        ref[AddressSpace.GENERIC] self,
+        ref[AddressSpace.generic] self,
     ) -> ref[
-        origin_of(self)._get_owned_interior["value"], AddressSpace.GENERIC
+        Self._InteriorOrigin[origin_of(self)], AddressSpace.generic
     ] Self.T:
         """Returns a reference to the pointers's underlying data with parametric mutability.
 
@@ -255,16 +259,23 @@ struct OwnedPointer[T: AnyType](
     # Methods
     # ===-------------------------------------------------------------------===#
 
-    def ptr[origin: Origin, //](ref[origin] self) -> Pointer[Self.T, origin]:
+    def ptr[
+        origin: Origin, //
+    ](ref[origin] self) -> Pointer[Self.T, Self._InteriorOrigin[origin]]:
         """Returns a pointer to the `OwnedPointer`'s contents.
 
         Parameters:
-            origin: The origin of the pointer.
+            origin: The origin of `self`. The returned pointer carries an
+                interior origin derived from it.
 
         Returns:
             A pointer to the `OwnedPointer`'s contents.
         """
-        return self._inner.unsafe_ptr().unsafe_origin_cast[origin]()
+        return Pointer(
+            to=self._inner.unsafe_ptr()._get_ref_with_unsafe_interior_origin[
+                "value", origin
+            ]()
+        )
 
     def into_inner(deinit self) -> Self.T where conforms_to(Self.T, Movable):
         """Move the value within the `OwnedPointer` out of it, consuming the
@@ -323,4 +334,4 @@ struct OwnedPointer[T: AnyType](
             TypeNames[Self.T](),
         ).fields(Repr(self[]))
 
-    comptime _KgenNichedFieldName = "_inner".value
+    comptime _kgen_niched_field_name = "_inner".value

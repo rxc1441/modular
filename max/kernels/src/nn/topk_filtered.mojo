@@ -53,12 +53,11 @@ from max.gpu.primitives.grid_controls import (
 import max.gpu.primitives.block as block
 import max.gpu.primitives.warp as warp
 from max.gpu.host import (
-    DeviceAttribute,
     DeviceContext,
     FuncAttribute,
     default_accelerator,
 )
-from std.memory import bitcast, unsafe_stack_allocation
+from std.memory import bitcast
 from std.math import sqrt
 from std.utils.static_tuple import StaticTuple
 from structured_kernels.trace_buf import NullTrace
@@ -66,6 +65,7 @@ from structured_kernels.trace_buf import NullTrace
 from nn.attention.gpu.mla_index_fp8 import IndexerTopk
 from nn.topk_bitonic import (
     PERSISTENT_TOPK_MAX_N,
+    persistent_topk_is_single_block,
     RowBound,
     TopkSink,
     _HSEL_BINS,
@@ -120,7 +120,7 @@ def _filter_shift[sig_bits: Int, r: Int]() -> Int:
 @inline(.always)
 def _zero[
     o: MutOrigin
-](hist: MutPointer[UInt32, o, address_space=.SHARED], n: Int, tid: Int):
+](hist: MutPointer[UInt32, o, address_space=.shared], n: Int, tid: Int):
     """Zeroes the first `n` bins of `hist`; the caller barriers after."""
     var z = tid
     while z < n:
@@ -132,8 +132,8 @@ def _zero[
 def _split[
     ho: MutOrigin, co: MutOrigin
 ](
-    hist: MutPointer[UInt32, ho, address_space=.SHARED],
-    ctl: MutPointer[UInt32, co, address_space=.SHARED],
+    hist: MutPointer[UInt32, ho, address_space=.shared],
+    ctl: MutPointer[UInt32, co, address_space=.shared],
     n: Int,
     need: Int,
     tid: Int,
@@ -177,9 +177,9 @@ def _round[
     co: MutOrigin,
     ko: MutOrigin,
 ](
-    hist: MutPointer[UInt32, ho, address_space=.SHARED],
-    ctl: MutPointer[UInt32, co, address_space=.SHARED],
-    keys: MutPointer[UInt64, ko, address_space=.SHARED],
+    hist: MutPointer[UInt32, ho, address_space=.shared],
+    ctl: MutPointer[UInt32, co, address_space=.shared],
+    keys: MutPointer[UInt64, ko, address_space=.shared],
     n_keys: Int,
     need: Int,
     mask: UInt64,
@@ -199,9 +199,7 @@ def _round[
     while i < n_keys:
         var key = keys[i]
         if key & live_mask == prefix & live_mask:
-            _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                ordering=Ordering.RELAXED
-            ](
+            _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[ordering=.relaxed](
                 hist.unsafe_offset(
                     Int((key >> UInt64(shift)) & UInt64(nb - 1))
                 ),
@@ -221,9 +219,9 @@ def _keep_pass[
     strict: Bool,
     by_phi: Bool,
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
-    keys: MutPointer[UInt64, ko, address_space=.SHARED],
-    ctl: MutPointer[UInt32, co, address_space=.SHARED],
+    in_scores: ImmPointer[Scalar[in_dtype], ImmAnyOrigin],
+    keys: MutPointer[UInt64, ko, address_space=.shared],
+    ctl: MutPointer[UInt32, co, address_space=.shared],
     row: Int,
     count: Int,
     bound: UInt32,
@@ -274,7 +272,7 @@ def _keep_pass[
             var start = UInt32(0)
             if lane == 0:
                 start = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                    ordering=Ordering.RELAXED
+                    ordering=.relaxed
                 ](ctl.unsafe_offset(3), warp_kept)
             var slot = Int(warp.shuffle_idx(start, 0) + end - n_keep)
             while kept != 0:
@@ -303,9 +301,9 @@ def _plateau_ties[
     //,
     poison: Int,
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], ImmAnyOrigin],
     sink: S,
-    ctl: MutPointer[UInt32, co, address_space=.SHARED],
+    ctl: MutPointer[UInt32, co, address_space=.shared],
     row: Int,
     count: Int,
     bound: UInt32,
@@ -353,9 +351,9 @@ def _plateau_ties[
 def _filtered_select[
     in_dtype: DType, S: TopkSink, so: MutOrigin, //, sig_bits: Int, poison: Int
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], ImmAnyOrigin],
     sink: S,
-    smem: MutPointer[UInt32, so, address_space=.SHARED],
+    smem: MutPointer[UInt32, so, address_space=.shared],
     N: Int,
     K: Int,
     count: Int,
@@ -391,7 +389,9 @@ def _filtered_select[
     # [0] split bin, [1] keys strictly above it, [2] keys in it, [3] kept-key
     # cursor, [4] output cursor, [5] tie-list cursor, [6] threshold column,
     # [7] ties taken per step.
-    var ctl = unsafe_stack_allocation[8, UInt32, address_space=.SHARED]()
+    @__address_space(.shared)
+    var ctl_storage = Array[UInt32, 8](uninitialized=True)
+    var ctl = ctl_storage.unsafe_ptr()
 
     # The bound: the m-th largest score of a strided sample, m five standard
     # deviations above the sample's expected count above the K-th score. Its
@@ -413,9 +413,9 @@ def _filtered_select[
                 SIMD[in_dtype, 1](in_scores[row + col])
             )
         )[0]
-        _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-            ordering=Ordering.RELAXED
-        ](hist.unsafe_offset(Int(sample[i] >> UInt32(32 - _HSEL_BITS))), 1)
+        _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[ordering=.relaxed](
+            hist.unsafe_offset(Int(sample[i] >> UInt32(32 - _HSEL_BITS))), 1
+        )
     barrier()
     var mean = Float32(n_samples * K) / Float32(count)
     var m = Int(mean + 5 * sqrt(mean)) + 4
@@ -431,7 +431,7 @@ def _filtered_select[
         comptime for i in range(per_thread):
             if sample[i] >> UInt32(32 - _HSEL_BITS) == bound_bin:
                 _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                    ordering=Ordering.RELAXED
+                    ordering=.relaxed
                 ](
                     hist.unsafe_offset(
                         Int(
@@ -515,9 +515,9 @@ def _filtered_select[
         var i = tid
         while i < n_keys:
             var steps = UInt32(keys[i] >> 48) - bound16
-            _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                ordering=Ordering.RELAXED
-            ](hist.unsafe_offset(Int(min(steps, UInt32(step_bins - 1)))), 1)
+            _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[ordering=.relaxed](
+                hist.unsafe_offset(Int(min(steps, UInt32(step_bins - 1)))), 1
+            )
             i += _PTOPK_BLOCK
         barrier()
         _split(hist, ctl, step_bins, K, tid)
@@ -556,7 +556,7 @@ def _filtered_select[
             var key = keys[i]
             if (key & pad_mask) >> 32 == t_score:
                 var t = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                    ordering=Ordering.RELAXED
+                    ordering=.relaxed
                 ](ctl.unsafe_offset(5), 1)
                 hist[Int(t)] = UInt32(key & 0xFFFFFFFF)
             i += _PTOPK_BLOCK
@@ -595,7 +595,7 @@ def _filtered_select[
             take = key & pad_mask >= t_key
         if take:
             var slot = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                ordering=Ordering.RELAXED
+                ordering=.relaxed
             ](ctl.unsafe_offset(4), 1)
             sink.store(out_row + Int(slot), _key_column(key))
         i += _PTOPK_BLOCK
@@ -611,13 +611,13 @@ def filtered_topk_block[
     sig_bits: Int = _hsel_sig_bits[in_dtype](),
     poison: Int = 0,
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], ImmAnyOrigin],
     out_idxs: MutPointer[Int32, MutAnyOrigin],
     N: Int,
     K: Int,
     row_bounds: RB,
     fallback: MutPointer[UInt8, MutAnyOrigin],
-    smem: MutPointer[UInt32, so, address_space=.SHARED],
+    smem: MutPointer[UInt32, so, address_space=.shared],
     row: Int,
     tid: Int,
 ):
@@ -665,7 +665,7 @@ def filtered_topk_block[
 def _filtered_topk_kernel[
     in_dtype: DType, RB: RowBound, poison: Int
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], ImmAnyOrigin],
     out_idxs: MutPointer[Int32, MutAnyOrigin],
     N: Int32,
     K: Int32,
@@ -683,7 +683,7 @@ def _filtered_topk_kernel[
             row_bounds,
             fallback,
             external_memory[
-                UInt32, address_space=.SHARED, alignment=align_of[UInt64]()
+                UInt32, address_space=.shared, alignment=align_of[UInt64]()
             ](),
             Int(block_idx.x),
             Int(thread_idx.x),
@@ -694,12 +694,12 @@ def _filtered_topk_kernel[
 def _fallback_topk_kernel[
     in_dtype: DType, RB: RowBound
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], ImmAnyOrigin],
     out_idxs: MutPointer[Int32, MutAnyOrigin],
     N: Int32,
     K: Int32,
     row_bounds: RB,
-    fallback: ImmPointer[UInt8, ImmutAnyOrigin],
+    fallback: ImmPointer[UInt8, ImmAnyOrigin],
 ):
     """The full select over the rows the filtered launch flagged; every other
     row's block exits at once."""
@@ -720,7 +720,7 @@ def filtered_topk_launch[
     in_dtype: DType, RB: RowBound, //, poison: Int = 0
 ](
     ctx: DeviceContext,
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], ImmAnyOrigin],
     out_idxs: MutPointer[Int32, MutAnyOrigin],
     N: Int,
     K: Int,
@@ -786,7 +786,7 @@ def filtered_topk_block_split[
     in_dtype: DType, RB: RowBound, //
 ](
     ctx: DeviceContext,
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], ImmAnyOrigin],
     out_idxs: MutPointer[Int32, MutAnyOrigin],
     N: Int,
     K: Int,
@@ -819,10 +819,8 @@ def filtered_topk_block_split[
     if rows == 0:
         return
     comptime if default_accelerator().is_nvidia_gpu():
-        if N > PERSISTENT_TOPK_MAX_N and N > FILTER_MIN_RATIO * K:
-            var sm_count = ctx.device().get_attribute(
-                DeviceAttribute.MULTIPROCESSOR_COUNT
-            )
+        if not persistent_topk_is_single_block(N) and N > FILTER_MIN_RATIO * K:
+            var sm_count = ctx.device().multiprocessor_count()
             if rows >= sm_count:
                 var fallback = ctx.enqueue_create_buffer[.uint8](rows)
                 filtered_topk_launch(
@@ -851,7 +849,7 @@ struct FilteredTopk(IndexerTopk):
         in_dtype: DType, RB: RowBound
     ](
         ctx: DeviceContext,
-        scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+        scores: ImmPointer[Scalar[in_dtype], ImmAnyOrigin],
         out_idxs: MutPointer[Int32, MutAnyOrigin],
         n: Int,
         k: Int,

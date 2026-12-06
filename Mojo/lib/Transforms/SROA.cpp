@@ -115,7 +115,6 @@ struct Replacer {
       }
       toDelete.push_back(user);
     } else if (isa<StackAllocLifetimeStartOp, StackAllocLifetimeEndOp>(user)) {
-      llvm::BitVector eraseIndices(user->getNumOperands());
       for (auto [idx, value] : llvm::enumerate(user->getOperands())) {
         if (value == alloc) {
           user->eraseOperand(idx);
@@ -765,7 +764,7 @@ void SROAPass::runOnOperation() {
       } else if (auto structTy =
                      dyn_cast<StructType>(ptrType.getElementType())) {
         auto elementTypes = structTy.getElementTypes();
-        if (!elementTypes || structTy.getIsParamPack())
+        if (!elementTypes)
           return;
         ReplaceStructs replacer{builder,        alloc,        structTy,
                                 maxNumElements, leafReplacer, valueMemCache};

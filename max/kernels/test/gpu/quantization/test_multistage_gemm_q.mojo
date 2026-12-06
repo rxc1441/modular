@@ -366,8 +366,10 @@ comptime _PDL_PRODUCER_DELAY_NS = 1_000_000
 comptime _PDL_STALE_A = 4.0
 
 
-def _pdl_fill_a_kernel(
-    dst: MutPointer[Scalar[.bfloat16], MutAnyOrigin],
+def _pdl_fill_a_kernel[
+    dst_origin: MutOrigin
+](
+    dst: MutPointer[Scalar[.bfloat16], dst_origin],
     n: Int32,
     value: Scalar[.bfloat16],
 ):
@@ -379,9 +381,11 @@ def _pdl_fill_a_kernel(
         i += stride
 
 
-def _pdl_stage_a_kernel(
-    src: ImmPointer[Scalar[.bfloat16], ImmutAnyOrigin],
-    dst: MutPointer[Scalar[.bfloat16], MutAnyOrigin],
+def _pdl_stage_a_kernel[
+    src_origin: ImmOrigin, dst_origin: MutOrigin
+](
+    src: ImmPointer[Scalar[.bfloat16], src_origin],
+    dst: MutPointer[Scalar[.bfloat16], dst_origin],
     n: Int32,
     delay_ns: Int32,
 ):
@@ -407,9 +411,11 @@ def _pdl_stage_a_kernel(
         i += stride
 
 
-def _pdl_consume_kernel(
-    src: ImmPointer[Scalar[.bfloat16], ImmutAnyOrigin],
-    dst: MutPointer[Scalar[.bfloat16], MutAnyOrigin],
+def _pdl_consume_kernel[
+    src_origin: ImmOrigin, dst_origin: MutOrigin
+](
+    src: ImmPointer[Scalar[.bfloat16], src_origin],
+    dst: MutPointer[Scalar[.bfloat16], dst_origin],
     n: Int32,
 ):
     """Waits for the producing grid, then copies its output to `dst`."""
@@ -476,8 +482,8 @@ def test_quantized[
     randint(
         b_host_ptr.unsafe_ptr().unsafe_bitcast[UInt32](),
         N * (K // pack_factor),
-        Int(UInt32.MIN),
-        Int(UInt32.MAX),
+        Int(UInt32.min),
+        Int(UInt32.max),
     )
 
     var a_device = ctx.enqueue_create_buffer[a_type](a_size)
@@ -505,8 +511,8 @@ def test_quantized[
         # The activations hold a stale sentinel until the producer's delayed
         # write lands, so a GEMM that reads them before its own wait computes
         # something the reference comparison cannot match.
-        ctx.enqueue_function[_pdl_fill_a_kernel](
-            a_device.unsafe_ptr(),
+        ctx.enqueue_function[_pdl_fill_a_kernel[origin_of(a_device)]](
+            a_device,
             Int32(a_size),
             Scalar[a_type](_PDL_STALE_A),
             grid_dim=ceildiv(a_size, 256),
@@ -515,9 +521,13 @@ def test_quantized[
         # A producer grid writes the activations immediately before the GEMM,
         # with no host synchronisation between them: the GEMM's own wait is
         # what keeps it from reading the sentinel.
-        ctx.enqueue_function[_pdl_stage_a_kernel](
-            a_src_device.unsafe_ptr(),
-            a_device.unsafe_ptr(),
+        ctx.enqueue_function[
+            _pdl_stage_a_kernel[
+                ImmOrigin(origin_of(a_src_device)), origin_of(a_device)
+            ]
+        ](
+            a_src_device,
+            a_device,
             Int32(a_size),
             Int32(_PDL_PRODUCER_DELAY_NS),
             grid_dim=ceildiv(a_size, 256),
@@ -631,9 +641,13 @@ def test_quantized[
     comptime if join_pdl_chain:
         # Dependent consumer: it must not read the GEMM's output until the
         # producing grid has finished.
-        ctx.enqueue_function[_pdl_consume_kernel](
-            c_device.unsafe_ptr(),
-            c_stage_device.unsafe_ptr(),
+        ctx.enqueue_function[
+            _pdl_consume_kernel[
+                ImmOrigin(origin_of(c_device)), origin_of(c_stage_device)
+            ]
+        ](
+            c_device,
+            c_stage_device,
             Int32(c_size),
             grid_dim=ceildiv(c_size, 256),
             block_dim=256,
@@ -700,6 +714,20 @@ def test_quantized[
     _ = c_device_ref^
 
     _ = b_tensor
+
+
+def _find_required(text: StringSpan, needle: StaticString) raises -> Int:
+    """Returns where `needle` first occurs in `text`."""
+    guard case .some(index) = text.find(needle) else:
+        raise Error(t"expected to find {needle}")
+    return index
+
+
+def _rfind_required(text: StringSpan, needle: StaticString) raises -> Int:
+    """Returns where `needle` last occurs in `text`."""
+    guard case .some(index) = text.rfind(needle) else:
+        raise Error(t"expected to find {needle}")
+    return index
 
 
 def test_pdl_release_sites() raises:
@@ -802,15 +830,17 @@ def test_pdl_release_sites() raises:
         assert_true(release in end_asm)
         # After the MMA loop: nothing in the loop reads an input from below the
         # release, so the release cannot be hoisted above every `mma.sync`.
-        assert_true(end_asm.rfind(mma) < end_asm.find(release))
+        assert_true(
+            _rfind_required(end_asm, mma) < _find_required(end_asm, release)
+        )
 
         assert_true(wait in beginning_asm)
         assert_true(release in beginning_asm)
-        var wait_at = beginning_asm.find(wait)
-        var release_at = beginning_asm.find(release)
+        var wait_at = _find_required(beginning_asm, wait)
+        var release_at = _find_required(beginning_asm, release)
         assert_true(wait_at < release_at)
         # On entry, before the MMA loop starts.
-        assert_true(release_at < beginning_asm.find(mma))
+        assert_true(release_at < _find_required(beginning_asm, mma))
     else:
         # Below SM90 the levels change nothing in the emitted code, so neither
         # instruction may appear at any level. `mma.sync` above still has to be

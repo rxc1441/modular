@@ -279,9 +279,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         Notes:
             This does not include the trailing null terminator in the count.
         """
-        return Int(
-            SIMDLength(mlir_value=__mlir_op.`pop.string.size`(self.value))
-        )
+        return Int(mlir_value=__mlir_op.`pop.string.size`(self.value))
 
     @inline(.always)
     def count_codepoints(self) -> Int:
@@ -413,29 +411,48 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         """
         StringSpan(self).write_repr_to(writer)
 
-    def find(self, substr: StaticString, start: Int = 0) -> Int:
-        """Finds the offset of the first occurrence of `substr` starting at
-        `start`. If not found, returns -1.
+    def find(self, substr: StaticString, start: Int = 0) -> Optional[Int]:
+        """Finds the offset in bytes of the first occurrence of `substr`
+        starting at `start`.
 
         Args:
           substr: The substring to find.
-          start: The offset from which to find.
+          start: The offset in bytes from which to find. A negative value
+            counts back from the end of the string.
 
         Returns:
-          The offset of `substr` relative to the beginning of the string.
+          An `Optional` holding the offset in bytes of `substr` relative to the
+          beginning of the string, or `None` if `substr` isn't found.
+
+        Examples:
+
+        ```mojo
+        print("hello world".find("o"))  # 4
+        print("hello world".find("o", start=5))  # 7
+        print("hello world".find("xyz"))  # None
+        ```
         """
         return StringSpan(self).find(substr, start=start)
 
-    def rfind(self, substr: StaticString, start: Int = 0) -> Int:
-        """Finds the offset of the last occurrence of `substr` starting at
-        `start`. If not found, returns -1.
+    def rfind(self, substr: StaticString, start: Int = 0) -> Optional[Int]:
+        """Finds the offset in bytes of the last occurrence of `substr`
+        starting at `start`.
 
         Args:
           substr: The substring to find.
-          start: The offset from which to find.
+          start: The offset in bytes from which to find. A negative value
+            counts back from the end of the string.
 
         Returns:
-          The offset of `substr` relative to the beginning of the string.
+          An `Optional` holding the offset in bytes of `substr` relative to the
+          beginning of the string, or `None` if `substr` isn't found.
+
+        Examples:
+
+        ```mojo
+        print("hello world".rfind("o"))  # 7
+        print("hello world".rfind("xyz"))  # None
+        ```
         """
         return StringSpan(self).rfind(substr, start=start)
 
@@ -792,10 +809,6 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     def join[T: Copyable & Writable, //](self, elems: Span[T, _]) -> String:
         """Joins string elements using the current string as a delimiter.
-        Defaults to writing to the stack if total bytes of `elems` is less than
-        `buffer_size`, otherwise will allocate once to the heap and write
-        directly into that. The `buffer_size` defaults to 4096 bytes to match
-        the default page size on arm64 and x86-64.
 
         Parameters:
             T: The type of the elements. Must implement the `Copyable`,

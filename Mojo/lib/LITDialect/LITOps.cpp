@@ -81,15 +81,23 @@ Operation *LIT::findOpProcessingRaise(Block *currentBlock) {
 }
 
 FnTypeGeneratorType LIT::getCalleeType(Operation *op) {
-  if (auto call = dyn_cast<LIT::CallOp>(op))
-    return call.getCalleeType();
+  if (auto call = dyn_cast<KGENCallOpInterface>(op))
+    return cast<FnTypeGeneratorType>(call.getCalleeType());
   return cast<LIT::CallIndirectOp>(op).getCalleeType();
 }
 
 ValueRange LIT::getCalleeArguments(Operation *op) {
-  if (auto call = dyn_cast<LIT::CallOp>(op))
-    return call.getOperands();
+  if (auto call = dyn_cast<KGENCallOpInterface>(op))
+    return call.getArguments();
   return cast<LIT::CallIndirectOp>(op).getArguments();
+}
+
+ArrayRef<TypedAttr> LIT::getCallImplicitOrigins(Operation *op) {
+  if (auto call = dyn_cast<LIT::CallOp>(op))
+    return call.getImplicitOrigins();
+  if (auto call = dyn_cast<LIT::AsyncCallOp>(op))
+    return call.getImplicitOrigins();
+  return cast<LIT::CallIndirectOp>(op).getImplicitOrigins();
 }
 
 SymbolRefAttr LIT::getFullyResolvedSymbolRef(mlir::SymbolOpInterface op) {
@@ -439,29 +447,6 @@ LogicalResult LIT::CallIndirectOp::verify() {
 // BindParamsOp
 //===----------------------------------------------------------------------===//
 
-static ParseResult
-parseDischargedBodyConstraints(AsmParser &p, DenseBoolArrayAttr &discharged) {
-  if (failed(p.parseOptionalVerticalBar()))
-    return success();
-
-  std::string mask;
-  if (p.parseString(&mask))
-    return failure();
-
-  SmallVector<bool> values;
-  values.reserve(mask.size());
-  for (char bit : mask) {
-    if (bit != '0' && bit != '1') {
-      return p.emitError(
-          p.getCurrentLocation(),
-          "expected discharged mask to contain only '0' and '1'");
-    }
-    values.push_back(bit == '1');
-  }
-  discharged = Builder(p.getContext()).getDenseBoolArrayAttr(values);
-  return success();
-}
-
 static DenseBoolArrayAttr
 toDenseBoolArrayAttr(MLIRContext *context, std::optional<ArrayRef<bool>> mask) {
   if (!mask)
@@ -469,69 +454,10 @@ toDenseBoolArrayAttr(MLIRContext *context, std::optional<ArrayRef<bool>> mask) {
   return DenseBoolArrayAttr::get(context, *mask);
 }
 
-/// Parse parameter bindings for `lit.bind_params` using the generator operand
-/// type. This mirrors `parseBindParams` but omits the generator attribute.
-static ParseResult
-parseBindParamsOpValues(AsmParser &p, GeneratorType genType,
-                        SmallVectorImpl<TypedAttr> &paramValues,
-                        DenseBoolArrayAttr &discharged) {
-  ParameterEvaluator evaluator;
-  IndexDepthAdjuster plusOneAdjuster(/*adjustDepth=*/1);
-  size_t numUnboundParams = 0;
-  for (Type inputType : genType.getInputParamTypes()) {
-    if (failed(p.parseOptionalComma()))
-      break;
-    Type remappedDeclType = evaluator.getReboundType(inputType);
-    Type valueType;
-    if (parseColonTypeOrDefault(p, valueType, remappedDeclType) ||
-        parseParamValue(p, paramValues.emplace_back(), valueType))
-      return failure();
-    TypedAttr value = paramValues.back();
-    if (::isa<UnboundAttr>(value)) {
-      auto residual = ParamIndexRefAttr::get(
-          /*depth=*/0, numUnboundParams++, remappedDeclType);
-      evaluator.appendIndexBinding(residual);
-      continue;
-    }
-    evaluator.appendIndexBinding(plusOneAdjuster.replace(value));
-  }
-  return parseDischargedBodyConstraints(p, discharged);
-}
-
-static void printBindParamsOpValues(AsmPrinter &p, GeneratorType genType,
-                                    ArrayRef<TypedAttr> paramValues,
-                                    DenseBoolArrayAttr discharged) {
-  ParameterEvaluator evaluator;
-  IndexDepthAdjuster plusOneAdjuster(/*adjustDepth=*/1);
-  size_t numUnboundParams = 0;
-  for (auto [inputType, value] :
-       llvm::zip(genType.getInputParamTypes(), paramValues)) {
-    p << ", ";
-    Type remappedDeclType = evaluator.getReboundType(inputType);
-    if (::isa<UnboundAttr>(value)) {
-      printColonTypeOrDefault(p, value.getType(), remappedDeclType);
-      printParamValue(p, value);
-      auto residual = ParamIndexRefAttr::get(
-          /*depth=*/0, numUnboundParams++, remappedDeclType);
-      evaluator.appendIndexBinding(residual);
-      continue;
-    }
-    printColonTypeParamValue(p, value);
-    evaluator.appendIndexBinding(plusOneAdjuster.replace(value));
-  }
-  if (discharged && !discharged.empty()) {
-    p << " | \"";
-    for (bool value : discharged.asArrayRef())
-      p << (value ? '1' : '0');
-    p << '"';
-  }
-}
-
 Type BindParamsOp::inferResultType(FnTypeGeneratorType generator,
-                                   ArrayRef<TypedAttr> paramValues,
+                                   ParamsBindingArrayAttr params,
                                    DenseBoolArrayAttr discharged) {
-  return BindParamsAttr::inferResultType(UnknownAttr::get(generator),
-                                         paramValues, discharged,
+  return BindParamsAttr::inferResultType(generator, params, discharged,
                                          /*evaluationContext=*/nullptr);
 }
 
@@ -548,9 +474,11 @@ BindParamsOp::inferReturnTypes(MLIRContext *context,
       dyn_cast<FnTypeGeneratorType>(adaptor.getGenerator().getType());
   if (!generator)
     return emitError("generator operand must have FnTypeGeneratorType");
+  if (adaptor.getParams().size() != generator.getInputParamTypes().size())
+    return emitError("params must have one entry per generator input");
 
   inferredReturnTypes.push_back(
-      inferResultType(generator, adaptor.getParamValues(),
+      inferResultType(generator, adaptor.getParams(),
                       toDenseBoolArrayAttr(context, adaptor.getDischarged())));
   return success();
 }
@@ -558,7 +486,7 @@ BindParamsOp::inferReturnTypes(MLIRContext *context,
 ParseResult BindParamsOp::parse(OpAsmParser &parser, OperationState &result) {
   OpAsmParser::UnresolvedOperand generatorOperand;
   Type generatorType, resultType;
-  SmallVector<TypedAttr> paramValues;
+  ParamsBindingArrayAttr params;
   DenseBoolArrayAttr discharged;
 
   if (parser.parseOperand(generatorOperand) || parser.parseColon() ||
@@ -566,14 +494,14 @@ ParseResult BindParamsOp::parse(OpAsmParser &parser, OperationState &result) {
     return failure();
 
   auto genType = cast<FnTypeGeneratorType>(generatorType);
-  if (parseBindParamsOpValues(parser, genType, paramValues, discharged) ||
+  if (parseParamsBindingArray(parser, genType, params) ||
+      parseDischargedBodyConstraints(parser, discharged) ||
       parser.parseOptionalAttrDict(result.attributes) ||
       parser.parseKeyword("to") || parseGenerator(parser, resultType) ||
       parser.resolveOperand(generatorOperand, generatorType, result.operands))
     return failure();
 
-  result.addAttribute("paramValues", ParameterExprArrayAttr::get(
-                                         parser.getContext(), paramValues));
+  result.addAttribute("params", params);
   if (discharged)
     result.addAttribute("discharged", discharged);
   result.addTypes(resultType);
@@ -585,11 +513,12 @@ void BindParamsOp::print(OpAsmPrinter &p) {
   p.printOperand(getGenerator());
   p << " : ";
   printGenerator(p, getGenerator().getType());
-  printBindParamsOpValues(p, getGenerator().getType(), getParamValues(),
-                          toDenseBoolArrayAttr(getContext(), getDischarged()));
+  printParamsBindingArray(p, getGenerator().getType(), getParams());
+  printDischargedBodyConstraints(
+      p, toDenseBoolArrayAttr(getContext(), getDischarged()));
   p.printOptionalAttrDict(
       getOperation()->getAttrs(),
-      /*elidedAttrs=*/{"generator", "paramValues", "discharged"});
+      /*elidedAttrs=*/{"generator", "params", "discharged"});
   p << " to ";
   printGenerator(p, getResult().getType());
 }
@@ -600,12 +529,11 @@ LogicalResult BindParamsOp::verify() {
   DenseBoolArrayAttr discharged =
       toDenseBoolArrayAttr(getContext(), getDischarged());
   if (failed(BindParamsAttr::verify([&] { return emitOpError(); },
-                                    generatorAttr, getParamValues(),
-                                    discharged)))
+                                    generatorAttr, getParams(), discharged,
+                                    getResult().getType())))
     return failure();
 
-  Type expectedResult =
-      inferResultType(generator, getParamValues(), discharged);
+  Type expectedResult = inferResultType(generator, getParams(), discharged);
   if (getResult().getType() != expectedResult)
     return emitOpError("result type ")
            << getResult().getType() << " does not match inferred type "
@@ -647,6 +575,29 @@ StringRef SpecialFunctionInfo::getCanonicalSpelling(StringRef name) {
   return name == "__del__" ? "__deinit__" : name;
 }
 
+StringRef SpecialFunctionInfo::getIsTrivialFlagName(SpecialFunctionKind kind) {
+  switch (kind) {
+  case SpecialFunctionKind::kDeinit:
+    return "__unsafe_is_trivially_deinitable";
+  case SpecialFunctionKind::kMoveCtor:
+    return "__unsafe_is_trivially_movable";
+  case SpecialFunctionKind::kCopyCtor:
+    return "__unsafe_is_trivially_copyable";
+  default:
+    llvm_unreachable("special function has no triviality flag");
+  }
+}
+
+SpecialFunctionKind
+SpecialFunctionInfo::lookupIsTrivialFlagKind(StringRef name) {
+  for (SpecialFunctionKind kind :
+       {SpecialFunctionKind::kDeinit, SpecialFunctionKind::kMoveCtor,
+        SpecialFunctionKind::kCopyCtor})
+    if (name == getIsTrivialFlagName(kind))
+      return kind;
+  return SpecialFunctionKind::kNormal;
+}
+
 /// If this is a special function like __init__ return the enum that
 /// identifies it, otherwise return kNormal.
 const SpecialFunctionInfo &SpecialFunctionInfo::get(SpecialFunctionKind kind) {
@@ -679,10 +630,7 @@ Type FnOp::getUserResultType() {
 }
 
 TypedAttr FnOp::getBoundReference(ParameterEvaluationContext &evalContext,
-                                  ParameterExprArrayAttr bindings) {
-  if (!bindings) // We allow null for convenience.
-    bindings = ParameterExprArrayAttr::get(getContext(), {});
-
+                                  ParamsBindingArrayAttr bindings) {
   TypedAttr literal =
       getFuncLiteralGenerator(evalContext, bindings, /*discharged=*/{});
 
@@ -692,7 +640,7 @@ TypedAttr FnOp::getBoundReference(ParameterEvaluationContext &evalContext,
 
 FuncSymbolGenerator
 FnOp::getBoundSymbolRef(ParameterEvaluationContext &evalContext,
-                        ParameterExprArrayAttr bindings) {
+                        ParamsBindingArrayAttr bindings) {
   return getBoundReference(evalContext, bindings);
 }
 
@@ -700,11 +648,14 @@ FuncSymbolGenerator
 FnOp::getBoundSymbolRef(ParameterEvaluationContext &evalContext,
                         ArrayRef<TypedAttr> bindings) {
   return getBoundSymbolRef(evalContext,
-                           ParameterExprArrayAttr::get(getContext(), bindings));
+                           ParamsBindingArrayAttr::get(
+                               getContext(),
+                               getFullSignature().getInputParamTypes().size(),
+                               bindings));
 }
 
 TypedAttr FnOp::getFuncLiteralGenerator(
-    ParameterEvaluationContext &evalContext, ParameterExprArrayAttr bindings,
+    ParameterEvaluationContext &evalContext, ParamsBindingArrayAttr bindings,
     const llvm::BitVector &dischargedBodyConstraints) {
   SmallVector<TypedAttr> paramValues;
   FnTypeGeneratorType fullSig = getFullSignature();
@@ -725,7 +676,7 @@ TypedAttr FnOp::getFuncLiteralGenerator(
   DenseBoolArrayAttr discharged = KGEN::getDenseBoolArrayAttr(
       unboundGen.getContext(), dischargedBodyConstraints);
   return BindParamsAttr::get(unboundGen.getContext(), unboundGen, bindings,
-                             discharged, &evalContext);
+                             discharged, /*resultType=*/{}, &evalContext);
 }
 
 bool FnOp::isSynthetic() { return getSynthetic(); }
@@ -773,10 +724,13 @@ static ParseResult parseLITFunctionSignature(
   } else {
     captureOrigins = OriginSetAttr::get({}, originSet);
   }
-  bool isNestedOriginsReadOnly =
-      succeeded(p.parseOptionalKeyword("no_nested_origin_exclusivity"));
   bool definesInteriorOrigins =
       succeeded(p.parseOptionalKeyword("defines_interior_origins"));
+  NestedOriginAccess nestedOriginAccess = NestedOriginAccess::Unrestricted;
+  if (succeeded(p.parseOptionalKeyword("no_nested_origin_exclusivity")))
+    nestedOriginAccess = NestedOriginAccess::ReadOnly;
+  else if (succeeded(p.parseOptionalKeyword("no_nested_origin_access")))
+    nestedOriginAccess = NestedOriginAccess::ReadNone;
 
   SmallVector<ParamDeclAttr> originDecls;
   auto parseOriginDecl = [&]() -> ParseResult {
@@ -853,6 +807,11 @@ static ParseResult parseLITFunctionSignature(
                                   /*optionalResultList=*/true)))
     return failure();
 
+  SmallVector<OriginAccessSetAttr> accessSets;
+  if (OptionalParseResult result = parseOptionalOriginAccessSets(p, accessSets);
+      result.has_value() && failed(*result))
+    return failure();
+
   SmallVector<PassingKind> argPassingKinds;
   passingKindParser.populatePassingKinds(argPassingKinds);
 
@@ -860,9 +819,9 @@ static ParseResult parseLITFunctionSignature(
       PogListAttr::get(p.getContext(), argNames, argPassingKinds, argVariadics,
                        defaults, origVariadicConvention,
                        /*bodyConstraints=*/{});
-  auto metadata = FnMetaOriginDataAttr::get(
+  auto metadata = FnOriginMetadataAttr::get(
       p.getContext(), originDecls.size(), captureOrigins,
-      isNestedOriginsReadOnly, definesInteriorOrigins);
+      definesInteriorOrigins, nestedOriginAccess, accessSets);
   signature = FuncTypeGeneratorType::remapToFuncTypeGenerator(
       params, functionType, argConventions, effects, metadata, paramListAttr,
       [&] { return p.emitError(startLoc); }, pogList);
@@ -894,12 +853,15 @@ static void printLITFunctionSignature(OpAsmPrinter &p, Region *region,
     printParamValue(p, signature.getCaptureOrigins());
     p << ':';
   }
-  if (signature.getIsNestedOriginsReadOnly())
-    p << "no_nested_origin_exclusivity";
-  if (signature.getDefinesInteriorOrigins()) {
-    if (signature.getIsNestedOriginsReadOnly())
-      p << ' ';
+  auto originData = signature.getFnOriginMetadata();
+  if (signature.getDefinesInteriorOrigins())
     p << "defines_interior_origins";
+  if (originData.getNestedOriginAccess() != NestedOriginAccess::Unrestricted) {
+    if (signature.getDefinesInteriorOrigins())
+      p << ' ';
+    p << (originData.getNestedOriginAccess() == NestedOriginAccess::ReadOnly
+              ? "no_nested_origin_exclusivity"
+              : "no_nested_origin_access");
   }
 
   ParameterEvaluator evaluator;
@@ -972,6 +934,10 @@ static void printLITFunctionSignature(OpAsmPrinter &p, Region *region,
   printSignatureValues(p, printElt, functionType, signature.getArgConventions(),
                        signature.getFnEffects(),
                        /*optionalResultList=*/true);
+  if (!originData.getAccessSets().empty()) {
+    p << ' ';
+    printOriginAccessSets(p, originData.getAccessSets());
+  }
 }
 
 /// Parses a LIT Generator.
@@ -1090,6 +1056,9 @@ LogicalResult FnOp::verify() {
                        "arguments, got ")
            << argAttrs.size();
   }
+
+  if (getFuncTypeGenerator().hasUnresolvedEntry())
+    return emitOpError("function has entries with unresolved type");
 
   // Check that the number of argument labels matches the number of argument
   // types.
@@ -1271,45 +1240,75 @@ static void printStructParameterSpec(AsmPrinter &p, Operation *op,
 
 bool StructDeclOp::isSynthetic() { return getSynthetic(); }
 
-ArrayRef<ParamDeclAttr> StructDeclOp::getInputParams() { return getParams(); }
-
-LIT::StructType
-StructDeclOp::legacyBindReference(ArrayRef<TypedAttr> paramValues) {
-  SymbolRefAttr symbol = getFullyResolvedSymbolRef(*this);
-  TypeSignatureType sig = getSignature();
-
-  if (paramValues.empty()) {
-    // Create a fully unbound reference to the type.
-    SmallVector<TypedAttr> unbound;
-    ParameterEvaluator evaluator;
-    for (Type type : sig.getParamTypes()) {
-      auto canonical = getCanonicalType(type);
-      unbound.push_back(UnboundAttr::get(evaluator.getReboundType(canonical)));
-      evaluator.appendIndexBinding(unbound.back());
-    }
-    return LIT::StructType::get(symbol, unbound, sig);
-  }
-
-  // Compute the resultant signature.
-  auto newSig = sig.bind(paramValues);
-  return LIT::StructType::get(symbol, paramValues, newSig);
+std::string StructDeclOp::getDefaultLinearTypeErrorMsg(StringRef structName,
+                                                       bool conditional) {
+  if (conditional)
+    return ("type '" + structName +
+            "' does not conditionally conform to 'Deinitable' for these "
+            "parameters")
+        .str();
+  return ("type '" + structName +
+          "' does not conform to 'Deinitable' and must be explicitly "
+          "destroyed")
+      .str();
 }
 
+std::optional<ConstraintAttr>
+StructDeclOp::getConformanceCondition(StringRef traitName) {
+  TraitType canonicalTrait = getCanonicalTrait();
+  ArrayRef<TraitSymbolAttr> symbols = canonicalTrait.getSymbols();
+  ArrayRef<ConstraintAttr> constraints = canonicalTrait.getConstraints();
+
+  auto isTargetTrait = [&](TraitSymbolAttr symbol) {
+    return symbol.getSymbol().getLeafReference() == traitName;
+  };
+
+  // An empty constraint array is the canonical form for a fully
+  // unconditional trait, so every slot is trivially true.
+  if (constraints.empty()) {
+    if (llvm::any_of(symbols, isTargetTrait))
+      return getUnconditionalConstraint(getContext());
+    return std::nullopt;
+  }
+
+  for (auto [symbol, constraint] : llvm::zip_equal(symbols, constraints)) {
+    if (!isTargetTrait(symbol))
+      continue;
+
+    assert(!isTriviallyFalseConstraint(constraint) &&
+           "trivially false conformance should have been erased during "
+           "canonical trait construction");
+
+    // A constraint the struct's own trailing where-clause precludes is an
+    // opt-out.
+    ArrayRef<ConstraintAttr> bodyConstraints =
+        getSignature().getParamListAttrs().getBodyConstraints();
+    if (!bodyConstraints.empty() &&
+        isPropositionPrecluded(IndexRefRemapper(getParamsAttr())
+                                   .replace(constraint.getProposition()),
+                               buildAssumptions(bodyConstraints, getContext())))
+      return std::nullopt;
+
+    return constraint;
+  }
+
+  // This intentionally does not handle extension conformances as that feature
+  // is not stable yet.
+  return std::nullopt;
+}
+
+ArrayRef<ParamDeclAttr> StructDeclOp::getInputParams() { return getParams(); }
+
 TypedAttr StructDeclOp::bindReference(ParameterEvaluationContext *evalCtx,
-                                      ArrayRef<TypedAttr> paramValues) {
+                                      ParamsBindingArrayAttr paramValues) {
   TypeSignatureType sig = getSignature();
   // create a list of forwarded parameter
   SmallVector<TypedAttr> forwardParams;
   for (auto [idx, t] : llvm::enumerate(sig.getParamTypes()))
     forwardParams.push_back(ParamIndexRefAttr::get(0, idx, t));
 
-  // TODO: we don't need sig in struct type under the generator representation.
-  // Remove it after fully migration.
-  IndexDepthAdjuster plusOneAdjuster(/*adjustDepth=*/1);
-  SmallVector<TypedAttr> sigForwardParams = llvm::map_to_vector(
-      forwardParams, [&](TypedAttr p) { return plusOneAdjuster.replace(p); });
-  auto st = LIT::StructType::get(getFullyResolvedSymbolRef(*this),
-                                 forwardParams, sig.bind(sigForwardParams));
+  auto st =
+      LIT::StructType::get(getFullyResolvedSymbolRef(*this), forwardParams);
 
   auto genBody = TypeParamAttr::get(st, StructMetaType::get(st));
   // A simple type without parameters.
@@ -1318,18 +1317,21 @@ TypedAttr StructDeclOp::bindReference(ParameterEvaluationContext *evalCtx,
 
   auto typeExpr =
       GeneratorAttr::get(sig.getParamTypes(), genBody, sig.getParamListAttrs());
-  if (paramValues.empty())
+  if (!paramValues)
     return typeExpr;
 
   // TODO: maybe worth a cache here?
   return BindParamsAttr::get(typeExpr.getContext(), typeExpr, paramValues,
+                             /*discharged=*/nullptr, /*resultType=*/{},
                              evalCtx);
 }
 
 LIT::StructType
 StructDeclOp::bindAllReferences(ParameterEvaluationContext *evalCtx,
                                 ArrayRef<TypedAttr> paramValues) {
-  TypedAttr typeVal = this->bindReference(evalCtx, paramValues);
+  assert(getSignature().getParamTypes().size() == paramValues.size());
+  TypedAttr typeVal = this->bindReference(
+      evalCtx, ParamsBindingArrayAttr::get(getContext(), paramValues));
   // must be fully resolved to a struct type.
   return cast<LIT::StructType>(ParamType::get(typeVal));
 }
@@ -1400,6 +1402,8 @@ static DebugInfo::DIFileAttr getTopLevelScope(Operation *op) {
 LogicalResult StructDeclOp::verify() {
   if (getFields().getNumArguments())
     return emitOpError("expected declaration body to have no arguments");
+  if (isEnum() && isUnion())
+    return emitOpError("expected at most one of 'isEnum' and 'isUnion'");
   return verifyTopLevelLocScope(*this);
 }
 
@@ -1450,7 +1454,7 @@ void StructDeclOp::build(OpBuilder &builder, OperationState &result,
         /*hasStableDecorator=*/{}, /*stableSinceVersion=*/{}, /*sourceName=*/{},
         /*minAlignment=*/{}, /*convention=*/{},
         /*registerPassableConstraint=*/{}, /*annotations=*/{},
-        /*isEnum=*/{});
+        /*isEnum=*/{}, /*isUnion=*/{});
   result.regions[0]->push_back(new Block());
 }
 
@@ -1459,8 +1463,8 @@ void StructDeclOp::build(OpBuilder &builder, OperationState &result,
 //===----------------------------------------------------------------------===//
 
 LogicalResult EnumCaseOp::verify() {
-  if (!cast<StructDeclOp>((*this)->getParentOp()).isEnum())
-    return emitOpError("expected to be in the body of an enum");
+  if (!cast<StructDeclOp>((*this)->getParentOp()).isEnumOrUnion())
+    return emitOpError("expected to be in the body of an enum or union");
   if (getName().empty())
     return emitOpError("expected a non-empty case name");
   return success();
@@ -1641,6 +1645,47 @@ void ExtensionDeclOp::build(OpBuilder &builder, OperationState &result,
 }
 
 //===----------------------------------------------------------------------===//
+// RefUnionCastOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult
+RefUnionCastOp::inferReturnTypes(MLIRContext *context,
+                                 std::optional<Location> loc, Adaptor adaptor,
+                                 SmallVectorImpl<Type> &inferredReturnTypes) {
+  auto ref = dyn_cast<RefType>(adaptor.getContainer().getType());
+  auto storage = ref ? sugarDynCast<UntaggedUnionType>(ref.getElementType())
+                     : UntaggedUnionType();
+  if (!storage)
+    return mlir::emitOptionalError(
+        loc, "container must reference untagged union storage");
+  auto index = dyn_cast<TypedAttr>(adaptor.getIndexAttr());
+  if (!index || !index.getType().isIndex())
+    return mlir::emitOptionalError(loc, "member index must have index type");
+  if (auto constant = dyn_cast<IntegerAttr>(index)) {
+    if (constant.getInt() < 0)
+      return mlir::emitOptionalError(loc, "member index must be nonnegative");
+    if (auto members = dyn_cast<ParamListAttr>(storage.getVariadic());
+        members && uint64_t(constant.getInt()) >= members.getValues().size())
+      return mlir::emitOptionalError(loc, "member index out of range");
+  }
+  auto member = ParamListGetAttr::get(storage.getVariadic(), index);
+  inferredReturnTypes.push_back(RefType::get(
+      ParamType::get(member), ref.getOrigin(), ref.getAddressSpace()));
+  return success();
+}
+
+LogicalResult RefUnionCastOp::verify() {
+  SmallVector<Type> inferred;
+  if (failed(
+          inferReturnTypes(getContext(), getLoc(), Adaptor(*this), inferred)))
+    return failure();
+  if (!isEqualCanon(getType(), inferred.front()))
+    return emitOpError("result must preserve the member type, container origin "
+                       "and address space");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // RefStructGEROp
 //===----------------------------------------------------------------------===//
 
@@ -1675,8 +1720,10 @@ RefStructGEROp::verifySymbolUses(SymbolTableCollection &symbolTable) {
 }
 
 void RefStructGEROp::build(OpBuilder &builder, OperationState &result,
-                           Value structBaseRef, StructFieldOp field) {
-  auto resultType = getFieldType(cast<RefType>(structBaseRef.getType()), field);
+                           Value structBaseRef, StructFieldOp field,
+                           ParameterEvaluationContext *ctx) {
+  auto resultType =
+      getFieldType(cast<RefType>(structBaseRef.getType()), field, ctx);
   result.addTypes(resultType);
   result.addAttribute("field", field.getNameAttr());
   // Don't add index attribute for field access
@@ -1795,8 +1842,11 @@ struct ResolveIndexToFieldName : public mlir::OpRewritePattern<RefStructGEROp> {
       return op.emitOpError("field index ") << index << " is out of bounds";
 
     // Replace with field name access
-    rewriter.replaceOpWithNewOp<RefStructGEROp>(op, op.getContainer(),
-                                                targetField);
+    RefType fieldRefType = RefStructGEROp::getReboundFieldType(
+        op.getContainer().getType(), targetField.getNameAttr(),
+        op.getType().getElementType());
+    rewriter.replaceOpWithNewOp<RefStructGEROp>(
+        op, fieldRefType, targetField.getNameAttr(), op.getContainer());
     return success();
   }
 };
@@ -2103,9 +2153,58 @@ TraitSymbolAttr TraitDeclOp::bindReference(ArrayRef<TypedAttr> paramValues) {
 // TryOp
 //===----------------------------------------------------------------------===//
 
+/// Parses one or more except regions, the else region, and an optional finally
+/// region. An unreachable block represents the absent semantic-only finally
+/// region after semantic control-flow lowering.
+static ParseResult
+parseTryHandlers(OpAsmParser &parser,
+                 SmallVectorImpl<std::unique_ptr<Region>> &exceptRegions,
+                 Region &elseRegion, Region &finallyRegion) {
+  if (failed(parser.parseKeyword("except")))
+    return failure();
+  do {
+    auto &region = *exceptRegions.emplace_back(std::make_unique<Region>());
+    if (failed(parseRegionWithArgs(parser, region)))
+      return failure();
+  } while (succeeded(parser.parseOptionalKeyword("except")));
+
+  if (failed(parser.parseKeyword("else")) ||
+      failed(parseRegionWithArgs(parser, elseRegion)))
+    return failure();
+
+  if (succeeded(parser.parseOptionalKeyword("finally"))) {
+    if (failed(parser.parseRegion(finallyRegion)))
+      return failure();
+  } else {
+    Block &block = finallyRegion.emplaceBlock();
+    OpBuilder builder(parser.getContext());
+    builder.setInsertionPointToEnd(&block);
+    HLCF::UnreachableOp::create(builder, UnknownLoc::get(parser.getContext()));
+  }
+  return success();
+}
+
+/// Prints handler regions in source order instead of their ODS storage order.
+static void printTryHandlers(OpAsmPrinter &printer, Operation *op,
+                             MutableArrayRef<Region> exceptRegions,
+                             Region &elseRegion, Region &finallyRegion) {
+  assert(!exceptRegions.empty() && "try requires at least one except region");
+  for (Region &region : exceptRegions) {
+    printer << " except ";
+    printRegionWithArgs(printer, op, region);
+  }
+  printer << " else ";
+  printRegionWithArgs(printer, op, elseRegion);
+  if (!isa<HLCF::UnreachableOp>(finallyRegion.front().front())) {
+    printer << " finally ";
+    printer.printRegion(finallyRegion);
+  }
+}
+
 void TryOp::getEntryTargets(ArrayRef<Attribute> operands,
                             SmallVectorImpl<HLCF::ControlFlowTarget> &targets) {
-  targets.emplace_back(0, getTryRegion().getArguments());
+  targets.emplace_back(getTryRegion().getRegionNumber(),
+                       getTryRegion().getArguments());
 }
 
 ValueRange TryOp::getEntryArguments(std::optional<unsigned> target) {
@@ -2125,10 +2224,26 @@ TryOp::parametric_interpret(ArrayRef<Attribute> operands,
   return interpret(operands, state);
 }
 
+/// Returns whether the semantic-only finally region is present. An empty block
+/// is present but still under construction.
+bool TryOp::hasFinally() {
+  Block &finally = getFinallyRegion().front();
+  return finally.empty() || !isa<HLCF::UnreachableOp>(finally.front());
+}
+
+/// Returns true if the finally block is absent or contains only a yield.
 bool TryOp::hasTrivialFinally() {
+  if (!hasFinally())
+    return true;
   Block &finally = getFinallyRegion().front();
   return llvm::hasSingleElement(finally) &&
          isa<TryYieldOp>(finally.getTerminator());
+}
+
+LogicalResult TryOp::verify() {
+  if (getExceptRegions().empty())
+    return emitOpError("requires at least one except region");
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -2145,23 +2260,28 @@ void TryYieldOp::getBranchTargets(
   if (!isa<TryOp>(region->getParentOp()))
     region = region->getParentRegion();
 
-  switch (region->getRegionNumber()) {
-  case TryOp::kTRY:
+  auto tryOp = cast<TryOp>(region->getParentOp());
+  if (region == &tryOp.getTryRegion()) {
     // Yield from the 'try' region branches to the 'else' region.
-    targets.emplace_back(TryOp::kELSE, getOperands());
-    break;
-  case TryOp::kEXCEPT:
-  case TryOp::kELSE:
+    targets.emplace_back(tryOp.getElseRegion().getRegionNumber(),
+                         getOperands());
+    return;
+  }
+  auto containsRegion = [&](MutableArrayRef<Region> regions) {
+    return llvm::any_of(
+        regions, [&](Region &candidate) { return &candidate == region; });
+  };
+  if (region == &tryOp.getElseRegion() ||
+      containsRegion(tryOp.getExceptRegions())) {
     // Yield from either the 'except' or 'else' regions branches back to the
     // parent operation.
     targets.emplace_back(std::nullopt, getOperands());
-    break;
-  case TryOp::kFINALLY:
-    // The finally region is a no-op according to HLCF.
-    break;
-  default:
-    llvm_unreachable("unknown lit.try region");
+    return;
   }
+  if (region == &tryOp.getFinallyRegion())
+    // The finally region is a no-op according to HLCF.
+    return;
+  llvm_unreachable("unknown lit.try region");
 }
 
 ErrorTreeOrSuccess TryYieldOp::interpret(ArrayRef<Attribute> operands,
@@ -2169,19 +2289,22 @@ ErrorTreeOrSuccess TryYieldOp::interpret(ArrayRef<Attribute> operands,
   // There should always be a parent TryOp.
   auto tryOp = cast<TryOp>((*this)->getParentOp());
 
-  switch ((*this)->getParentRegion()->getRegionNumber()) {
-  case TryOp::kTRY:
+  Region *region = (*this)->getParentRegion();
+  auto containsRegion = [&](MutableArrayRef<Region> regions) {
+    return llvm::any_of(
+        regions, [&](Region &candidate) { return &candidate == region; });
+  };
+  if (region == &tryOp.getTryRegion())
     // Yield from the 'try' region branches to the 'else' region.
     return state.transferControlFlowTo(tryOp.getElseRegion(), operands);
-  case TryOp::kELSE:
+  if (region == &tryOp.getElseRegion() ||
+      containsRegion(tryOp.getExceptRegions()))
     // Yield from either the 'except' or 'else' regions branches back to the
     // parent region which continues after the try.
     return state.transferControlFlowTo(tryOp, operands);
-  case TryOp::kFINALLY:
+  if (region == &tryOp.getFinallyRegion())
     llvm_unreachable("Should be processed by LowerSemanticCF");
-  default:
-    llvm_unreachable("unknown lit.try region");
-  }
+  llvm_unreachable("unknown lit.try region");
 }
 
 ErrorTreeOrSuccess
@@ -2194,13 +2317,21 @@ TryYieldOp::parametric_interpret(ArrayRef<Attribute> operands,
 // TryRaiseOp
 //===----------------------------------------------------------------------===//
 
-/// Return true if the operation is a loop and has a matching label.
+/// Return true if the operation is a try with the requested label.
 static bool isMatchingTry(Operation *op, StringAttr label) {
   if (auto tryOp = dyn_cast<LIT::TryOp>(op)) {
     assert(tryOp.getLabelAttr() && "LowerSemanticCF ensures labels on lit.try");
     return tryOp.getLabelAttr() == label;
   }
   return false;
+}
+
+/// Returns the try operation selected by this raise's label.
+static TryOp getMatchingTry(TryRaiseOp raiseOp) {
+  auto tryOp = raiseOp->getParentOfType<TryOp>();
+  while (tryOp && !isMatchingTry(tryOp, raiseOp.getLabelAttr()))
+    tryOp = tryOp->getParentOfType<TryOp>();
+  return tryOp;
 }
 
 bool TryRaiseOp::isParentNode(Operation *op) {
@@ -2210,27 +2341,42 @@ bool TryRaiseOp::isParentNode(Operation *op) {
 void TryRaiseOp::getBranchTargets(
     ArrayRef<Attribute> operands,
     SmallVectorImpl<HLCF::ControlFlowTarget> &targets) {
-  targets.emplace_back(1, getOperands());
+  TryOp tryOp = getMatchingTry(*this);
+  if (!tryOp)
+    return;
+  int64_t handlerIndex = getHandlerIndexAttr().getInt();
+  if (handlerIndex < 0 ||
+      static_cast<size_t>(handlerIndex) >= tryOp.getExceptRegions().size())
+    return;
+  targets.emplace_back(tryOp.getExceptRegion(handlerIndex).getRegionNumber(),
+                       getOperands());
 }
 
 ErrorTreeOrSuccess TryRaiseOp::interpret(ArrayRef<Attribute> operands,
                                          InterpreterState &state) {
   // There should always be a parent TryOp.
-  auto tryOp = (*this)->getParentOfType<TryOp>();
-  while (tryOp) {
-    if (isMatchingTry(tryOp, getLabelAttr()))
-      break;
-    tryOp = tryOp->getParentOfType<TryOp>();
-  }
+  TryOp tryOp = getMatchingTry(*this);
   assert(tryOp && "LowerSemanticCF ensures this before elaboration");
 
-  return state.transferControlFlowTo(tryOp.getExceptRegion(), operands);
+  return state.transferControlFlowTo(
+      tryOp.getExceptRegion(getHandlerIndexAttr().getInt()), operands);
 }
 
 ErrorTreeOrSuccess
 TryRaiseOp::parametric_interpret(ArrayRef<Attribute> operands,
                                  ParametricInterpreterState &state) {
   return interpret(operands, state);
+}
+
+LogicalResult TryRaiseOp::verify() {
+  TryOp tryOp = getMatchingTry(*this);
+  if (!tryOp)
+    return emitOpError("does not reference an enclosing try");
+  int64_t handlerIndex = getHandlerIndexAttr().getInt();
+  if (handlerIndex < 0 ||
+      static_cast<size_t>(handlerIndex) >= tryOp.getExceptRegions().size())
+    return emitOpError("handler index is out of range");
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -2619,7 +2765,9 @@ RefPackExtractOp::inferReturnTypes(MLIRContext *context,
   // type list.  Extract the element from the type list.
   auto typeAttr = ParamListGetAttr::get(refPackTy.getVariadic(), indexAttr);
   Type type = ParamType::get(typeAttr);
-  inferredReturnTypes.push_back(refPackTy.getElementRefTypeFor(type));
+  auto origin = OriginElementAttr::get(refPackTy.getOrigin(), indexAttr);
+  inferredReturnTypes.push_back(
+      RefType::get(type, origin, refPackTy.getAddressSpace()));
   return success();
 }
 

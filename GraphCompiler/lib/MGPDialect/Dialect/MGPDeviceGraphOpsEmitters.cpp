@@ -53,11 +53,8 @@ LogicalResult DeviceGraphCacheOp::emitMojo(MOGG::EmitMojoState &state) {
   using namespace MOGG;
 
   MojoValue theContext = state.getMojoValueFor(getTheContext());
-  MojoValue cache = state.builder.var(MojoValue(kStructPointer)(
-      /*parameters=*/{},
-      /*operands=*/{
-          MojoValue(kParameterTo)
-              .equal(StateContextRef(theContext).getDeviceGraphCache())}));
+  MojoValue cache = state.file->var(kStructPointer(/*operands=*/{
+      kParameterTo.equal(StateContextRef(theContext).getDeviceGraphCache())}));
   state.setMojoValueFor(getOutCache(), cache);
   return success();
 }
@@ -73,10 +70,9 @@ LogicalResult DeviceGraphYieldOp::emitMojo(MOGG::EmitMojoState &state) {
 
   for (Value output : getOutputs()) {
     MojoValue outVal = state.getMojoValueFor(output);
-    MojoValue asyncValue =
-        outVal.get(kFnAsyncPack)(/*parameters=*/{}, /*operands=*/{});
-    state.builder.call(builder.addOutput(),
-                       /*parameters=*/{}, /*operands=*/{asyncValue});
+    MojoValue asyncValue = outVal.get(kFnAsyncPack)(/*operands=*/{});
+    state.file->call(builder.addOutput(),
+                     /*parameters=*/{}, /*operands=*/{asyncValue});
   }
   return success();
 }
@@ -93,11 +89,29 @@ LogicalResult DeviceGraphAllocOp::emitMojo(MOGG::EmitMojoState &state) {
 
   DeviceRefAttr hostDevice = M::getHostDevice(getContext());
   MojoValue isHostParam(getOutBuffer().getType().getDevice() == hostDevice);
-  MojoValue result = state.builder.var(function(
-      /*parameters=*/{isHostParam},
-      /*operands=*/{state.getMojoValueFor(getRuntimeSize()),
-                    state.getMojoValueFor(getGraphBuilder())}));
+  MojoValue result = state.file->var(
+      function[{isHostParam}]({state.getMojoValueFor(getRuntimeSize()),
+                               state.getMojoValueFor(getGraphBuilder())}));
   state.setMojoValueFor(getOutBuffer(), result);
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// DeviceGraphAddInputOp
+//===----------------------------------------------------------------------===//
+
+// Emits `var stable_N = builder.add_input(input)`. A shape-only value is
+// rebound to that kind first, which is how `add_input` knows to record the
+// tensor in place instead of copying it into a stable location.
+LogicalResult DeviceGraphAddInputOp::emitMojo(MOGG::EmitMojoState &state) {
+  using namespace MOGG;
+  DeviceGraphBuilderRef builder(state.getMojoValueFor(getGraphBuilder()));
+  MojoValue input = state.getMojoValueFor(getInput());
+  if (getShapeOnly()) {
+    MojoValue kind = kStructDeviceGraphInputKind.get(kInputKindShapeOnly);
+    input = state.file->var(input.get(kFnWithKind)[{kind}](/*operands=*/{}));
+  }
+  state.setMojoValueFor(getResult(), state.file->var(builder.addInput(input)));
   return success();
 }
 
@@ -111,7 +125,7 @@ LogicalResult
 DeviceGraphRecordingContextOp::emitMojo(MOGG::EmitMojoState &state) {
   using namespace MOGG;
   DeviceGraphBuilderRef builder(state.getMojoValueFor(getGraphBuilder()));
-  MojoValue result = state.builder.var(builder.recordingContext());
+  MojoValue result = state.file->var(builder.recordingContext());
   state.setMojoValueFor(getContext(), result);
   return success();
 }
@@ -124,7 +138,7 @@ DeviceGraphRecordingContextOp::emitMojo(MOGG::EmitMojoState &state) {
 LogicalResult DeviceGraphDeviceContextOp::emitMojo(MOGG::EmitMojoState &state) {
   using namespace MOGG;
   DeviceGraphBuilderRef builder(state.getMojoValueFor(getGraphBuilder()));
-  MojoValue result = state.builder.var(builder.context());
+  MojoValue result = state.file->var(builder.context());
   state.setMojoValueFor(getDeviceContext(), result);
   return success();
 }
@@ -166,17 +180,15 @@ LogicalResult DeviceGraphDependenciesOp::emitMojo(MOGG::EmitMojoState &state) {
     if (result.use_empty())
       continue;
 
-    MojoValue optionalType = MojoValue(
-        kStructOptional)[EmitMojoState::mlirTypeToMojoType(result.getType())];
-    MojoValue outVar =
-        state.builder.var(optionalType(/*parameters=*/{},
-                                       /*operands=*/{MojoValue(kComptimeNone)}),
-                          /*cache=*/false);
+    MojoValue optionalType =
+        kStructOptional[EmitMojoState::mlirTypeToMojoType(result.getType())];
+    MojoValue outVar = state.file->var(optionalType({kComptimeNone}),
+                                       /*cache=*/false);
     surfaced.emplace_back(result, yielded, outVar);
   }
 
   NamedMojoDef builderParam =
-      NamedMojoDef::asVerbatim("builder", MojoValue(kStructDeviceGraphBuilder));
+      NamedMojoDef::asVerbatim("builder", kStructDeviceGraphBuilder);
   builderParam.argConvention = "mut";
 
   // Surfacing closures write their `Optional` vars, so capture by `mut`. One
@@ -186,7 +198,7 @@ LogicalResult DeviceGraphDependenciesOp::emitMojo(MOGG::EmitMojoState &state) {
       surfaced.empty() ? llvm::StringRef("imm") : llvm::StringRef("mut");
 
   bool errOccurred = false;
-  MojoValue workClosure = state.builder.lambda(
+  MojoValue workClosure = state.file->lambda(
       "work", /*parameters=*/{}, /*arguments=*/{builderParam},
       /*returnType=*/std::nullopt,
       // Never inline: single-use per-kernel bodies otherwise merge into the
@@ -194,30 +206,31 @@ LogicalResult DeviceGraphDependenciesOp::emitMojo(MOGG::EmitMojoState &state) {
       MojoBuilder::LambdaInline::kNever,
       /*isAsync=*/false, /*raises=*/true, /*captureConvention=*/workConvention,
       [&](const FunctionBody &functionBody) {
-        state.setMojoValueFor(builderArg, functionBody.arguments.front());
+        state.setMojoValueFor(builderArg,
+                              functionBody.arguments.front().resolvedName);
         for (Operation &op : getBodyBlock().getOperations())
           if (state.lowerOpToMojo(&op).failed()) {
             errOccurred = true;
             return;
           }
         for (const SurfacedResult &s : surfaced)
-          state.builder.assign(s.outVar,
-                               state.getMojoValueFor(s.yielded).transfer());
+          state.file->assign(s.outVar,
+                             state.getMojoValueFor(s.yielded).transfer());
       });
   if (errOccurred)
     return failure();
 
   SmallVector<MojoValue> depValues = state.getMojoValuesFor(getDependencies());
-  MojoValue dependenciesList = state.builder.listLiteral(depValues);
+  MojoValue dependenciesList = state.file->listLiteral(depValues);
 
   DeviceGraphBuilderRef builder(state.getMojoValueFor(getGraphBuilder()));
   MojoValue node =
-      state.builder.var(builder.region(workClosure, dependenciesList));
+      state.file->var(builder.region(workClosure, dependenciesList));
   state.setMojoValueFor(getNode(), node);
 
   for (const SurfacedResult &s : surfaced)
-    state.setMojoValueFor(s.result, state.builder.var(s.outVar.get("take")(
-                                        /*parameters=*/{}, /*operands=*/{})));
+    state.setMojoValueFor(
+        s.result, state.file->var(s.outVar.get("take")(/*operands=*/{})));
 
   return success();
 }
@@ -231,8 +244,8 @@ LogicalResult DeviceGraphStableGetOp::emitMojo(MOGG::EmitMojoState &state) {
   using namespace MOGG;
 
   DeviceGraphBuilderRef builder(state.getMojoValueFor(getGraphBuilder()));
-  state.setMojoValueFor(
-      getResult(), state.builder.var(builder.getStable(MojoValue(getIndex()))));
+  state.setMojoValueFor(getResult(), state.file->var(builder.getStable(
+                                         state.getMojoValueFor(getIndex()))));
   return success();
 }
 
@@ -245,15 +258,16 @@ LogicalResult DeviceGraphStablePlaceOp::emitMojo(MOGG::EmitMojoState &state) {
   auto extractDecl =
       state.registry.lookupPrimitive(TensorExtractBufferOp::getOperationName());
   MojoValue extractBuffer(extractDecl.getSymNameAttr().strref());
-  MojoValue buffer = state.builder.var(extractBuffer(
-      /*parameters=*/{}, {state.getMojoValueFor(getTensor())}));
+  MojoValue buffer =
+      state.file->var(extractBuffer({state.getMojoValueFor(getTensor())}));
   MojoValue dataPtr =
       OpaquePointerRef(ManagedTensorSliceRef(buffer).unsafePtr())
-          .bitcast(MojoValue(kComptimeDTypeNoneType))();
+          .bitcast(kComptimeDTypeNoneType)();
 
   DeviceGraphBuilderRef builder(state.getMojoValueFor(getGraphBuilder()));
-  state.setMojoValueFor(getPlacedAddr(), state.builder.var(builder.placeStable(
-                                             MojoValue(getIndex()), dataPtr)));
+  state.setMojoValueFor(getPlacedAddr(),
+                        state.file->var(builder.placeStable(
+                            state.getMojoValueFor(getIndex()), dataPtr)));
   return success();
 }
 
@@ -277,18 +291,15 @@ LogicalResult DeviceGraphStableTensorOp::emitMojo(MOGG::EmitMojoState &state) {
   // `kind` names how the tensor participates as a device graph input; the
   // Mojo default (`data`) is left implicit.
   if (tensorType.getMut())
-    params.push_back(
-        MojoValue(kParameterKind)
-            .equal(
-                MojoValue(kStructDeviceGraphInputKind).get(kInputKindMutable)));
+    params.push_back(kParameterKind.equal(
+        kStructDeviceGraphInputKind.get(kInputKindMutable)));
   else if (M::isHostPlaced(tensorType.getDevice()))
     params.push_back(
-        MojoValue(kParameterKind)
-            .equal(MojoValue(kStructDeviceGraphInputKind).get(kInputKindHost)));
+        kParameterKind.equal(kStructDeviceGraphInputKind.get(kInputKindHost)));
 
-  state.setMojoValueFor(getResult(),
-                        state.builder.var(function(
-                            params, state.getMojoValuesFor(getOperands()))));
+  state.setMojoValueFor(
+      getResult(),
+      state.file->var(function[params](state.getMojoValuesFor(getOperands()))));
   return success();
 }
 
@@ -299,24 +310,22 @@ emitCollectiveBuildForClosure(MOGG::EmitMojoState &state,
                               DeviceGraphCollectiveCreateOp op) {
   using namespace MOGG;
 
-  NamedMojoDef nParam("n", MojoValue("Int"));
+  NamedMojoDef nParam("n", "Int");
   NamedMojoDef builderParam =
-      NamedMojoDef::asVerbatim("builder", MojoValue(kStructDeviceGraphBuilder));
+      NamedMojoDef::asVerbatim("builder", kStructDeviceGraphBuilder);
   builderParam.argConvention = "mut";
 
   MojoValue sharedContext = state.getMojoValueFor(op.getTheContext());
 
-  llvm::SmallBitVector shapeOnlyInputs = op.shapeOnlyInputs();
-
   bool errOccurred = false;
-  MojoValue buildFor = state.builder.lambda(
+  MojoValue buildFor = state.file->lambda(
       "collective_build_for", /*parameters=*/{nParam},
       /*arguments=*/{builderParam},
       /*returnType=*/std::nullopt, MojoBuilder::LambdaInline::kNever,
       /*isAsync=*/false, /*raises=*/true,
       /*captureConvention=*/"imm", [&](const FunctionBody &buildBody) {
-        MojoValue n = buildBody.parameters.front();
-        MojoValue builderArgMojo = buildBody.arguments.front();
+        MojoValue n = buildBody.parameters.front().resolvedName;
+        MojoValue builderArgMojo = buildBody.arguments.front().resolvedName;
 
         for (Region &region : op.getGraphs()) {
           state.setMojoValueFor(region.front().getArgument(1), sharedContext);
@@ -335,26 +344,8 @@ emitCollectiveBuildForClosure(MOGG::EmitMojoState &state,
                                          block.getArguments().end());
 
           auto regionBody = [&] {
-            DeviceGraphBuilderRef builderValue(builderArgMojo);
-            for (auto [i, arg, operand] :
-                 llvm::enumerate(blockInputs, regionInputs)) {
-              if (!isDeviceGraphInput(operand)) {
-                state.setMojoValueFor(arg, state.getMojoValueFor(operand));
-                continue;
-              }
-              MojoValue input = state.getMojoValueFor(operand);
-              // The tensor was unpacked once with the kind its type implies;
-              // a region that reads only its shape rebinds it so `add_input`
-              // records it in place instead of copying it.
-              if (shapeOnlyInputs.test(inputOffset + i)) {
-                MojoValue kind = MojoValue(kStructDeviceGraphInputKind)
-                                     .get(kInputKindShapeOnly);
-                input = state.builder.var(input.get(kFnWithKind)(
-                    /*parameters=*/{kind}, /*operands=*/{}));
-              }
-              MojoValue stable =
-                  state.builder.var(builderValue.addInput(input));
-              state.setMojoValueFor(arg, stable);
+            for (auto [arg, operand] : llvm::zip(blockInputs, regionInputs)) {
+              state.setMojoValueFor(arg, state.getMojoValueFor(operand));
             }
 
             for (Operation &opInBody : block.getOperations())
@@ -365,16 +356,16 @@ emitCollectiveBuildForClosure(MOGG::EmitMojoState &state,
           };
 
           if (idx == 0)
-            branch = &state.builder.if_(n.eq(MojoValue(idx)), regionBody,
-                                        /*comptime=*/true);
+            branch = &state.file->if_(n.eq(idx), regionBody,
+                                      /*comptime=*/true);
           else
-            branch = &branch->elif_(n.eq(MojoValue(idx)), regionBody);
+            branch = &branch->elif_(n.eq(idx), regionBody);
 
           inputOffset += numRegionInputs;
         }
 
         branch->else_([&] {
-          state.builder.raise(
+          state.file->raise(
               "Error(\"unexpected device index in collective device graph "
               "build\")");
         });
@@ -392,16 +383,15 @@ emitCollectiveKeyForClosure(MOGG::EmitMojoState &state,
                             DeviceGraphCollectiveCreateOp op) {
   using namespace MOGG;
 
-  NamedMojoDef nParam("n", MojoValue("Int"));
+  NamedMojoDef nParam("n", "Int");
 
-  return state.builder.lambda(
+  return state.file->lambda(
       "collective_key_for", /*parameters=*/{nParam},
       /*arguments=*/{},
-      /*returnType=*/MojoValue(kStructString),
-      MojoBuilder::LambdaInline::kNever,
+      /*returnType=*/kStructString, MojoBuilder::LambdaInline::kNever,
       /*isAsync=*/false, /*raises=*/true, /*captureConvention=*/"imm",
       [&](const FunctionBody &keyBody) {
-        MojoValue n = keyBody.parameters.front();
+        MojoValue n = keyBody.parameters.front().resolvedName;
 
         size_t inputOffset = 0;
         MojoBuilder *branch = nullptr;
@@ -417,23 +407,22 @@ emitCollectiveKeyForClosure(MOGG::EmitMojoState &state,
               if (isDeviceGraphInput(input))
                 keyInputs.push_back(state.getMojoValueFor(input));
 
-            MojoValue key = state.builder.var(
-                MojoValue(kStructDeviceGraphCache)
-                    .get("make_key")(/*parameters=*/{}, keyInputs));
-            state.builder.returnsValue(key.transfer());
+            MojoValue key = state.file->var(
+                kStructDeviceGraphCache.get("make_key")(keyInputs));
+            state.file->returnsValue(key.transfer());
           };
 
           if (idx == 0)
-            branch = &state.builder.if_(n.eq(MojoValue(idx)), keyRegionBody,
-                                        /*comptime=*/true);
+            branch = &state.file->if_(n.eq(idx), keyRegionBody,
+                                      /*comptime=*/true);
           else
-            branch = &branch->elif_(n.eq(MojoValue(idx)), keyRegionBody);
+            branch = &branch->elif_(n.eq(idx), keyRegionBody);
 
           inputOffset += numRegionInputs;
         }
 
         branch->else_([&] {
-          state.builder.raise(
+          state.file->raise(
               "Error(\"unexpected device index in collective device graph "
               "key\")");
         });
@@ -469,10 +458,10 @@ DeviceGraphCollectiveCreateOp::emitMojo(MOGG::EmitMojoState &state) {
     SmallVector<MojoValue> deviceContextValues;
     for (const MojoValue &ctx : state.getMojoValuesFor(getDeviceContexts()))
       deviceContextValues.push_back(
-          state.builder.var(ctx.get(kFnAssertDefaultTarget)({}, {})));
-    MojoValue contextsArray = state.builder.varDecl(contextsArrayType);
-    state.builder.assign(contextsArray,
-                         state.builder.listLiteral(deviceContextValues));
+          state.file->var(ctx.get(kFnAssertDefaultTarget)({})));
+    MojoValue contextsArray = state.file->varDecl(contextsArrayType);
+    state.file->assign(contextsArray,
+                       state.file->listLiteral(deviceContextValues));
 
     SmallVector<MojoValue> collectiveArgs = {
         contextsArray, *buildFor, keyFor,
@@ -493,15 +482,14 @@ DeviceGraphCollectiveCreateOp::emitMojo(MOGG::EmitMojoState &state) {
           return emitOpError("stable slot #")
                  << slot << " lives on device " << device
                  << ", which is not one of the collective's device contexts";
-        stableDevices.push_back(
-            MojoValue(static_cast<uint64_t>(it - contexts.begin())));
+        stableDevices.push_back(static_cast<uint64_t>(it - contexts.begin()));
       }
       collectiveArgs.push_back(DeviceGraphRef::stableDevicesArg(
-          state.builder.listLiteral(stableDevices)));
+          state.file->listLiteral(stableDevices)));
     }
 
     graphsArray =
-        state.builder.var(DeviceGraphRef::createCollective(collectiveArgs));
+        state.file->var(DeviceGraphRef::createCollective(collectiveArgs));
   } else {
     if (StableAddressArrayAttr stableTypes = getStableTypesAttr();
         stableTypes && !stableTypes.getValue().empty())
@@ -510,32 +498,32 @@ DeviceGraphCollectiveCreateOp::emitMojo(MOGG::EmitMojoState &state) {
 
     // Uncached path: build each graph individually so the op does not require
     // a shared cache.
-    NamedMojoDef builderParam = NamedMojoDef::asVerbatim(
-        "builder", MojoValue(kStructDeviceGraphBuilder));
+    NamedMojoDef builderParam =
+        NamedMojoDef::asVerbatim("builder", kStructDeviceGraphBuilder);
     builderParam.argConvention = "mut";
 
-    graphsArray = state.builder.varDecl(MojoValue(graphsArrayType));
+    graphsArray = state.file->varDecl(graphsArrayType);
     for (auto [idx, ctx] : llvm::enumerate(getDeviceContexts())) {
-      MojoValue buildDevice = state.builder.lambda(
+      MojoValue buildDevice = state.file->lambda(
           "collective_build_device", /*parameters=*/{},
           /*arguments=*/{builderParam},
           /*returnType=*/std::nullopt, MojoBuilder::LambdaInline::kNever,
           /*isAsync=*/false, /*raises=*/true,
           /*captureConvention=*/"var", [&](const FunctionBody &bd) {
-            state.builder.call(*buildFor, /*parameters=*/{MojoValue(idx)},
-                               /*operands=*/{bd.arguments.front()});
+            state.file->call(*buildFor, /*parameters=*/{idx},
+                             /*operands=*/{bd.arguments.front().resolvedName});
           });
 
-      MojoValue graph = state.builder.var(
+      MojoValue graph = state.file->var(
           DeviceGraphRef::create({state.getMojoValueFor(ctx), buildDevice}));
-      state.builder.assign(graphsArray[MojoValue(idx)], graph);
+      state.file->assign(graphsArray[idx], graph);
     }
   }
 
   // Named per-device variables keep an origin so consumers can transfer them
   // with `^`.
   for (unsigned i = 0; i < numGraphs; ++i) {
-    MojoValue graphVar = state.builder.var(graphsArray[MojoValue(i)]);
+    MojoValue graphVar = state.file->var(graphsArray[i]);
     state.setMojoValueFor(getOutGraphs()[i], graphVar);
   }
 

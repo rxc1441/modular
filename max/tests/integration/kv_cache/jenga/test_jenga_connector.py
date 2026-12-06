@@ -53,6 +53,7 @@ from max.pipelines.kv_cache.kv_connector import (
     CompletedLookup,
     KVConnector,
     KVConnectorTransfer,
+    KVLoadAbandoned,
     KVLoadFailed,
     KVLoadRefused,
     KVLookup,
@@ -155,8 +156,14 @@ class FakeProbe:
     or timed out on does.
     """
 
-    def __init__(self, answers: Sequence[Mapping[str, Sequence[bool]]]) -> None:
+    def __init__(
+        self,
+        answers: Sequence[Mapping[str, Sequence[bool]]],
+        runs: Sequence[Mapping[str, int]] | None = None,
+    ) -> None:
         self._answers: Sequence[Mapping[str, Sequence[bool]]] | None = answers
+        self._runs = runs
+        self.runs_error: Exception | None = None
         self.answered = False
         self.error: Exception | None = None
         self.polls = 0
@@ -172,11 +179,19 @@ class FakeProbe:
             raise RuntimeError("the probe has not answered yet")
         return self._answers
 
+    def colocated_runs(self) -> Sequence[Mapping[str, int]] | None:
+        if not self.answered:
+            raise RuntimeError("the probe has not answered yet")
+        if self.runs_error is not None:
+            raise self.runs_error
+        return self._runs
+
     def answer(self) -> None:
         self.answered = True
 
     def give_up(self) -> None:
         self._answers = None
+        self._runs = None
         self.answered = True
 
 
@@ -189,7 +204,8 @@ class FakeConnector:
     connector holds rather than sending the manager back to ``lookup``, and
     ``probe_leaves`` narrows that answer to the leaves it names.
     ``deferred_probes`` makes ``start_probe`` hand back a :class:`FakeProbe`
-    over that same answer, which answers only when told to.
+    over that same answer, which answers only when told to, and reports
+    ``colocated`` as each leaf's co-located run.
     """
 
     name = "FakeConnector"
@@ -207,6 +223,7 @@ class FakeConnector:
         self.probe_answers = probe_answers
         self.deferred_probes = deferred_probes
         self.probe_leaves: Sequence[str] | None = None
+        self.colocated: Mapping[str, int] | None = None
         # Whether a probe answer may be loaded from, as the tiered
         # connector's, which is one lookup, may.
         self.probes_are_lookups = False
@@ -227,8 +244,10 @@ class FakeConnector:
         self.evict_before_load: set[bytes] = set()
         # Raised by the next `load` in place of posting anything.
         self.load_error: Exception | None = None
-        # Whether the next load's transfer fails on its very first poll.
+        # Whether the next load's transfer fails on its very first poll, and
+        # what that poll raises in place of a plain ``KVLoadFailed``.
         self.fail_on_first_poll = False
+        self.first_poll_error: Exception | None = None
         # Hashes a load reports a remote peer served rather than this tier.
         self.peer_served: set[bytes] = set()
         self.asynchronous = asynchronous
@@ -237,6 +256,7 @@ class FakeConnector:
         self.skips_held = skips_held
         self.lookups: list[tuple[list[bytes], int, bytes | None]] = []
         self.chain_starts: list[int | None] = []
+        self.lease_colocated_runs: list[Mapping[str, int] | None] = []
         # Only the calls to the blocking `lookup`, which a deferred alloc
         # must never make because it runs on the scheduler thread.
         self.blocking_lookups = 0
@@ -246,6 +266,8 @@ class FakeConnector:
         self.offloads: list[
             tuple[dict[str, list[int]], dict[str, list[bytes]]]
         ] = []
+        # Each offload's placement key, parallel to ``offloads``.
+        self.placement_keys: list[int] = []
         self.touches: list[tuple[list[bytes], int]] = []
         self.transfers: list[FakeTransfer] = []
         # Offload transfers in the order the manager saw them land.
@@ -283,9 +305,11 @@ class FakeConnector:
         replica_idx: int = 0,
         hint: bytes | None = None,
         chain_start: int | None = None,
+        colocated_runs: Mapping[str, int] | None = None,
     ) -> KVLookup:
         self.lookups.append((list(block_hashes), replica_idx, hint))
         self.chain_starts.append(chain_start)
+        self.lease_colocated_runs.append(colocated_runs)
         masks = self._resident(block_hashes)
         if not self.deferred_lookups:
             return CompletedLookup(masks)
@@ -348,7 +372,12 @@ class FakeConnector:
     ) -> KVProbe | None:
         if not self.deferred_probes:
             return None
-        probe = FakeProbe(self._probe_answers(block_hashes, replica_idxs))
+        runs = (
+            None
+            if self.colocated is None
+            else [dict(self.colocated) for _ in replica_idxs]
+        )
+        probe = FakeProbe(self._probe_answers(block_hashes, replica_idxs), runs)
         self.started_probes.append(probe)
         return probe
 
@@ -395,6 +424,8 @@ class FakeConnector:
             for leaf_id, hashes in block_hashes.items()
         }
         transfer.fails = self.fail_on_first_poll
+        if self.first_poll_error is not None:
+            transfer.error = self.first_poll_error
         if not self.asynchronous:
             transfer.done = True
         self.transfers.append(transfer)
@@ -405,7 +436,10 @@ class FakeConnector:
         block_ids: Mapping[str, Sequence[int]],
         block_hashes: Mapping[str, Sequence[bytes]],
         replica_idx: int = 0,
+        *,
+        placement_key: int,
     ) -> KVConnectorTransfer:
+        self.placement_keys.append(placement_key)
         for leaf_id, hashes in block_hashes.items():
             assert len(hashes) == len(block_ids[leaf_id]), (
                 f"leaf {leaf_id!r} got {len(block_ids[leaf_id])} blocks for "
@@ -1095,6 +1129,98 @@ def test_a_failed_poll_unpins_without_publishing() -> None:
     )
 
 
+def test_an_abandoned_onload_keeps_its_pages_pinned_for_good() -> None:
+    """A poll that reports an abandoned copy keeps the onload's pages pinned.
+
+    The connector gave up on a copy the transport may still be running, so it
+    can write those pages at any later time. They are neither published nor
+    freed, and they stay out of the pool after the request lets them go,
+    while the request still rolls back and recomputes as on any failure.
+    """
+    connector = FakeConnector([FULL])
+    manager = make_manager(connector)
+    asked = _hold_only_in_the_connector(manager, connector, [1, 2, 3, 4])
+
+    ctx = make_ctx([1, 2, 3, 4])
+    manager.claim(ctx)
+    transfer = manager.alloc(ctx)
+    assert isinstance(transfer, FakeTransfer)
+    transfer.fails = True
+    transfer.error = KVLoadAbandoned("transfer abandoned")
+
+    pool = manager.pools[0]
+    onloaded = [pool.block(FULL, bid) for bid in connector.loads[-1][0][FULL]]
+    assert onloaded, "no onload issued"
+
+    manager.poll_transfers()
+
+    assert not manager.pending_transfers_exist(0)
+    assert all(h not in pool.prefix_caches[FULL] for h in asked), (
+        "an abandoned onload's pages must not be published"
+    )
+    assert all(block.ref_cnt == 2 for block in onloaded), (
+        "the transfer's pin stays on beside the allocation's own"
+    )
+    assert manager.take_metrics().connector_load_failures == 1
+
+    lookups = len(connector.lookups)
+    resumed = manager.alloc(ctx)
+
+    assert resumed.is_complete()
+    assert len(connector.lookups) == lookups, (
+        "the recompute skips the connector"
+    )
+    assert ctx.tokens.processed_length == 0
+    assert ctx.cached_prefix_length == 0
+    assert all(block.ref_cnt == 1 for block in onloaded), (
+        "the rollback lets go of the pages and the pin holds them"
+    )
+    assert not set(manager.get_req_blocks_per_leaf(ctx)[FULL]) & {
+        block.bid for block in onloaded
+    }, "the recompute writes fresh pages"
+
+    manager.release(ctx)
+    assert all(block.ref_cnt == 1 for block in onloaded), (
+        "the pin outlives the request, so the pages never reach the pool"
+    )
+
+
+def test_a_load_abandoned_on_its_first_poll_keeps_its_rows() -> None:
+    """A copy abandoned on the manager's first poll keeps its rows out.
+
+    The request is served as a miss as on any failed load, but its rows do
+    not go back, because the transport never reported the copy stopped.
+    """
+    connector = FakeConnector([FULL])
+    manager = make_manager(connector)
+    _hold_only_in_the_connector(manager, connector, [1, 2, 3, 4])
+    pool = manager.pools[0]
+    free_before = pool.num_free_blocks(FULL)
+    connector.fail_on_first_poll = True
+    connector.first_poll_error = KVLoadAbandoned("transfer abandoned")
+
+    ctx = make_ctx([1, 2, 3, 4])
+    manager.claim(ctx)
+    transfer = manager.alloc(ctx)
+    abandoned = len(connector.loads[-1][1][FULL])
+
+    assert abandoned, "no onload issued"
+    assert transfer.is_complete()
+    assert ctx.cached_prefix_length == 0
+    assert not pool.prefix_caches[FULL]
+    assert manager.take_metrics().connector_load_failures == 1
+
+    manager.release(ctx)
+    assert pool.num_free_blocks(FULL) == free_before - abandoned, (
+        "the abandoned rows stay out of the pool"
+    )
+    assert manager.metrics.connector_quarantined_blocks == abandoned
+    assert manager.take_metrics().connector_quarantined_blocks == abandoned
+    assert manager.take_metrics().connector_quarantined_blocks == abandoned, (
+        "a level outlives take_metrics"
+    )
+
+
 def _hold_only_in_the_connector(
     manager: JengaBlockManager,
     connector: FakeConnector,
@@ -1451,6 +1577,31 @@ def test_a_state_offloads_only_where_a_checkpoint_landed() -> None:
     )
     assert len(block_ids[STATE]) == 1
     assert set(checkpoint[STATE]) == set(manager.pools[0].prefix_caches[STATE])
+
+
+def test_a_checkpoint_offloads_under_its_requests_commit_key() -> None:
+    """A checkpoint is the same request's sequence, so it keeps its key.
+
+    Another request's commit offloads under a key of its own.
+    """
+    connector = hybrid_connector()
+    manager = make_hybrid_manager(connector)
+    ctx = make_ctx(list(range(1, 2 * PAGE + 1)))
+    manager.claim(ctx)
+    forward_to_boundary(manager, ctx)
+    manager.offload(0)
+    end_prompt(manager, ctx)
+    other = make_ctx(list(range(100, 100 + 2 * PAGE + 1)))
+    manager.claim(other)
+    forward_to_boundary(manager, other)
+    manager.offload(0)
+
+    commit, checkpoint, other_commit = connector.placement_keys
+    assert connector.offloads[1][1][STATE], (
+        "the second offload is the checkpoint"
+    )
+    assert checkpoint == commit
+    assert other_commit != commit
 
 
 def test_a_state_reloads_from_the_connector_at_the_deepest_checkpoint() -> None:
@@ -2457,6 +2608,7 @@ def test_a_lookups_age_counts_the_time_its_start_took(
         replica_idx: int = 0,
         hint: bytes | None = None,
         chain_start: int | None = None,
+        colocated_runs: Mapping[str, int] | None = None,
     ) -> KVLookup:
         clock.now += 4.0
         return start_lookup(
@@ -2464,6 +2616,7 @@ def test_a_lookups_age_counts_the_time_its_start_took(
             replica_idx=replica_idx,
             hint=hint,
             chain_start=chain_start,
+            colocated_runs=colocated_runs,
         )
 
     monkeypatch.setattr(connector, "start_lookup", slow_start_lookup)
@@ -2655,6 +2808,259 @@ def test_a_synchronous_alloc_hands_back_an_outstanding_lookup() -> None:
     assert ctx.tokens.processed_length == len(held) - 1
 
 
+def _set_refresh(monkeypatch: pytest.MonkeyPatch, refresh: bool | None) -> None:
+    """Sets the refresh flag, or leaves it unset for ``None``."""
+    name = jenga_block_manager.REFRESH_LOOKUP_DEVICE_HIT_ENV_VAR
+    if refresh is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, "1" if refresh else "0")
+
+
+def _ask_past_a_device_hit(
+    monkeypatch: pytest.MonkeyPatch,
+    refresh: bool | None,
+    deferred_lookups: bool = True,
+) -> tuple[JengaBlockManager, FakeConnector, TextContext, list[bytes]]:
+    """Holds a prompt in the connector with its first 3 blocks on device.
+
+    Another prompt's 6 blocks are committed after them, so the device hit is
+    the least recently used. The request is claimed but not allocated, so a
+    test can read the hit's pages before its lookup starts. Returns the
+    hashes the lookup asks about, device hit included.
+    """
+    _set_refresh(monkeypatch, refresh)
+    connector = FakeConnector(
+        [FULL], asynchronous=False, deferred_lookups=deferred_lookups
+    )
+    manager = make_manager(connector, num_huge_blocks=32)
+    tokens = [1, 2, 3, 4, 5, 6, 7, 8]
+    held = _hold_in_connector_with_a_device_hit(manager, connector, tokens, 3)
+    newer = make_ctx([20, 21, 22, 23, 24, 25])
+    manager.claim(newer)
+    manager.alloc(newer)
+    newer.update(9)
+    manager.step(newer)
+    manager.release(newer)
+    for transfer in connector.transfers:
+        transfer.synchronize()
+    manager.poll_transfers()
+    manager.take_metrics()
+    ctx = make_ctx(tokens)
+    manager.claim(ctx)
+    return manager, connector, ctx, held[:-1]
+
+
+def _evict_least_recent(manager: JengaBlockManager, num_commits: int) -> None:
+    """Evicts the ``num_commits`` least recently used commits no request holds.
+
+    Allocation takes every page holding no commit first, then commits
+    oldest first.
+    """
+    pool = manager.pools[0]
+    empty = manager.occupancy(0).leaves[FULL].empty
+    taken = [pool.alloc_block(FULL) for _ in range(empty + num_commits)]
+    for block in taken:
+        pool.free_block(block)
+
+
+def _evict_until(
+    manager: JengaBlockManager,
+    leaf_id: str,
+    num_left: int,
+    replica_idx: int = 0,
+) -> set[bytes]:
+    """Evicts a leaf's least recently used commits until ``num_left`` remain.
+
+    Returns the hashes still committed.
+    """
+    pool = manager.pools[replica_idx]
+    cache = pool.prefix_caches[leaf_id]
+    taken = []
+    while len(cache) > num_left:
+        taken.append(pool.alloc_block(leaf_id))
+    for block in taken:
+        pool.free_block(block)
+    return set(cache.keys())
+
+
+def _commit_prompt(
+    manager: JengaBlockManager,
+    connector: FakeConnector,
+    tokens: Sequence[int],
+    replica_idx: int = 0,
+) -> set[bytes]:
+    """Runs ``tokens`` through one forward and releases them committed.
+
+    Returns the hashes the forward added to the replica's full leaf.
+    """
+    cache = manager.pools[replica_idx].prefix_caches[FULL]
+    before = set(cache.keys())
+    ctx = make_ctx(list(tokens))
+    manager.claim(ctx, replica_idx=replica_idx)
+    manager.alloc(ctx)
+    ctx.update(9)
+    manager.step(ctx)
+    manager.release(ctx)
+    for transfer in connector.transfers:
+        transfer.synchronize()
+    manager.poll_transfers()
+    return set(cache.keys()) - before
+
+
+@pytest.mark.parametrize(
+    "refresh", [None, False, True], ids=["unset", "off", "refresh"]
+)
+def test_a_refreshed_device_hit_outlasts_the_churn_its_lookup_waits_through(
+    monkeypatch: pytest.MonkeyPatch, refresh: bool | None
+) -> None:
+    """A refresh moves the hit past the commits eviction takes first.
+
+    The hit is the least recently used commit when its lookup starts, and
+    three commits are evicted while the lookup is out. Off, which is also
+    what an unset flag means, those are the hit's, and the lookup is asked
+    again from the start, as it always has been. Refreshed, the start moved
+    the hit to the recently used end while holding nothing, so the churn
+    takes older commits and the answer loads from where the lookup started.
+    """
+    manager, connector, ctx, asked = _ask_past_a_device_hit(
+        monkeypatch, refresh
+    )
+    hit = [manager.pools[0].prefix_caches[FULL][h] for h in asked[:3]]
+    before = manager.occupancy(0)
+    manager.alloc(ctx, defer_lookup=True)
+    (first,) = connector.started
+    assert connector.lookups[-1][0] == asked[3:]
+    assert [block.ref_cnt for block in hit] == [0, 0, 0]
+    assert manager.occupancy(0) == before, "the refresh holds nothing"
+
+    _evict_least_recent(manager, 3)
+    first.answer()
+
+    if not refresh:
+        assert manager.starts_lookup(ctx)
+        assert not manager.alloc(ctx, defer_lookup=True).is_complete()
+        assert connector.abandoned == [first]
+        assert connector.lookups[-1][0] == asked
+        metrics = manager.take_metrics()
+        assert metrics.connector_lookup_drops == {
+            ("shrink_reask", "offered", False): 1
+        }
+        assert metrics.connector_lookup_shrink_depths == {3: 1}
+        return
+
+    assert not manager.starts_lookup(ctx)
+    transfer = manager.alloc(ctx, defer_lookup=True)
+
+    assert transfer.is_complete()
+    assert connector.abandoned == []
+    assert connector.loaded_from == [first]
+    assert connector.loads[-1][1][FULL] == asked[3:]
+    assert ctx.cached_prefix_length == len(asked)
+    assert ctx.cached_prefix_external_length == len(asked) - 3
+    metrics = manager.take_metrics()
+    assert metrics.connector_lookup_drops == {}
+    assert metrics.connector_lookup_shrink_depths == {}
+
+
+def test_a_refresh_leaves_the_head_of_the_hit_most_recent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refresh frees the hit tail first, as a released row is freed.
+
+    So eviction past every older commit takes the hit's tail before its
+    head, and a shorter hit is still a hit.
+    """
+    manager, _, ctx, asked = _ask_past_a_device_hit(monkeypatch, True)
+    manager.alloc(ctx, defer_lookup=True)
+    cache = manager.pools[0].prefix_caches[FULL]
+
+    _evict_least_recent(
+        manager, manager.occupancy(0).leaves[FULL].evictable - 2
+    )
+
+    assert [h in cache for h in asked[:3]] == [True, True, False]
+
+
+def test_a_reask_refreshes_the_shorter_hit_it_is_asked_past(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hit that shrinks anyway is refreshed again when it is asked again.
+
+    Churn past every older commit takes the hit's tail despite the refresh,
+    so the answer is dropped and the lookup restarts past the two blocks
+    left. A newer commit overtook those two meanwhile, and the restart moves
+    them back past it.
+    """
+    manager, connector, ctx, asked = _ask_past_a_device_hit(monkeypatch, True)
+    manager.alloc(ctx, defer_lookup=True)
+    (first,) = connector.started
+    _evict_least_recent(
+        manager, manager.occupancy(0).leaves[FULL].evictable - 2
+    )
+    _commit_prompt(manager, connector, [40, 41, 42, 43])
+    first.answer()
+
+    assert not manager.alloc(ctx, defer_lookup=True).is_complete()
+    assert connector.abandoned == [first]
+    assert connector.lookups[-1][0] == asked[2:]
+    assert manager.take_metrics().connector_lookup_drops == {
+        ("shrink_reask", "offered", False): 1
+    }
+    assert _evict_until(manager, FULL, 2) == set(asked[:2])
+
+
+def test_a_connector_answering_in_place_is_not_refreshed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lookup that answers in place is not worth a refresh.
+
+    In production the alloc that asks reads the answer before anything else
+    allocates, so the hit cannot shrink in between and refreshing it costs
+    the scheduler thread for nothing. The lookup is started through
+    ``start_lookup`` here
+    because the request then takes no pages, which leaves the hit's place in
+    the LRU to read, still at the front.
+    """
+    manager, connector, ctx, asked = _ask_past_a_device_hit(
+        monkeypatch, True, deferred_lookups=False
+    )
+    cache = manager.pools[0].prefix_caches[FULL]
+
+    manager.start_lookup(ctx)
+    assert manager.awaits_lookup(ctx)
+    assert connector.lookups[-1][0] == asked[3:]
+    _evict_least_recent(manager, 3)
+
+    assert [h in cache for h in asked[:3]] == [False, False, False]
+
+
+def test_a_deferred_alloc_asking_in_place_does_not_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scheduler's alloc starts a lookup for an in-place connector too.
+
+    It passes ``defer_lookup`` whenever lookups may wait, whatever the
+    connector, so this is the path that reaches the guard in production.
+    """
+    manager, connector, ctx, asked = _ask_past_a_device_hit(
+        monkeypatch, True, deferred_lookups=False
+    )
+    refreshed: list[Sequence[bytes]] = []
+
+    def record(hit_hashes: Sequence[bytes], replica_idx: int) -> None:
+        refreshed.append(hit_hashes)
+
+    monkeypatch.setattr(manager, "_refresh_device_hit", record)
+
+    transfer = manager.alloc(ctx, defer_lookup=True)
+
+    assert connector.lookups[-1][0] == asked[3:]
+    assert transfer.is_complete()
+    assert ctx.cached_prefix_length == len(asked)
+    assert refreshed == []
+
+
 def make_dp_manager(
     connector: FakeConnector, copies_across_replicas: bool = False
 ) -> JengaBlockManager:
@@ -2831,6 +3237,173 @@ def test_a_shrunken_peer_hit_is_asked_again_before_anything_is_copied() -> None:
     assert connector.blocking_lookups == 0
     assert ctx.tokens.processed_length == len(asked)
     assert ctx.cached_prefix_external_length == len(asked) - 1
+
+
+def _pages_and_refs(
+    manager: JengaBlockManager, replica_idx: int = 0
+) -> tuple[object, dict[str, list[tuple[int, int]]]]:
+    """Returns a replica's occupancy and each committed page's refcount."""
+    pool = manager.pools[replica_idx]
+    refs = {
+        leaf_id: sorted(
+            (block.bid, block.ref_cnt)
+            for _, block in pool.prefix_caches[leaf_id].items()
+        )
+        for leaf_id in pool.prefix_caches
+    }
+    return manager.occupancy(replica_idx), refs
+
+
+def test_a_refresh_moves_the_window_of_a_windowed_leaf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A windowed leaf's hit is its window, with null slots below it.
+
+    The refresh moves the window past a newer prompt's commits and leaves
+    every count and refcount as it found them.
+    """
+    _set_refresh(monkeypatch, True)
+    groups = {
+        FULL: KVCacheGroupId.full(),
+        SLIDING: KVCacheGroupId("sliding_window", 4),
+    }
+    connector = FakeConnector(groups, asynchronous=False, deferred_lookups=True)
+    manager = make_manager(
+        connector,
+        num_huge_blocks=64,
+        leaf_infos={
+            FULL: KVLeafInfo(1, groups[FULL]),
+            SLIDING: KVLeafInfo(1, groups[SLIDING]),
+        },
+    )
+    tokens = list(range(1, 13))
+    held = _hold_in_connector_with_a_device_hit(manager, connector, tokens, 6)
+    _commit_prompt(manager, connector, list(range(30, 42)))
+    before = _pages_and_refs(manager)
+
+    ctx = make_ctx(tokens)
+    manager.claim(ctx)
+    manager.alloc(ctx, defer_lookup=True)
+
+    assert manager.awaits_lookup(ctx)
+    assert connector.lookups[-1][0] == held[6:-1]
+    assert _pages_and_refs(manager) == before
+    window = manager._cacheable_groups[SLIDING].claimable_hashes(held[:6])
+    assert 0 < len(window) < 6
+    assert _evict_until(manager, SLIDING, len(window)) == set(window)
+
+
+def test_a_refresh_moves_the_state_of_a_state_leaf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A state leaf's hit is one state, with null slots behind it.
+
+    As for a windowed leaf, the refresh moves that state past a newer
+    prompt's and leaves every count and refcount as it found them.
+    """
+    _set_refresh(monkeypatch, True)
+    connector = FakeConnector(
+        {FULL: KVCacheGroupId.full(), STATE: KVCacheGroupId.recurrent()},
+        asynchronous=False,
+        deferred_lookups=True,
+    )
+    manager = make_hybrid_manager(connector)
+    for tokens in (
+        list(range(1, 2 * PAGE + 1)),
+        list(range(100, 100 + 2 * PAGE + 1)),
+    ):
+        device = make_ctx(tokens)
+        manager.claim(device)
+        forward_to_boundary(manager, device)
+        manager.release(device)
+        for pending in connector.transfers:
+            pending.synchronize()
+        manager.poll_transfers()
+    before = _pages_and_refs(manager)
+
+    ctx = make_ctx(list(range(1, 4 * PAGE + 2)))
+    manager.claim(ctx)
+    manager.alloc(ctx, defer_lookup=True)
+
+    assert manager.awaits_lookup(ctx)
+    assert connector.chain_starts[-1] == 2, "asked past a two-page device hit"
+    assert _pages_and_refs(manager) == before
+    hit_state = manager._state_of(ctx).hashes[1]
+    assert _evict_until(manager, STATE, 1) == {hit_state}
+
+
+@pytest.mark.parametrize(
+    "num_local_blocks", [2, 0], ids=["partly_local", "all_on_the_peer"]
+)
+def test_a_refresh_leaves_a_peer_replicas_part_of_the_hit_alone(
+    monkeypatch: pytest.MonkeyPatch, num_local_blocks: int
+) -> None:
+    """Only the pages this replica holds are refreshed.
+
+    The hit is counted ``num_local_blocks`` into this replica and four into
+    the other, and the lookup is asked past all four. A newer prompt is
+    committed on both replicas before it starts. The refresh moves this
+    replica's part of the hit past that prompt and leaves the peer's behind
+    it, and neither replica is left holding anything.
+    """
+    _set_refresh(monkeypatch, True)
+    connector = FakeConnector([FULL], asynchronous=False, deferred_lookups=True)
+    manager = make_dp_manager(connector, copies_across_replicas=True)
+    tokens = [1, 2, 3, 4, 5, 6, 7]
+    hits = [
+        _commit_prompt(manager, connector, tokens[:num_blocks], replica_idx)
+        if num_blocks
+        else set()
+        for replica_idx, num_blocks in ((0, num_local_blocks), (1, 4))
+    ]
+    newer = [
+        _commit_prompt(manager, connector, [50, 51, 52], replica_idx)
+        for replica_idx in (0, 1)
+    ]
+    before = [_pages_and_refs(manager, idx) for idx in (0, 1)]
+
+    ctx = make_ctx(tokens)
+    manager.claim(ctx)
+    manager.alloc(ctx, defer_lookup=True)
+
+    assert manager.awaits_lookup(ctx)
+    assert connector.chain_starts[-1] == 4
+    assert [_pages_and_refs(manager, idx) for idx in (0, 1)] == before
+    assert len(hits[0]) == num_local_blocks
+    assert _evict_until(manager, FULL, num_local_blocks, 0) == hits[0]
+    assert _evict_until(manager, FULL, len(newer[1]), 1) == newer[1]
+
+
+def test_a_refresh_moves_local_pages_past_a_gap_a_peer_fills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A local page past the local run is refreshed when a peer fills the gap.
+
+    This replica holds blocks 0, 1 and 3 and the peer holds all four, so the
+    hit is counted four deep. Taking it copies block 2 from the peer and
+    reuses the local block 3, so the refresh moves block 3 with the others.
+    """
+    _set_refresh(monkeypatch, True)
+    connector = FakeConnector([FULL], asynchronous=False, deferred_lookups=True)
+    manager = make_dp_manager(connector, copies_across_replicas=True)
+    tokens = [1, 2, 3, 4, 5, 6, 7]
+    _commit_prompt(manager, connector, tokens[:4], 1)
+    _commit_prompt(manager, connector, tokens[:4], 0)
+    pool = manager.pools[0]
+    cache = pool.prefix_caches[FULL]
+    ctx = make_ctx(tokens)
+    hashes = manager._compute_block_hashes(ctx, [])[:4]
+    assert set(hashes) <= set(cache.keys())
+    pool.uncommit_block(cache[hashes[2]])
+    _commit_prompt(manager, connector, [50, 51, 52], 0)
+
+    manager.claim(ctx)
+    manager.alloc(ctx, defer_lookup=True)
+
+    assert manager.awaits_lookup(ctx)
+    assert connector.chain_starts[-1] == 4
+    local = {hashes[0], hashes[1], hashes[3]}
+    assert _evict_until(manager, FULL, len(local), 0) == local
 
 
 def _price_setup(
@@ -3033,9 +3606,10 @@ def test_probed_miss_skip_off_still_leases_a_probed_miss(
     [
         jenga_block_manager.ASYNC_PRESENCE_ENV_VAR,
         jenga_block_manager.PROBED_MISS_SKIP_ENV_VAR,
+        jenga_block_manager.REFRESH_LOOKUP_DEVICE_HIT_ENV_VAR,
     ],
 )
-def test_presence_switches_reject_anything_but_0_or_1(
+def test_connector_switches_reject_anything_but_0_or_1(
     monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     monkeypatch.setenv(name, "yes")
@@ -3072,6 +3646,165 @@ def test_a_probed_hit_still_leases() -> None:
     assert transfer.is_complete()
     assert connector.loaded_from == [lookup]
     assert connector.loads[-1][1][FULL] == held[:-1]
+
+
+@pytest.mark.parametrize(
+    ("colocated", "expected"),
+    [
+        ({FULL: 5}, {FULL: 5}),
+        ({FULL: 99}, {FULL: 7}),
+        ({FULL: 5, "uncached": 5}, {FULL: 5}),
+    ],
+)
+def test_a_probed_co_located_run_reaches_the_lease(
+    colocated: Mapping[str, int], expected: Mapping[str, int]
+) -> None:
+    """The lease is handed the co-located run the probe found, per leaf.
+
+    The connector starts an overlapped peer read past it rather than past
+    what the request's hint credits the co-located store with. The run is
+    bounded by the blocks the lease asks for, and a leaf the manager does
+    not cache is left out.
+    """
+    connector = _probing_connector()
+    connector.colocated = colocated
+    manager = make_manager(connector, num_huge_blocks=32)
+    tokens = [1, 2, 3, 4, 5, 6, 7, 8]
+    _hold_only_in_the_connector(manager, connector, tokens)
+    ctx = make_ctx(tokens)
+    manager.get_prefix_cache_hit_counts(ctx)
+    (probe,) = connector.started_probes
+    probe.answer()
+
+    manager.claim(ctx)
+    manager.alloc(ctx, defer_lookup=True)
+
+    assert connector.chain_starts[-1] == 0
+    assert connector.lease_colocated_runs[-1] == expected
+
+
+def test_a_probe_whose_runs_fail_to_read_keeps_its_masks() -> None:
+    """The runs only move where the lease starts its peer read, so a handle
+    that raises reading them still prices from its masks, and the lease is
+    handed no run."""
+    connector = _probing_connector()
+    connector.colocated = {FULL: 5}
+    manager = make_manager(connector, num_huge_blocks=32)
+    tokens = [1, 2, 3, 4, 5, 6, 7, 8]
+    _hold_only_in_the_connector(manager, connector, tokens)
+    ctx = make_ctx(tokens)
+    manager.get_prefix_cache_hit_counts(ctx)
+    (probe,) = connector.started_probes
+    probe.runs_error = RuntimeError("broken runs")
+    probe.answer()
+
+    hits = manager.get_prefix_cache_hit_counts(ctx)
+    manager.claim(ctx)
+    manager.alloc(ctx, defer_lookup=True)
+
+    assert hits[0].external_blocks > 0, "priced from the masks"
+    assert connector.lease_colocated_runs[-1] is None
+
+
+@pytest.mark.parametrize("run", [6, 4])
+def test_a_probed_co_located_run_is_read_from_where_the_device_hit_ends(
+    run: int,
+) -> None:
+    """The run counts from the probe's first block, the lease's from the
+    end of the device hit, so only the part past the hit reaches the lease,
+    and a run the device hit covers reaches it as no run at all.
+    """
+    connector = _probing_connector()
+    connector.colocated = {FULL: run}
+    manager = make_manager(connector, num_huge_blocks=32)
+    tokens = [1, 2, 3, 4, 5, 6, 7, 8]
+    _hold_only_in_the_connector(manager, connector, tokens)
+    ctx = make_ctx(tokens)
+    manager.get_prefix_cache_hit_counts(ctx)
+    (probe,) = connector.started_probes
+    probe.answer()
+    device = make_ctx(tokens[:4])
+    manager.claim(device)
+    manager.alloc(device)
+    device.update(9)
+    manager.step(device)
+    manager.release(device)
+
+    manager.claim(ctx)
+    manager.alloc(ctx, defer_lookup=True)
+
+    hit = connector.chain_starts[-1]
+    assert hit == 4, "asked past a four-block device hit"
+    expected = {FULL: run - hit} if run > hit else None
+    assert connector.lease_colocated_runs[-1] == expected
+
+
+@pytest.mark.parametrize(
+    "case", ["unanswered", "stale", "no_runs", "given_up", "other_chain"]
+)
+def test_a_lease_without_a_usable_probed_run_gets_none(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A probe that has not answered, is too old to trust, reports no run,
+    gave up, or was asked over another chain hands the lease no run, so the
+    connector starts its peer read where the hint does, as before.
+    """
+    clock = _Clock()
+    monkeypatch.setattr(jenga_block_manager, "time", clock)
+    connector = _probing_connector()
+    connector.colocated = None if case == "no_runs" else {FULL: 5}
+    manager = make_manager(connector, num_huge_blocks=32)
+    tokens = [1, 2, 3, 4, 5, 6, 7, 8]
+    _hold_only_in_the_connector(manager, connector, tokens)
+    ctx = make_ctx(tokens)
+    manager.get_prefix_cache_hit_counts(ctx)
+    (probe,) = connector.started_probes
+    if case == "given_up":
+        probe.give_up()
+    elif case != "unanswered":
+        probe.answer()
+    if case == "stale":
+        clock.now += jenga_block_manager._PROBED_RUN_AGE_S
+    if case == "other_chain":
+        manager._pending_probes[ctx.request_id].hashes = [b"other"] * len(
+            tokens
+        )
+
+    manager.claim(ctx)
+    manager.alloc(ctx, defer_lookup=True)
+
+    assert connector.started, "the lease ran"
+    assert connector.lease_colocated_runs[-1] is None
+
+
+def test_a_probed_co_located_run_outlives_a_probed_miss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run past the age a probed miss is trusted for still reaches the
+    lease, since only eviction shrinks it, and a run that shrank is asked
+    again from where the co-located run ends."""
+    clock = _Clock()
+    monkeypatch.setattr(jenga_block_manager, "time", clock)
+    connector = _probing_connector()
+    connector.colocated = {FULL: 5}
+    manager = make_manager(connector, num_huge_blocks=32)
+    tokens = [1, 2, 3, 4, 5, 6, 7, 8]
+    _hold_only_in_the_connector(manager, connector, tokens)
+    ctx = make_ctx(tokens)
+    manager.get_prefix_cache_hit_counts(ctx)
+    (probe,) = connector.started_probes
+    probe.answer()
+    assert (
+        jenga_block_manager._PROBED_MISS_AGE_S
+        < jenga_block_manager._PROBED_RUN_AGE_S
+    )
+    clock.now += jenga_block_manager._PROBED_MISS_AGE_S
+
+    manager.claim(ctx)
+    manager.alloc(ctx, defer_lookup=True)
+
+    assert connector.started, "the lease ran"
+    assert connector.lease_colocated_runs[-1] == {FULL: 5}
 
 
 def test_an_unanswered_probe_leaves_the_lease_to_decide() -> None:
@@ -3654,7 +4387,11 @@ def test_an_unwritten_sliding_page_does_not_stop_the_offload_past_it() -> None:
     connector.offloads.clear()
 
     # A checkpoint window reaching back over the gap queues unpublished pages.
-    manager._pending_offloads[0].append(_QueuedOffload({SLIDING: hashes[:12]}))
+    manager._pending_offloads[0].append(
+        _QueuedOffload(
+            {SLIDING: hashes[:12]}, manager._state_of(ctx).placement_key
+        )
+    )
     manager.offload(0)
 
     ((_, sent),) = connector.offloads
@@ -3670,7 +4407,9 @@ def test_a_missing_block_stops_a_full_leaf_but_not_a_windowed_one() -> None:
 
     run = [hashes[0], gone, hashes[2]]
     manager._pending_offloads[0].append(
-        _QueuedOffload({FULL: run, SLIDING: run})
+        _QueuedOffload(
+            {FULL: run, SLIDING: run}, manager._state_of(ctx).placement_key
+        )
     )
     manager.offload(0)
 
@@ -3814,9 +4553,11 @@ def test_a_peer_served_prefix_is_offloaded_once_its_onload_lands(
 
     pulled = connector.loads[-1][1][FULL]
     assert pulled == prefix
+    placement_key = manager._state_of(ctx).placement_key
     ((block_ids, hashes),) = _offloaded_on_landing(manager, connector)
     assert hashes == {FULL: pulled}
     assert len(block_ids[FULL]) == len(pulled)
+    assert connector.placement_keys[-1] == placement_key
     assert _offloaded_at_release(manager, connector, ctx) == []
     assert manager.take_metrics().dkv_peer_writeback_blocks_dropped == 0
 

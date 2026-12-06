@@ -85,14 +85,8 @@ ParseResult IterOpaqueOp::parse(OpAsmParser &parser, OperationState &result) {
       parser.parseArgumentList(outArgs, OpAsmParser::Delimiter::Paren,
                                /*allowType=*/true))
     return mlir::failure();
-  // `returns tOpaque`: a by-value result with no block argument.
-  Type opaqueResultType;
-  if (succeeded(parser.parseOptionalKeyword("returns")) &&
-      parser.parseType(opaqueResultType))
-    return mlir::failure();
-
-  // `$results` is ordered [DPS results..., by-value opaque?, chain?],
-  // regardless of the written order.
+  // `$results` is ordered [DPS results..., chain?], regardless of the written
+  // order.
   Type chainResultType;
   for (const OpAsmParser::Argument &arg : outArgs) {
     if (isa<MO::ChainType>(arg.type)) {
@@ -102,8 +96,6 @@ ParseResult IterOpaqueOp::parse(OpAsmParser &parser, OperationState &result) {
     result.addTypes(arg.type);
     allArgInfo.push_back(arg);
   }
-  if (opaqueResultType)
-    result.addTypes(opaqueResultType);
   if (chainResultType)
     result.addTypes(chainResultType);
 
@@ -164,8 +156,6 @@ void IterOpaqueOp::print(OpAsmPrinter &p) {
     p << outputChain << ": " << outputChain.getType();
   }
   p << ") ";
-  if (Value opaqueResult = getOpaqueResult())
-    p << "returns " << opaqueResult.getType() << " ";
   p.decreaseIndent();
 
   // Inner references to the inputs print with the outer operand's SSA name.
@@ -536,25 +526,25 @@ void IterElementwiseOp::print(OpAsmPrinter &p) {
 // map.iter.elementwise.body
 //===----------------------------------------------------------------------===//
 
-// Parses an optional `max_simd_width(<limit>)`.
+// Parses an optional `max_simd_width(<width>)`.
 static ParseResult parseOptionalMaxSimdWidth(OpAsmParser &parser,
                                              OperationState &state,
                                              StringAttr name) {
   if (failed(parser.parseOptionalKeyword("max_simd_width")))
     return mlir::success();
-  TypedAttr limit;
-  if (parser.parseLParen() || MAP::parseWidthLimit(parser, limit) ||
+  TypedAttr width;
+  if (parser.parseLParen() || MAP::GCDAttr::parseSimdWidth(parser, width) ||
       parser.parseRParen())
     return mlir::failure();
-  state.addAttribute(name, limit);
+  state.addAttribute(name, width);
   return mlir::success();
 }
 
-static void printOptionalMaxSimdWidth(OpAsmPrinter &p, TypedAttr limit) {
-  if (!limit)
+static void printOptionalMaxSimdWidth(OpAsmPrinter &p, TypedAttr width) {
+  if (!width)
     return;
   p << " max_simd_width(";
-  MAP::printWidthLimit(p, limit);
+  MAP::GCDAttr::printSimdWidth(p, width);
   p << ")";
 }
 
@@ -896,31 +886,44 @@ void IterReduceOp::getAsmResultNames(
 }
 
 //===----------------------------------------------------------------------===//
-// map.iter.cache
+// map.iter.tile, map.iter.cache
 //===----------------------------------------------------------------------===//
 
-ParseResult IterCacheOp::parse(OpAsmParser &parser, OperationState &state) {
+// `index (%i: !map.index<N>) -> T { ... }`
+static ParseResult parseRowValueOp(OpAsmParser &parser, OperationState &state) {
   SmallVector<OpAsmParser::Argument> indexArgInfo;
   if (parser.parseKeyword("index") || parseBlockArgList(parser, indexArgInfo))
     return mlir::failure();
   if (indexArgInfo.size() != 1)
-    return parser.emitError(parser.getCurrentLocation(),
-                            "'map.iter.cache' expects exactly one index "
-                            "argument");
+    return parser.emitError(parser.getCurrentLocation(), "'")
+           << state.name << "' expects exactly one index argument";
   if (parser.parseArrowTypeList(state.types) ||
       parser.parseRegion(*state.addRegion(), indexArgInfo))
     return mlir::failure();
   return parser.parseOptionalAttrDict(state.attributes);
 }
 
-void IterCacheOp::print(OpAsmPrinter &p) {
+static void printRowValueOp(OpAsmPrinter &p, Operation *op) {
+  Region &body = op->getRegion(0);
   p << " index ";
-  printBlockArgList(p, getBody().front().getArguments());
-  p.printArrowTypeList(getOperation()->getResultTypes());
+  printBlockArgList(p, body.front().getArguments());
+  p.printArrowTypeList(op->getResultTypes());
   p << " ";
-  p.printRegion(getBody(), /*printEntryBlockArgs=*/false);
-  p.printOptionalAttrDict(getOperation()->getAttrs());
+  p.printRegion(body, /*printEntryBlockArgs=*/false);
+  p.printOptionalAttrDict(op->getAttrs());
 }
+
+ParseResult IterTileOp::parse(OpAsmParser &parser, OperationState &state) {
+  return parseRowValueOp(parser, state);
+}
+
+void IterTileOp::print(OpAsmPrinter &p) { printRowValueOp(p, *this); }
+
+ParseResult IterCacheOp::parse(OpAsmParser &parser, OperationState &state) {
+  return parseRowValueOp(parser, state);
+}
+
+void IterCacheOp::print(OpAsmPrinter &p) { printRowValueOp(p, *this); }
 
 //===----------------------------------------------------------------------===//
 // map.iter.map
@@ -977,4 +980,49 @@ void SliceSelectOp::print(OpAsmPrinter &p) {
   p.printOptionalAttrDict((*this)->getAttrs(), {getSpecAttrName()});
   p << " : " << getIndex().getType() << " ";
   p.printRegion(getBody(), /*printEntryBlockArgs=*/false);
+}
+
+// `<spec> (index) : index-type -> result-type` then one region per input,
+// `(%k: index-type) { ... }`, its argument written before its body.
+ParseResult ConcatSelectOp::parse(OpAsmParser &parser, OperationState &result) {
+  ConcatSpecAttr spec;
+  OpAsmParser::UnresolvedOperand index;
+  Type indexType;
+  if (parser.parseLess() || parser.parseAttribute(spec) ||
+      parser.parseGreater() || parser.parseLParen() ||
+      parser.parseOperand(index) || parser.parseRParen() ||
+      parser.parseOptionalAttrDict(result.attributes) ||
+      parser.parseColonType(indexType) ||
+      parser.resolveOperand(index, indexType, result.operands) ||
+      parser.parseArrow())
+    return failure();
+  Type resultType;
+  if (parser.parseType(resultType))
+    return failure();
+  result.addTypes(resultType);
+  result.addAttribute(getSpecAttrName(result.name), spec);
+  // Each region is `(%k: !map.index<N>) { ... }`: its arguments, then its
+  // body, with no `^bb0` header.
+  do {
+    SmallVector<OpAsmParser::Argument> args;
+    if (parser.parseArgumentList(args, OpAsmParser::Delimiter::Paren,
+                                 /*allowType=*/true) ||
+        parser.parseRegion(*result.addRegion(), args))
+      return failure();
+  } while (succeeded(parser.parseOptionalComma()));
+  return success();
+}
+
+void ConcatSelectOp::print(OpAsmPrinter &p) {
+  p << "<" << getSpec() << "> (" << getIndex() << ")";
+  p.printOptionalAttrDict((*this)->getAttrs(), {getSpecAttrName()});
+  p << " : " << getIndex().getType() << " -> " << getResult().getType() << " ";
+  llvm::interleaveComma(getInputs(), p, [&](Region &region) {
+    p << "(";
+    llvm::interleaveComma(region.getArguments(), p, [&](BlockArgument arg) {
+      p.printRegionArgument(arg);
+    });
+    p << ") ";
+    p.printRegion(region, /*printEntryBlockArgs=*/false);
+  });
 }

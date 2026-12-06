@@ -97,11 +97,9 @@ comptime LocalTensor[
     ],
     MutUntrackedOrigin,
     Engine=Engine,
-    address_space=.LOCAL,
+    address_space=.local,
 ]
-comptime SharedMemPointer[type: AnyType] = Pointer[
-    type, MutAnyOrigin, address_space=.SHARED
-]
+comptime SharedMemPointer = Pointer[_, MutAnyOrigin, address_space=.shared]
 comptime MBarType = SharedMemPointer[SharedMemBarrier]
 
 
@@ -498,7 +496,7 @@ def st_shared_v4_b32[
     dtype: DType,
     //,
 ](
-    dst: MutPointer[Scalar[dtype], _, address_space=.SHARED],
+    dst: MutPointer[Scalar[dtype], _, address_space=.shared],
     elem_off: Int,
     packed: SIMD[.uint32, 4],
 ):
@@ -550,7 +548,7 @@ def store_p_quadrant[
     # A-descriptor is built over (`BM` for the shared-key datapath).
     p_tile_rows: Int,
 ](
-    p_smem: MutPointer[Scalar[p_type], _, address_space=AddressSpace.SHARED],
+    p_smem: MutPointer[Scalar[p_type], _, address_space=AddressSpace.shared],
     p: Array[Scalar[DType.float32], cols],
     row: UInt32,
     warp_in_wg: UInt32,
@@ -1178,7 +1176,6 @@ struct SM100TensorAccumulator[
         comptime if Self.num_stages == 1:
             # Original single-stage behavior
             comptime if Self.a_tmem:
-                var a_ = rebind[UInt32](a)
                 comptime if Self.use_ws:
                     bulk_mma_ws_ts[
                         Self.mma_kind,
@@ -1192,13 +1189,12 @@ struct SM100TensorAccumulator[
                         tcgen05_mma_type=Self.tcgen05_mma_type,
                         mma_k=Self.MMA_K,
                         b_page_dense=Self.b_page_dense,
-                    ](Self.idesc, a_, b, c, c_scale, elect)
+                    ](Self.idesc, a, b, c, c_scale, elect)
                 else:
                     Self._issue_ts[Self.num_k_mmas, partial=False](
-                        a_, b, c, c_scale, elect
+                        a, b, c, c_scale, elect
                     )
             else:
-                var a_ = rebind[MMASmemDescriptorPair](a)
                 comptime if Self.use_ws:
                     bulk_mma_ws[
                         Self.mma_kind,
@@ -1217,10 +1213,10 @@ struct SM100TensorAccumulator[
                         tcgen05_mma_type=Self.tcgen05_mma_type,
                         mma_k=Self.MMA_K,
                         b_page_dense=Self.b_page_dense,
-                    ](Self.idesc, a_, b, c, c_scale, elect)
+                    ](Self.idesc, a, b, c, c_scale, elect)
                 else:
                     Self._issue_ss[Self.num_k_mmas, partial=False](
-                        a_, b, c, c_scale, elect
+                        a, b, c, c_scale, elect
                     )
         else:
             comptime start = 3 * stage_idx if Self.use_3_then_1_split else stage_idx
@@ -1247,7 +1243,7 @@ struct SM100TensorAccumulator[
                 # A (tmem) offset: P is MMA_M x BK, so the column offset is
                 # k_offset * dtype_size / 4 (in tmem units).
                 comptime a_tmem_offset = (k_offset * Self.operand_size) // 4
-                var a_ = rebind[UInt32](a) + UInt32(a_tmem_offset)
+                var a_ = a + UInt32(a_tmem_offset)
                 comptime if Self.use_ws:
                     bulk_mma_ws_ts[
                         Self.mma_kind,
@@ -1278,9 +1274,7 @@ struct SM100TensorAccumulator[
                 comptime a_byte_offset = (
                     Int(Self.a_layout(coord[0, k_offset])) * Self.operand_size
                 )
-                var a_ = rebind[MMASmemDescriptorPair](a) + UInt32(
-                    a_byte_offset
-                )
+                var a_ = a + UInt32(a_byte_offset)
                 comptime if Self.use_ws:
                     bulk_mma_ws[
                         Self.mma_kind,
@@ -1366,7 +1360,6 @@ struct SM100TensorAccumulator[
         ), "ws path requires MMA_M in (32, 64)"
 
         comptime if Self.a_tmem:
-            var a_ = rebind[UInt32](a)
             comptime if Self.use_ws:
                 bulk_mma_ws_ts_partial[
                     Self.mma_kind,
@@ -1383,7 +1376,7 @@ struct SM100TensorAccumulator[
                     b_page_dense=Self.b_page_dense,
                 ](
                     Self.idesc,
-                    a_,
+                    a,
                     b,
                     c,
                     c_scale,
@@ -1393,9 +1386,8 @@ struct SM100TensorAccumulator[
             else:
                 Self._issue_ts[
                     ks_end - ks_start, partial=True, k_start=ks_start
-                ](a_, b, c, c_scale, elect, valid_k_mmas)
+                ](a, b, c, c_scale, elect, valid_k_mmas)
         else:
-            var a_ = rebind[MMASmemDescriptorPair](a)
             comptime if Self.use_ws:
                 bulk_mma_ws_partial[
                     Self.mma_kind,
@@ -1417,7 +1409,7 @@ struct SM100TensorAccumulator[
                     b_page_dense=Self.b_page_dense,
                 ](
                     Self.idesc,
-                    a_,
+                    a,
                     b,
                     c,
                     c_scale,
@@ -1427,7 +1419,7 @@ struct SM100TensorAccumulator[
             else:
                 Self._issue_ss[
                     ks_end - ks_start, partial=True, k_start=ks_start
-                ](a_, b, c, c_scale, elect, valid_k_mmas)
+                ](a, b, c, c_scale, elect, valid_k_mmas)
 
 
 def _build_mma[
@@ -2918,7 +2910,7 @@ def exp2_emulation[
 @inline(.always)
 def elect_mma_arrive[
     cta_group: Int = 1
-](mbar_ptr: ImmPointer[address_space=.SHARED, ...], elect: Int32,):
+](mbar_ptr: ImmPointer[address_space=.shared, ...], elect: Int32,):
     """Arrive at the mbar pointer for the MMA instruction.
 
     Parameters:
@@ -2951,7 +2943,7 @@ def elect_mma_arrive[
 
 @inline(.always)
 def expect_bytes_pred(
-    mbar_ptr: Pointer[address_space=.SHARED, ...],
+    mbar_ptr: Pointer[address_space=.shared, ...],
     bytes: Int32,
     pred: Int32,
 ):
@@ -3034,7 +3026,7 @@ def store_global_pred[
         pred: Runtime predicate; the store is skipped when this is 0.
     """
     comptime assert (
-        address_space == .GENERIC or address_space == .GLOBAL
+        address_space == .generic or address_space == .global
     ), "store_global_pred emits `st.global`; the pointer must address gmem"
     comptime size = size_of[dtype]()
     comptime assert size in (2, 4, 8), String(
@@ -3354,7 +3346,7 @@ struct TMADestination[dtype: DType, smem_elems: Int](TrivialRegisterPassable):
         Self.dtype,
         type_of(tt_row_major[Self.smem_elems]()),
         MutAnyOrigin,
-        address_space=.SHARED,
+        address_space=.shared,
     ]
 
     @__allow_legacy_any_origin_fields

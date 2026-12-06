@@ -47,7 +47,7 @@ from max.gpu import (
     thread_idx,
 )
 from max.gpu.compute.mma import mma
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from max.gpu.memory import AddressSpace, external_memory
 
 from .mamba2_ssd_out_mi355 import (
@@ -223,7 +223,7 @@ def ssd_state_mi355_kernel(params: SsdMi355Params):
     """Persistent: workgroup c takes items c, c + grid, ... Waves 0-1 load,
     2-9 compute."""
     var lds = external_memory[
-        UInt8, address_space=AddressSpace.SHARED, alignment=128
+        UInt8, address_space=AddressSpace.shared, alignment=128
     ]()
     zero_words(lds_at[UInt32](lds, OFF_END), NWORDS)
     var tab = Table(params, 1)
@@ -274,5 +274,10 @@ def ssd_state_mi355(
         resident_workgroups[ssd_state_mi355_kernel](ctx, STATE_LDS),
     )
     ctx.enqueue_function[ssd_state_mi355_kernel](
-        params, grid_dim=grid, block_dim=THREADS, shared_mem_bytes=STATE_LDS
+        params,
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=grid,
+            block_dim=THREADS,
+            shared_mem_bytes=STATE_LDS,
+        ),
     )

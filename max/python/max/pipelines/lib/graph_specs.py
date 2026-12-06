@@ -22,29 +22,52 @@ role.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from max import tree
 from max._artifact.value_types import ArtifactError, treedef_to_json
-from max.driver import DLPackArray
+from max.driver import Buffer, DLPackArray
 from max.engine import CompiledModel, InferenceSession, Model
 from max.graph import Graph, Type
 from max.graph import Module as GraphModule
 from max.nn import Module as ModuleV3
-from max.nn.legacy import Module
 from max.nn.legacy.graph_groups import HiddenStates, Logits, TPSignals
 from max.nn.module import InputType
+from max.pipelines.modeling.eager_validation import eager_validator
 from max.tensor import Tensor
 from max.tensor.compilation import CompiledCallable, StagedGraph
 from max.tensor.sharding import BufferLayout, TensorLayout
 from max.tensor.sharding.types import as_layout
+
+
+class _GraphTracer(Protocol):
+    """Traces a graph that is not a module's.
+
+    :class:`~max.nn.ep.init.EPInitGraph` is one, and so is a
+    :class:`~max.nn.legacy.Module`.
+    """
+
+    def trace(
+        self,
+        *input_types: Type[Any],
+        name: str | None = None,
+        module: GraphModule | None = None,
+        custom_extensions: Iterable[Path] = (),
+        is_device_graph: bool = False,
+    ) -> Graph:
+        """Traces the graph over ``input_types``."""
+        ...
+
+    def state_dict(self) -> Mapping[str, DLPackArray]:
+        """Returns the graph's weights, keyed by name."""
+        ...
 
 
 class GraphRole(str, Enum):
@@ -89,6 +112,9 @@ class GraphRole(str, Enum):
     A registration that adds it serves through
     :class:`~max.pipelines.lib.pipeline_variants.block_diffusion_text_generation.BlockDiffusionTextGenerationPipeline`."""
 
+    STATIC_INIT = "static_init"
+    """Initializes immutable deployment buffers once before any decoder step."""
+
     EP_INIT = "ep_init"
     """The one-time expert-parallel setup graph run at engine startup."""
 
@@ -108,7 +134,8 @@ class GraphSpec:
 
     Args:
         module: The module whose ``__call__`` (``forward`` for a ModuleV3
-            module) the graph traces.
+            module) the graph traces, or an object with a ``trace`` method,
+            such as :class:`~max.nn.ep.init.EPInitGraph`.
         name: The graph's name. Graphs in one group need distinct names.
         input_types: The graph's input types: a sequence, or a named tree
             such as a module's ``input_tree`` whose leaves are the inputs in
@@ -130,7 +157,7 @@ class GraphSpec:
             a graph that runs on several devices.
     """
 
-    module: Module | ModuleV3[..., Any]
+    module: _GraphTracer | ModuleV3[..., Any]
     name: str
     input_types: Sequence[tree.Tree[InputType]] | Mapping[str, object]
     weights: Mapping[str, DLPackArray] | None = None
@@ -210,8 +237,23 @@ def compile_roles_separately() -> Iterator[None]:
         _compile_roles_separately.reset(token)
 
 
+def roles_compile_separately() -> bool:
+    """Whether groups are being ignored, so every role compiles on its own.
+
+    A caller that names a group needs this to know whether the group will
+    actually form, since a name only has to be unique inside one that does.
+
+    Returns:
+        True while :func:`compile_roles_separately` is active.
+    """
+    return _compile_roles_separately.get()
+
+
 def compile_and_init_graphs(
-    session: InferenceSession, specs: Mapping[str, GraphSpec]
+    session: InferenceSession,
+    specs: Mapping[str, GraphSpec],
+    *,
+    tile_based_fusion: bool = False,
 ) -> dict[str, CompiledCallable[..., Any]]:
     """Compiles and initializes each role's graph.
 
@@ -235,6 +277,9 @@ def compile_and_init_graphs(
     Args:
         session: The session that compiles and initializes the graphs.
         specs: The graphs to compile, keyed by role.
+        tile_based_fusion: Whether to compile under the tile-based
+            programming model, for backends whose elementwise kernels lower
+            only under it. Defaults to ``False``.
 
     Returns:
         Each role's compiled, initialized graph.
@@ -271,18 +316,25 @@ def compile_and_init_graphs(
             traced_graph = GraphModule()
             graphs = {role: specs[role].trace(traced_graph) for role in members}
             # A graph carries its own extensions; a module of graphs does not.
-            extensions = [
-                path
-                for role in members
-                for path in specs[role].custom_extensions
-            ]
+            # Deduplicated because members commonly share one: the compile and
+            # the digest taken for it both read this list, and neither drops a
+            # repeat.
+            extensions = list(
+                dict.fromkeys(
+                    path
+                    for role in members
+                    for path in specs[role].custom_extensions
+                )
+            )
         output_trees = {
             role: graph.output_tree for role, graph in graphs.items()
         }
         # Not session.load_all, which drops the compiled model a callable
         # keeps to export its MEF.
         compiled = session.compile_reusing_mefs(
-            traced_graph, custom_extensions=extensions
+            traced_graph,
+            custom_extensions=extensions,
+            tile_based_fusion=tile_based_fusion,
         )
 
         weights: dict[str, DLPackArray] = {}
@@ -330,6 +382,73 @@ def tp_signals(
         signals: The signal buffers' layouts, one per device.
     """
     return TPSignals(signal=signals)
+
+
+class _EagerCallable:
+    """Runs a ModuleV3 role's module op by op instead of a compiled graph.
+
+    It takes the buffers the role's compiled graph would, in graph order, and
+    returns what the module's ``forward`` does, with real tensors. So a
+    debugger stopped inside ``forward`` sees real values. Like a
+    :class:`~max.tensor.compilation.CompiledCallable`, it also runs on flat
+    buffers with :meth:`execute_raw`.
+
+    Args:
+        spec: The role's graph. Its weights are loaded into the module's
+            parameters.
+
+    Raises:
+        TypeError: If the spec's module is not a ModuleV3 module.
+    """
+
+    #: The structure and layouts of the last :meth:`execute_raw` call's
+    #: outputs, as a compiled callable describes its graph's outputs.
+    out_tree: tree.TreeDef
+    out_layouts: list[TensorLayout]
+
+    def __init__(self, spec: GraphSpec) -> None:
+        if not isinstance(spec.module, ModuleV3):
+            raise TypeError(
+                f"eager runs ModuleV3 decoders, and the {spec.name} graph is"
+                " built with the graph API. The checkpoint may use an encoding"
+                " the architecture's ModuleV3 version doesn't support."
+            )
+        if spec.weights is not None:
+            with eager_validator.allow_eager(reason="eager weight loading"):
+                # Not strict, as the compiled graph ignores checkpoint
+                # weights the module doesn't declare.
+                spec.module.load_state_dict(
+                    spec.weights, strict=False, auto_cast=spec.auto_cast
+                )
+        self.module = spec.module
+        _, self.in_tree = _input_signature(spec.input_types)
+
+    def __call__(self, *buffers: Buffer) -> Any:
+        """Runs the module on one buffer per graph input, in graph order."""
+        args, kwargs = tree.unflatten(
+            self.in_tree, [Tensor(storage=buffer) for buffer in buffers]
+        )
+        with (
+            eager_validator.allow_eager(reason="an eager role"),
+            eager_validator.allow_device_transfer(
+                reason="inspecting an eager role's values"
+            ),
+        ):
+            return self.module(*args, **kwargs)
+
+    def execute_raw(self, *buffers: Buffer) -> list[Buffer]:
+        """Runs the module on buffers and returns its outputs' buffers.
+
+        Args:
+            buffers: The graph's input buffers, in graph order.
+
+        Returns:
+            One buffer per output shard, in output order. :attr:`out_tree`
+            and :attr:`out_layouts` describe them.
+        """
+        outputs, self.out_tree = tree.flatten(self(*buffers), leaf=Tensor)
+        self.out_layouts = [output.layout for output in outputs]
+        return [buffer for output in outputs for buffer in output.buffers]
 
 
 def _check_inputs(role: str, in_tree: tree.TreeDef) -> None:

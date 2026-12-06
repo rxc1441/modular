@@ -329,10 +329,6 @@ static std::optional<int64_t> normalizedReductionAxis(TensorValue input,
   return axis;
 }
 
-std::optional<int64_t> ReduceMulOp::getReductionAxis() {
-  return normalizedReductionAxis(getInput(), getAxisAttr().getInt());
-}
-
 std::optional<int64_t> ArgMaxOp::getReductionAxis() {
   return normalizedReductionAxis(getInput(), getAxisAttr().getInt());
 }
@@ -451,11 +447,10 @@ void AssertOp::materializeAllAssertLogic(
 // CustomOp
 //===----------------------------------------------------------------------===//
 
-/// Checks if an op's operands contains any mutable types: opaque or buffer.
+/// Checks if an op's operands contains a buffer.
 static bool hasMutableOperand(OperandRange operands) {
-  return llvm::any_of(operands, [](Value val) {
-    return isa<MO::BufferType, MO::OpaqueType>(val.getType());
-  });
+  return llvm::any_of(
+      operands, [](Value val) { return isa<MO::BufferType>(val.getType()); });
 }
 
 bool CustomOp::isInPlace() {
@@ -799,6 +794,30 @@ void Composite::AllReduceAddRMSNormQuantFP8Op::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// AllReduceRMSNormFusedScaledResidualAddOp
+//===----------------------------------------------------------------------===//
+
+void Composite::AllReduceRMSNormFusedScaledResidualAddOp::getEffects(
+    SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
+  MutableOperandRange signalBuffers = getSignalBuffersMutable();
+
+  for (auto &sig : signalBuffers)
+    effects.emplace_back(mlir::MemoryEffects::Write::get(), &sig);
+}
+
+//===----------------------------------------------------------------------===//
+// AllReduceRMSNormFusedResidualAddOp
+//===----------------------------------------------------------------------===//
+
+void Composite::AllReduceRMSNormFusedResidualAddOp::getEffects(
+    SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
+  MutableOperandRange signalBuffers = getSignalBuffersMutable();
+
+  for (auto &sig : signalBuffers)
+    effects.emplace_back(mlir::MemoryEffects::Write::get(), &sig);
+}
+
+//===----------------------------------------------------------------------===//
 // DistributedReduceScatterRMSNormOp
 //===----------------------------------------------------------------------===//
 
@@ -871,13 +890,37 @@ void Composite::DistributedAllReduceRMSNormOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// DistributedAllReducePostNormResidualRMSNormOp
+//===----------------------------------------------------------------------===//
+
+void Composite::DistributedAllReducePostNormResidualRMSNormOp::getEffects(
+    SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
+  MutableOperandRange signalBuffers = getSignalBuffersMutable();
+
+  for (auto &sig : signalBuffers)
+    effects.emplace_back(mlir::MemoryEffects::Write::get(), &sig);
+}
+
+//===----------------------------------------------------------------------===//
+// DistributedAllReduceRMSNormExitConcatOp
+//===----------------------------------------------------------------------===//
+
+void Composite::DistributedAllReduceRMSNormExitConcatOp::getEffects(
+    SmallVectorImpl<mlir::MemoryEffects::EffectInstance> &effects) {
+  MutableOperandRange signalBuffers = getSignalBuffersMutable();
+
+  for (auto &sig : signalBuffers)
+    effects.emplace_back(mlir::MemoryEffects::Write::get(), &sig);
+}
+
+//===----------------------------------------------------------------------===//
 // DebugTensorPrintOp
 //===----------------------------------------------------------------------===//
 
 bool DebugTensorPrintOp::isDataTypeAgnostic() { return false; }
 
 //===----------------------------------------------------------------------===//
-// ReduceAddOp, ReduceMinOp, ReduceMaxOp
+// ReduceAddOp, ReduceMinOp, ReduceMaxOp, ReduceMulOp
 
 static std::optional<int64_t> implicitReductionAxis(TensorValue input,
                                                     TensorValue result) {
@@ -896,5 +939,9 @@ std::optional<int64_t> ReduceMinOp::getReductionAxis() {
 }
 
 std::optional<int64_t> ReduceMaxOp::getReductionAxis() {
+  return implicitReductionAxis(getInput(), getResult());
+}
+
+std::optional<int64_t> ReduceMulOp::getReductionAxis() {
   return implicitReductionAxis(getInput(), getResult());
 }

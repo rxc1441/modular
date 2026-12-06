@@ -22,6 +22,7 @@
 #include "Mojo/MojoParser/ASTDecl.h"
 #include "OverloadSet.h"
 #include "ParamBindings.h"
+#include "ParserEvaluationContext.h"
 
 #include "Mojo/LITDialect/LITOps.h"
 
@@ -131,7 +132,8 @@ CValue StoredAttributeRefDLValue::emitStore(ASTExprAnd<CValue> value,
   // can use that directly.
   if (auto baseRef = loadVal.getIfMLValue()) {
     auto fieldPtr =
-        RefStructGEROp::create(*emitter.builder, loc, baseRef, getField());
+        RefStructGEROp::create(*emitter.builder, loc, baseRef, getField(),
+                               &emitter.shared.getEvaluationContext());
     emitter.emitStoreToLValue(value, MLValue(fieldPtr), EC_AttributeRefBase);
     // Done: no tmp, no __setitem__, in-place mutation via the ref.
     return MBValue(baseRef);
@@ -153,7 +155,8 @@ CValue StoredAttributeRefDLValue::emitStore(ASTExprAnd<CValue> value,
 
   // Store into the field.
   auto fieldPtr =
-      RefStructGEROp::create(*emitter.builder, loc, loadMR, getField());
+      RefStructGEROp::create(*emitter.builder, loc, loadMR, getField(),
+                             &emitter.shared.getEvaluationContext());
   emitter.emitStoreToLValue(value, MLValue(fieldPtr), EC_AttributeRefBase);
 
   // Store the whole result back, transferring ownership as an MRValue.
@@ -285,9 +288,15 @@ CValue TupleDLValue::emitStore(ASTExprAnd<CValue> value,
     return BValue();
   }
 
-  // If the value is an MRValue, we can extract the elements directly as
-  // individual RValues to avoid copying them into the ultimate destination.
-  if (value.ir.getIfMRValue()) {
+  // If every destination owns its value, split an MRValue into independently
+  // owned elements to avoid copies. A reference destination such as
+  // `(ref first, var second)` must keep the aggregate storage alive, so use
+  // normal tuple projection and copy `second` instead.
+  bool hasReferenceDestination =
+      llvm::any_of(eltLValues, [](const ASTExprAnd<AnyValue> &element) {
+        return element.ir.getIfRLValue();
+      });
+  if (value.ir.getIfMRValue() && !hasReferenceDestination) {
     SmallVector<CValue, 4> elements;
     if (failed(TupleNode::getConsumedElements(value.ir, value.expr, emitter,
                                               elements)))
@@ -377,9 +386,8 @@ CValue ListPatternDLValue::emitStore(ASTExprAnd<CValue> value,
   ASTType valueType = value.ir.getRValueType();
   auto sizedConformance =
       valueType
-          .conformsToBuiltinTrait(
-              "Sized", value.expr->getLoc(), emitter.shared,
-              ASTDecl::getAssumptionsFromScope(&emitter.getDeclScope()))
+          .conformsToBuiltinTrait("Sized", value.expr->getLoc(), emitter.shared,
+                                  emitter.getDeclScope().getScopeAssumptions())
           .first;
   if (!sizedConformance.isTrue()) {
     auto diag = emitter.emitError(value.expr->getLoc());

@@ -126,23 +126,27 @@ def LIT_FnOp : LITOp<"fn", [
     Type getUserResultType();
 
     /// Return a reference for this function, optionally bound to a set of
-    /// parameter bindings.
+    /// parameter bindings with one entry per input of the full signature.
     TypedAttr getBoundReference(ParameterEvaluationContext &evalContext,
-                                ParameterExprArrayAttr bindings = {});
+                                ParamsBindingArrayAttr bindings = {});
     FuncSymbolGenerator
     getBoundSymbolRef(ParameterEvaluationContext &evalContext,
-                      ParameterExprArrayAttr bindings = {});
+                      ParamsBindingArrayAttr bindings = {});
+    /// Like the above, from a dense list where a null value leaves that input
+    /// unbound. Missing trailing values are unbound.
     FuncSymbolGenerator
     getBoundSymbolRef(ParameterEvaluationContext &evalContext,
                       ArrayRef<TypedAttr> bindings);
 
     /// Return a GeneratorAttr that generates a FuncLiteralAttr for this
-    /// function. `dischargedBodyConstraints` is an optional bitmask over the
-    /// function's body constraints: a set bit drops the matching constraint
-    /// from the result type. Empty (the default) retains all body constraints.
+    /// function, bound to `bindings` with one entry per input of the full
+    /// signature. A null `bindings` returns the unbound generator.
+    /// `dischargedBodyConstraints` is an optional bitmask over the function's
+    /// body constraints: a set bit drops the matching constraint from the
+    /// result type. Empty (the default) retains all body constraints.
     TypedAttr
     getFuncLiteralGenerator(ParameterEvaluationContext &evalContext,
-                            ParameterExprArrayAttr bindings = {},
+                            ParamsBindingArrayAttr bindings = {},
                             const llvm::BitVector &dischargedBodyConstraints =
                                 llvm::BitVector());
 
@@ -286,9 +290,9 @@ def LIT_BindParamsOp : LITOp<"bind_params", [Pure, InferTypeOpAdaptor]> {
   let summary = "Bind params onto an SSA value with function generator type.";
   let description = [{
     The `lit.bind_params` operation binds compile-time parameters onto an SSA
-    value whose type is a function generator type. Partial and out-of-order
-    parameter binding is allowed by specifying the unbound positions with
-    `#kgen.unbound`.
+    value whose type is a function generator type. `params` holds one entry
+    per generator input. Partial and out-of-order parameter binding is allowed
+    by leaving inputs unbound in `params`, which prints them as `?`.
 
     This is the SSA-value counterpart of `#kgen.bind_params`. All input
     parameters must be fully bound before the result can be used with
@@ -308,7 +312,7 @@ def LIT_BindParamsOp : LITOp<"bind_params", [Pure, InferTypeOpAdaptor]> {
 
   let arguments = (ins
     LIT_FnTypeGeneratorType:$generator,
-    KGEN_ParameterExprArrayAttr:$paramValues,
+    KGEN_ParamsBindingArrayAttr:$params,
     OptionalAttr<DenseBoolArrayAttr>:$discharged
   );
   let results = (outs LIT_FnTypeGeneratorType:$result);
@@ -317,14 +321,12 @@ def LIT_BindParamsOp : LITOp<"bind_params", [Pure, InferTypeOpAdaptor]> {
   let hasVerifier = 1;
 
   let extraClassDeclaration = [{
-    /// Derive the result type from the generator and parameter values.
-    /// Parameter values are normalized to the generator's input arity: missing
-    /// trailing values are treated as unbound and extra trailing values are
-    /// ignored. `discharged` is an optional bitmask over the generator's body
+    /// Derive the result type from the generator and the bound parameters.
+    /// `discharged` is an optional bitmask over the generator's body
     /// constraints: a set bit drops the matching constraint from the result
     /// type. Null (the default) retains all body constraints.
     static Type inferResultType(FnTypeGeneratorType generator,
-                                ArrayRef<TypedAttr> paramValues,
+                                ParamsBindingArrayAttr params,
                                 DenseBoolArrayAttr discharged = {});
   }];
 }
@@ -498,6 +500,10 @@ def LIT_StructDeclOp : LITOp<"struct.decl", [
     OptionalAttr<SourceNameAttr>:$sourceName,
     // Explicit minimum alignment specified via @align(N) decorator.
     OptionalAttr<AttrOfType<Index>>:$minAlignment,
+    // Set if the struct is a "transparent wrapper"; that it presents
+    // itself as its single field for ABI purposes. The struct has one field,
+    // and will be replaced by that field during lowering.
+    UnitAttr:$transparentWrapper,
     EnumProp<LIT_TypeConvention>:$convention,
     // Present when the struct has a conditional RegisterPassable conformance.
     // Stores the ConstraintAttr whose proposition governs whether the struct
@@ -507,9 +513,15 @@ def LIT_StructDeclOp : LITOp<"struct.decl", [
     // Read back through `#kgen.get_annotation_value`, which the reflection
     // library wraps as `reflect[T].annotation[index]`.
     DefaultValuedAttr<ArrayAttr, "{}">:$annotations,
-    // Present if the struct is declared with `__enum`. Its cases are the
-    // `lit.enum.case` ops in its body.
-    UnitAttr:$isEnum
+    // Present for `__enum`: every case is a payload-free `comptime` value,
+    // spelled `case red`, matched as `.red` and printed as `Color.red`. The
+    // struct stores only a scalar tag and conforms to `__Enum`. `__Union`
+    // supplies the separate payload-storage defaults for unions.
+    UnitAttr:$isEnum,
+    // Present if the struct is declared with `__union`. Its cases are the
+    // `lit.enum.case` ops in its body; every case takes parentheses, and its
+    // payload is the `Tuple` of the types in them.
+    UnitAttr:$isUnion
   );
   let regions = (region SizedRegion<1>:$fields);
   let assemblyFormat = [{
@@ -548,15 +560,21 @@ def LIT_StructDeclOp : LITOp<"struct.decl", [
     /// Return the `@__annotation` values selected by `fieldIndex`.
     ArrayAttr getSelectedAnnotations(int64_t fieldIndex);
 
-    /// Get a bound reference to the struct type.
-    /// FIXME: this function is the major source of unbound attr in struct type,
-    /// which will be removed soonish.
-    StructType legacyBindReference(ArrayRef<TypedAttr> paramValues = {});
+    /// Return the default linear type error message (for when the user didn't
+    /// write a custom message). `conditional` determines whether the struct may
+    /// conditionally conform to `Deinitable`.
+    static std::string getDefaultLinearTypeErrorMsg(StringRef structName,
+                                                    bool conditional);
+
+    /// Return the source constraint under which the struct conforms to the
+    /// trait named `traitName` (trivially true when always conforms), or
+    /// std::nullopt when it never conforms.
+    std::optional<ConstraintAttr> getConformanceCondition(StringRef traitName);
 
     /// Get a type expression after binding the parameter value to the struct
     /// decl.
     TypedAttr bindReference(ParameterEvaluationContext *evalCtx,
-                            ArrayRef<TypedAttr> paramValues = {});
+                            ParamsBindingArrayAttr paramValues = {});
 
     /// Get a fully bound struct type with the given parameter values.
     /// The method assume that the provided parameter values will lead to a
@@ -569,6 +587,11 @@ def LIT_StructDeclOp : LITOp<"struct.decl", [
 
     /// Return true if this struct is declared with `__enum`.
     bool isEnum() { return getIsEnum(); }
+    /// Return true if this struct is declared with `__union`.
+    bool isUnion() { return getIsUnion(); }
+    /// Return true if this struct is declared with `__enum` or `__union`,
+    /// whose state is declared by its cases.
+    bool isEnumOrUnion() { return isEnum() || isUnion(); }
   }];
 
   let builders = [
@@ -625,7 +648,7 @@ def LIT_StructFieldOp : LITOp<"struct.field", [
     /// Given a struct base value type that may have bound parameters,
     /// substitute those bound parameters into our type and return the result.
     Type getReboundType(StructType structSelfType,
-                        ParameterEvaluationContext *ctx = nullptr);
+                        ParameterEvaluationContext *ctx);
   }];
 }
 
@@ -636,8 +659,8 @@ def LIT_StructFieldOp : LITOp<"struct.field", [
 def LIT_EnumCaseOp : LITOp<"enum.case", [HasParent<"StructDeclOp">]> {
   let summary = "Enum case declaration.";
   let description = [{
-    The `lit.enum.case` operation declares a case of the enum whose
-    `lit.struct.decl` contains it. The cases of an enum are its
+    The `lit.enum.case` operation declares a case of the enum or union whose
+    `lit.struct.decl` contains it. The cases of an enum or union are its
     `lit.enum.case` ops, in declaration order. `payloadTypes` lists the
     case's payload types as written, empty for a case without a payload; it
     is absent until the payload is resolved.
@@ -651,7 +674,7 @@ def LIT_EnumCaseOp : LITOp<"enum.case", [HasParent<"StructDeclOp">]> {
     ```mlir
     lit.struct.decl @Color {
       lit.enum.case red : []
-      lit.enum.case rgb : [!alias_Int1, !alias_Int1, !alias_Int1]
+      lit.enum.case green : []
     } {isEnum}
     ```
   }];
@@ -905,8 +928,9 @@ def LIT_TryOp : LITOp<"try",
   let description = [{
     The `lit.try` operation represents a try-except-else statement. When inside
     the 'try' region, any implicitly propagated errors interrupt execution and
-    branch to the 'except' region. If the 'try' region completes execution
-    without any exceptions, control-flow branches to the 'else' region.
+    branch to the selected 'except' region. If the 'try' region completes
+    execution without any exceptions, control-flow branches to the 'else'
+    region.
 
     Example:
 
@@ -936,12 +960,12 @@ def LIT_TryOp : LITOp<"try",
       lit.try "INNER" {
         lit.if ... {
           ...
-          lit.try.raise "INNER"
+          lit.try.raise "INNER" handler 0
         }
 
         # finally block pasted before `return`
         ...
-        lit.try.raise "OUTER" # transfer control flow to outer scope.
+        lit.try.raise "OUTER" handler 0 # transfer to the outer try's handler.
         return
       } except {
         ...
@@ -954,34 +978,41 @@ def LIT_TryOp : LITOp<"try",
 
   let arguments = (ins
     OptionalAttr<StrAttr>:$label,
-    Optional<LIT_RefType>:$err,
     DefaultValuedOptionalAttr<BoolAttr, "false">:$suppressWarnings);
-  let regions = (region SizedRegion<1>:$tryRegion, SizedRegion<1>:$exceptRegion,
+  // ODS requires the variadic region group to come last. The custom assembly
+  // format preserves source order.
+  let regions = (region SizedRegion<1>:$tryRegion,
                         SizedRegion<1>:$elseRegion,
-                        VariadicRegion<SizedRegion<1>>:$finallyRegions);
+                        SizedRegion<1>:$finallyRegion,
+                        VariadicRegion<SizedRegion<1>>:$exceptRegions);
   let results = (outs Variadic<AnyType>:$results);
   let assemblyFormat = [{
-    ($label^)? ($err^ `:` type($err))? (`->` type($results)^)? $tryRegion
-    `except` custom<RegionWithArgs>($exceptRegion)
-    `else` custom<RegionWithArgs>($elseRegion)
-    (`finally` $finallyRegions^)? prop-dict attr-dict
+    ($label^)? (`->` type($results)^)? $tryRegion
+    custom<TryHandlers>($exceptRegions, $elseRegion, $finallyRegion)
+    prop-dict attr-dict
   }];
 
   let builders = [
-    OpBuilder<(ins "Value":$err, CArg<"bool", "false">:$suppressWarnings),
-      [{ build($_builder, $_state, {}, /*label=*/{}, err, suppressWarnings, 1); }]>,
+    OpBuilder<(ins CArg<"bool", "false">:$suppressWarnings),
+      [{ build($_builder, $_state, {}, /*label=*/{}, suppressWarnings,
+               /*nExceptRegions=*/1); }]>,
   ];
 
   let extraClassDeclaration = [{
-    // The region indices of the try operation.
-    enum { kTRY, kEXCEPT, kELSE, kFINALLY };
+    /// Returns the except region selected by `handlerIndex`.
+    Region &getExceptRegion(size_t handlerIndex = 0) {
+      return getExceptRegions()[handlerIndex];
+    }
 
-    /// Get the finally region, assuming it is present.
-    Region &getFinallyRegion() { return getFinallyRegions().front(); }
+    /// Returns whether the semantic-only finally region is present. An empty
+    /// block is present but still under construction.
+    bool hasFinally();
 
-    /// Return true if the finally block is trivial.
+    /// Returns true if the finally block is absent or contains only a yield.
     bool hasTrivialFinally();
   }];
+
+  let hasVerifier = 1;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1011,20 +1042,27 @@ def LIT_TryRaiseOp : LITOp<"try.raise", [Terminator,
   let summary = "Try block raise an error.";
   let description = [{
     The `lit.try.raise` operation is used within a `lit.try` try region to
-    propagate an error to the except region.
+    propagate an error to the except region selected by `handlerIndex`. The
+    label identifies the target try when control crosses a nested try.
   }];
 
   let arguments = (ins
     Variadic<AnyType>:$operands,
-    StrAttr:$label
+    StrAttr:$label,
+    I64Attr:$handlerIndex
   );
-  let assemblyFormat = "$label ($operands^ `:` type($operands))? attr-dict";
+  let assemblyFormat = [{
+    $label `handler` $handlerIndex
+    ($operands^ `:` type($operands))? attr-dict
+  }];
 
   let builders = [
     OpBuilder<(ins "StringAttr": $label), [{
-      build($_builder, $_state, {}, label);
+      build($_builder, $_state, {}, label, $_builder.getI64IntegerAttr(0));
     }]>
   ];
+
+  let hasVerifier = 1;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1317,7 +1355,9 @@ def LIT_RaiseOp : LITOp<"raise"> {
   let description = [{
     The `lit.raise` operation is not a terminator. It corresponds to a raise
     statement in Lit. This operation is only allowed inside the 'try' region of
-    a `lit.try` operation or within a `lit.fn` marked as `throws`.
+    a `lit.try` operation or within a `lit.fn` marked as `throws`. A raise
+    handled by a try carries its handler index; a raise leaving a function has
+    no handler index.
 
     Example:
 
@@ -1326,7 +1366,13 @@ def LIT_RaiseOp : LITOp<"raise"> {
     ```
   }];
 
-  let assemblyFormat = "attr-dict";
+  let arguments = (ins OptionalAttr<I64Attr>:$handlerIndex);
+  let assemblyFormat = "(`handler` $handlerIndex^)? attr-dict";
+  let builders = [
+    OpBuilder<(ins), [{
+      build($_builder, $_state, /*handlerIndex=*/{});
+    }]>
+  ];
   let hasVerifier = 1;
 }
 
@@ -1904,6 +1950,27 @@ def LIT_RefFromKgenPtrOp : LITOp<"ref.from_kgen_ptr", [Pure]> {
 }
 
 //===----------------------------------------------------------------------===//
+// RefUnionCastOp
+//===----------------------------------------------------------------------===//
+
+def LIT_RefUnionCastOp : LITOp<"ref.union.cast", [Pure, InferTypeOpAdaptor]> {
+  let summary = "Cast a reference to untagged union storage to one member";
+  let description = [{
+    Casts a reference to the union into a reference to one member, at offset
+    zero. The result aliases the whole union and keeps the union's origin and
+    address space. The caller guarantees that the member is active before
+    accessing it.
+  }];
+  let arguments = (ins LIT_RefType:$container, AttrOfType<Index>:$index);
+  let results = (outs LIT_RefType:$result);
+  let assemblyFormat = [{
+    $container `[` custom<IndexParamValue>($index) `]` attr-dict
+    `:` type($container) `->` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
 // RefStructGEROp
 //===----------------------------------------------------------------------===//
 
@@ -1962,7 +2029,8 @@ def LIT_RefStructGEROp : LITOp<"ref.struct.ger", [Pure,
 
   let builders = [
     // Infer the result type based on the result of lookup (field name access).
-    OpBuilder<(ins "Value":$structBasePtr, "StructFieldOp":$field)>,
+    OpBuilder<(ins "Value":$structBasePtr, "StructFieldOp":$field,
+                   "ParameterEvaluationContext *":$ctx)>,
     // Build with index access.
     OpBuilder<(ins "Type":$resultType, "TypedAttr":$index, "Value":$container)>,
     // Build with explicit field name and result type (for compatibility).
@@ -1972,7 +2040,7 @@ def LIT_RefStructGEROp : LITOp<"ref.struct.ger", [Pure,
   let hasVerifier = 1;
   let hasCanonicalizer = 1;
 
-  let extraClassDeclaration = [{
+let extraClassDeclaration = [{
     /// Return true if this operation uses field name access.
     bool usesFieldAccess() { return getField().has_value(); }
 
@@ -1983,7 +2051,7 @@ def LIT_RefStructGEROp : LITOp<"ref.struct.ger", [Pure,
     /// specified field, maintaining origin and mutability, and rebinding any
     /// generics from the base type through the field type.
     static RefType getFieldType(RefType structRefTy, StructFieldOp field,
-                               ParameterEvaluationContext *ctx = nullptr);
+                               ParameterEvaluationContext *ctx);
 
     /// Given a reference to a struct, return the reference type to the
     /// specified field, maintaining origin and mutability, assuming the type
@@ -2218,7 +2286,7 @@ def LIT_RefPackFromPointerPackOp : LITOp<"ref.pack.from_pointer_pack", [Pure]> {
 
     ```mlir
     %0 = lit.ref.pack.from_pointer_pack %pack
-      : !kgen.struct<[pointer<index>, pointer<f32>]> isParamPack>
+      : !kgen.struct<(pointer<index>, pointer<f32>)>
      -> !lit.ref.pack<:param_list<!kgen.type> [index, f32], imm #lit.any.origin>
     ```
   }];

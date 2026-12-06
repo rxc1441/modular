@@ -287,8 +287,8 @@ def run_config[
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
         scale_dtype_=DType.float32,
         quantization_granularity_=128,
@@ -377,9 +377,7 @@ def run_config[
     )
     var row_bytes = max_num_keys * size_of[scores_dtype]()
     var l2_bytes = ctx.device().get_attribute(DeviceAttribute.L2_CACHE_SIZE)
-    var sm_count = ctx.device().get_attribute(
-        DeviceAttribute.MULTIPROCESSOR_COUNT
-    )
+    var sm_count = ctx.device().multiprocessor_count()
     ctx.synchronize()
     h.timer.lap("config_setup")
 
@@ -390,6 +388,7 @@ def run_config[
         comptime for arm in range(_NUM_ARMS):
 
             @inline(.always)
+            @__allow_legacy_any_origin_fields
             def kernel_launch(
                 launch_ctx: DeviceContext[], copy: Int
             ) raises {mut o_tile, imm}:
@@ -544,7 +543,7 @@ def main() raises:
             t"MLAIDXDEV l2_bytes="
             t" {ctx.device().get_attribute(DeviceAttribute.L2_CACHE_SIZE)} "
             t" sm_count="
-            t" {ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)}"
+            t" {ctx.device().multiprocessor_count()}"
         )
         var rot = h.rotation()
 

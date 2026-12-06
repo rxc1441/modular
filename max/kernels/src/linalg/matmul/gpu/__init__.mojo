@@ -29,7 +29,7 @@ from max.algorithm.functional import elementwise
 from max.gpu import global_idx, thread_idx
 from max.gpu.sync import barrier
 from max.gpu.primitives.grid_controls import PDLLevel
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from max.gpu.host.info import A100, B200, H100, MI355X, get_gpu_info
 from layout import (
     Coord,
@@ -38,13 +38,11 @@ from layout import (
     TensorLayout,
     TensorEngine,
     TileTensor,
-    coord_to_index_list,
     row_major,
 )
 from layout.tensor_core import get_mma_shape
 from std.utils.coord import Coord
 from std.logger import Logger
-from std.memory import unsafe_stack_allocation
 from std.utils.numerics import get_accum_type
 from ...gemv import (
     GEMVAlgorithm,
@@ -112,8 +110,8 @@ def matmul_kernel[
     s_type: DType = get_accum_type[c_type](),
 ](
     c_ptr: MutPointer[Scalar[c_type], MutAnyOrigin],
-    a_ptr: ImmPointer[Scalar[a_type], ImmutAnyOrigin],
-    b_ptr: ImmPointer[Scalar[b_type], ImmutAnyOrigin],
+    a_ptr: ImmPointer[Scalar[a_type], ImmAnyOrigin],
+    b_ptr: ImmPointer[Scalar[b_type], ImmAnyOrigin],
     m_dev: Int32,
     n_dev: Int32,
     k_dev: Int32,
@@ -161,16 +159,16 @@ def matmul_kernel[
     )
 
     # Allocate A, B tile in shared memory.
-    var a_shared = unsafe_stack_allocation[
-        tile_size * tile_size,
-        a_type,
-        address_space=.SHARED,
-    ]()
-    var b_shared = unsafe_stack_allocation[
-        tile_size * tile_size,
-        b_type,
-        address_space=.SHARED,
-    ]()
+    @__address_space(.shared)
+    var a_shared_storage = Array[Scalar[a_type], tile_size * tile_size](
+        uninitialized=True
+    )
+    var a_shared = a_shared_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var b_shared_storage = Array[Scalar[b_type], tile_size * tile_size](
+        uninitialized=True
+    )
+    var b_shared = b_shared_storage.unsafe_ptr()
 
     # Global index in C.
     # These are the same indices in A and B when loading to SRAM.
@@ -190,6 +188,7 @@ def matmul_kernel[
     var K_remainder = k - K_roundbytile if k - K_roundbytile > 0 else 1
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def update_tile[
         full_tile: Bool
     ](offset: Int, end: Int, tile_size: Int) {
@@ -266,8 +265,8 @@ def matmul_kernel_naive[
     b_engine: TensorEngine = DefaultEngine[element_width=1],
 ](
     c: TileTensor[c_type, c_layout_type, MutAnyOrigin, Engine=c_engine],
-    a: TileTensor[a_type, a_layout_type, ImmutAnyOrigin, Engine=a_engine],
-    b: TileTensor[b_type, b_layout_type, ImmutAnyOrigin, Engine=b_engine],
+    a: TileTensor[a_type, a_layout_type, ImmAnyOrigin, Engine=a_engine],
+    b: TileTensor[b_type, b_layout_type, ImmAnyOrigin, Engine=b_engine],
     m: Int32,
     n: Int32,
     k: Int32,
@@ -300,8 +299,8 @@ def matmul_kernel_naive_epilogue_fn[
     b_engine: TensorEngine = DefaultEngine[element_width=1],
 ](
     c: TileTensor[c_type, c_layout_type, MutAnyOrigin, Engine=c_engine],
-    a: TileTensor[a_type, a_layout_type, ImmutAnyOrigin, Engine=a_engine],
-    b: TileTensor[b_type, b_layout_type, ImmutAnyOrigin, Engine=b_engine],
+    a: TileTensor[a_type, a_layout_type, ImmAnyOrigin, Engine=a_engine],
+    b: TileTensor[b_type, b_layout_type, ImmAnyOrigin, Engine=b_engine],
     m: Int32,
     n: Int32,
     k: Int32,
@@ -335,8 +334,8 @@ def matmul_kernel_naive_compute_fn[
     b_engine: TensorEngine = DefaultEngine[element_width=1],
 ](
     c: TileTensor[c_type, c_layout_type, MutAnyOrigin, Engine=c_engine],
-    a: TileTensor[a_type, a_layout_type, ImmutAnyOrigin, Engine=a_engine],
-    b: TileTensor[b_type, b_layout_type, ImmutAnyOrigin, Engine=b_engine],
+    a: TileTensor[a_type, a_layout_type, ImmAnyOrigin, Engine=a_engine],
+    b: TileTensor[b_type, b_layout_type, ImmAnyOrigin, Engine=b_engine],
     m: Int32,
     n: Int32,
     k: Int32,
@@ -373,8 +372,8 @@ def _matmul_kernel_naive_impl[
     s_type: DType,
 ](
     c: TileTensor[c_type, c_layout_type, MutAnyOrigin, Engine=c_engine],
-    a: TileTensor[a_type, a_layout_type, ImmutAnyOrigin, Engine=a_engine],
-    b: TileTensor[b_type, b_layout_type, ImmutAnyOrigin, Engine=b_engine],
+    a: TileTensor[a_type, a_layout_type, ImmAnyOrigin, Engine=a_engine],
+    b: TileTensor[b_type, b_layout_type, ImmAnyOrigin, Engine=b_engine],
     m: Int32,
     n: Int32,
     k: Int32,
@@ -484,9 +483,11 @@ def enqueue_matmul_kernel_naive[
             Int32(m),
             Int32(n),
             Int32(k),
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(ceildiv(m, BLOCK_DIM), ceildiv(n, BLOCK_DIM)),
+                block_dim=(BLOCK_DIM, BLOCK_DIM),
+            ),
             host_args=(epilogue_fn,),
-            grid_dim=(ceildiv(m, BLOCK_DIM), ceildiv(n, BLOCK_DIM)),
-            block_dim=(BLOCK_DIM, BLOCK_DIM),
         )
     elif has_compute_fn:
         comptime kernel = matmul_kernel_naive_compute_fn[
@@ -510,9 +511,11 @@ def enqueue_matmul_kernel_naive[
             Int32(m),
             Int32(n),
             Int32(k),
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(ceildiv(m, BLOCK_DIM), ceildiv(n, BLOCK_DIM)),
+                block_dim=(BLOCK_DIM, BLOCK_DIM),
+            ),
             host_args=(compute_fn,),
-            grid_dim=(ceildiv(m, BLOCK_DIM), ceildiv(n, BLOCK_DIM)),
-            block_dim=(BLOCK_DIM, BLOCK_DIM),
         )
     else:
         comptime kernel = matmul_kernel_naive[
@@ -535,8 +538,10 @@ def enqueue_matmul_kernel_naive[
             Int32(m),
             Int32(n),
             Int32(k),
-            grid_dim=(ceildiv(m, BLOCK_DIM), ceildiv(n, BLOCK_DIM)),
-            block_dim=(BLOCK_DIM, BLOCK_DIM),
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(ceildiv(m, BLOCK_DIM), ceildiv(n, BLOCK_DIM)),
+                block_dim=(BLOCK_DIM, BLOCK_DIM),
+            ),
         )
 
 
@@ -645,7 +650,7 @@ def _amdgpu_matmul_build_block_shape_list[N: Int]() -> List[Tuple[Int, Int]]:
 
     @inline(.always)
     def process_m(m: Int) {mut emit_block_shape, imm}:
-        var best_score = Int.MAX
+        var best_score = Int.max
         var best_idx = 0
         var idx = 0
 
@@ -1850,7 +1855,7 @@ def _matmul_gpu_impl[
                 # SM idle time by scoring how evenly work distributes across all SMs.
                 # Lower score = better load balance (fewer idle SMs in the last wave).
                 var best_idx = 0
-                var best_score = Int.MAX
+                var best_score = Int.max
 
                 comptime for i in range(len(block_shape_list)):
                     comptime block_shape = block_shape_list[i]
@@ -2021,9 +2026,11 @@ def _matmul_gpu_impl[
                     Int32(m),
                     Int32(n),
                     Int32(k),
+                    execution_config=GridBlockLaunchConfig(
+                        grid_dim=(ceildiv(n, BLOCK_N), ceildiv(m, BLOCK_M)),
+                        block_dim=(NUM_WARPS * warp_size,),
+                    ),
                     host_args=(epilogue_fn,),
-                    grid_dim=(ceildiv(n, BLOCK_N), ceildiv(m, BLOCK_M)),
-                    block_dim=(NUM_WARPS * warp_size,),
                 )
             elif has_compute_fn:
                 comptime rdna_kernel = gemm_kernel_rdna_compute_fn[
@@ -2053,9 +2060,11 @@ def _matmul_gpu_impl[
                     Int32(m),
                     Int32(n),
                     Int32(k),
+                    execution_config=GridBlockLaunchConfig(
+                        grid_dim=(ceildiv(n, BLOCK_N), ceildiv(m, BLOCK_M)),
+                        block_dim=(NUM_WARPS * warp_size,),
+                    ),
                     host_args=(compute_fn,),
-                    grid_dim=(ceildiv(n, BLOCK_N), ceildiv(m, BLOCK_M)),
-                    block_dim=(NUM_WARPS * warp_size,),
                 )
             else:
                 comptime rdna_kernel = gemm_kernel_rdna[
@@ -2084,8 +2093,10 @@ def _matmul_gpu_impl[
                     Int32(m),
                     Int32(n),
                     Int32(k),
-                    grid_dim=(ceildiv(n, BLOCK_N), ceildiv(m, BLOCK_M)),
-                    block_dim=(NUM_WARPS * warp_size,),
+                    execution_config=GridBlockLaunchConfig(
+                        grid_dim=(ceildiv(n, BLOCK_N), ceildiv(m, BLOCK_M)),
+                        block_dim=(NUM_WARPS * warp_size,),
+                    ),
                 )
 
         # Large transpose_b shapes with BK=64. Two A+B tiles don't fit LDS at
@@ -2344,9 +2355,11 @@ def _multistage_gemm_amd[
                 a,
                 b,
                 c,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=grid,
+                    block_dim=kernel_config.num_threads(),
+                ),
                 host_args=(epilogue_fn,),
-                grid_dim=grid,
-                block_dim=kernel_config.num_threads(),
             )
         elif has_compute_fn:
             comptime k = kernel_type.run_with_compute_fn[
@@ -2362,9 +2375,11 @@ def _multistage_gemm_amd[
                 a,
                 b,
                 c,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=grid,
+                    block_dim=kernel_config.num_threads(),
+                ),
                 host_args=(compute_fn,),
-                grid_dim=grid,
-                block_dim=kernel_config.num_threads(),
             )
         else:
             comptime k = kernel_type.run[
@@ -2379,8 +2394,10 @@ def _multistage_gemm_amd[
                 a,
                 b,
                 c,
-                grid_dim=grid,
-                block_dim=kernel_config.num_threads(),
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=grid,
+                    block_dim=kernel_config.num_threads(),
+                ),
             )
 
     @inline(.always)
@@ -2408,9 +2425,11 @@ def _multistage_gemm_amd[
                 c,
                 a,
                 b,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=matmul_config.grid_dim(M, N),
+                    block_dim=matmul_config.block_dim(),
+                ),
                 host_args=(epilogue_fn,),
-                grid_dim=matmul_config.grid_dim(M, N),
-                block_dim=matmul_config.block_dim(),
             )
         elif has_compute_fn:
             comptime k = kernel_type.run_with_compute_fn[
@@ -2426,9 +2445,11 @@ def _multistage_gemm_amd[
                 c,
                 a,
                 b,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=matmul_config.grid_dim(M, N),
+                    block_dim=matmul_config.block_dim(),
+                ),
                 host_args=(compute_fn,),
-                grid_dim=matmul_config.grid_dim(M, N),
-                block_dim=matmul_config.block_dim(),
             )
         else:
             comptime k = kernel_type.run[
@@ -2443,8 +2464,10 @@ def _multistage_gemm_amd[
                 c,
                 a,
                 b,
-                grid_dim=matmul_config.grid_dim(M, N),
-                block_dim=matmul_config.block_dim(),
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=matmul_config.grid_dim(M, N),
+                    block_dim=matmul_config.block_dim(),
+                ),
             )
 
     comptime if a_type.is_float8():
@@ -2559,9 +2582,11 @@ def multistage_gemm[
             c,
             a,
             b,
-            grid_dim=config.grid_dim(M, N),
-            block_dim=config.block_dim(),
-            shared_mem_bytes=config.shared_mem_usage(),
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=config.grid_dim(M, N),
+                block_dim=config.block_dim(),
+                shared_mem_bytes=config.shared_mem_usage(),
+            ),
         )
 
 
@@ -2636,10 +2661,12 @@ def multistage_gemm[
             c,
             a,
             b,
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=config.grid_dim(M, N),
+                block_dim=config.block_dim(),
+                shared_mem_bytes=config.shared_mem_usage(),
+            ),
             host_args=(epilogue_fn,),
-            grid_dim=config.grid_dim(M, N),
-            block_dim=config.block_dim(),
-            shared_mem_bytes=config.shared_mem_usage(),
         )
 
 
@@ -2713,10 +2740,12 @@ def multistage_gemm[
             c,
             a,
             b,
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=config.grid_dim(M, N),
+                block_dim=config.block_dim(),
+                shared_mem_bytes=config.shared_mem_usage(),
+            ),
             host_args=(compute_fn,),
-            grid_dim=config.grid_dim(M, N),
-            block_dim=config.block_dim(),
-            shared_mem_bytes=config.shared_mem_usage(),
         )
 
 
@@ -2930,8 +2959,10 @@ def _multistage_gemm_runtime_impl[
                 b,
                 tensor_work_space,
                 Int32(runtime_config.num_k_partitions),
-                grid_dim=runtime_config.grid_dim(M, N),
-                block_dim=runtime_config.block_dim(),
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=runtime_config.grid_dim(M, N),
+                    block_dim=runtime_config.block_dim(),
+                ),
             )
         else:
             ctx.enqueue_function[gemm_kernel_type](
@@ -2940,9 +2971,11 @@ def _multistage_gemm_runtime_impl[
                 b,
                 tensor_work_space,
                 Int32(runtime_config.num_k_partitions),
-                grid_dim=runtime_config.grid_dim(M, N),
-                block_dim=runtime_config.block_dim(),
-                shared_mem_bytes=runtime_config.shared_mem_usage(),
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=runtime_config.grid_dim(M, N),
+                    block_dim=runtime_config.block_dim(),
+                    shared_mem_bytes=runtime_config.shared_mem_usage(),
+                ),
             )
 
         _split_k_reduce_impl[
@@ -2985,10 +3018,12 @@ def _multistage_gemm_runtime_impl[
                 c,
                 a,
                 b,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=runtime_config.grid_dim(M, N),
+                    block_dim=runtime_config.block_dim(),
+                    shared_mem_bytes=runtime_config.shared_mem_usage(),
+                ),
                 host_args=(epilogue_fn,),
-                grid_dim=runtime_config.grid_dim(M, N),
-                block_dim=runtime_config.block_dim(),
-                shared_mem_bytes=runtime_config.shared_mem_usage(),
             )
         elif has_compute_fn:
             comptime gemm_kernel_type = multistage_gemm_kernel_compute_fn[
@@ -3008,10 +3043,12 @@ def _multistage_gemm_runtime_impl[
                 c,
                 a,
                 b,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=runtime_config.grid_dim(M, N),
+                    block_dim=runtime_config.block_dim(),
+                    shared_mem_bytes=runtime_config.shared_mem_usage(),
+                ),
                 host_args=(compute_fn,),
-                grid_dim=runtime_config.grid_dim(M, N),
-                block_dim=runtime_config.block_dim(),
-                shared_mem_bytes=runtime_config.shared_mem_usage(),
             )
         else:
             comptime gemm_kernel_type = multistage_gemm_kernel[
@@ -3030,7 +3067,9 @@ def _multistage_gemm_runtime_impl[
                 c,
                 a,
                 b,
-                grid_dim=runtime_config.grid_dim(M, N),
-                block_dim=runtime_config.block_dim(),
-                shared_mem_bytes=runtime_config.shared_mem_usage(),
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=runtime_config.grid_dim(M, N),
+                    block_dim=runtime_config.block_dim(),
+                    shared_mem_bytes=runtime_config.shared_mem_usage(),
+                ),
             )

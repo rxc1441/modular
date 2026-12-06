@@ -13,7 +13,7 @@
 from std.builtin.device_passable import DevicePassable
 from std.collections import Array, Optional
 from std.collections.string import StaticString
-from std.math import ceildiv, iota
+from std.math import ceildiv
 from std.ffi import external_call
 from max.gpu import global_idx
 from std.sys import align_of
@@ -33,26 +33,12 @@ from max.gpu.host import (
 )
 from max.gpu.host import DeviceGraphBuilder
 from extensibility import (
-    InputTensor,
-    InputVariadicTensors,
-    OutputTensor,
     foreach,
     simd_load_from_managed_tensor_slice,
     simd_store_into_managed_tensor_slice,
 )
 from extensibility import (
-    _FusedInputTensor as FusedInputTensor,
-)
-from extensibility import (
-    _FusedOutputTensor as FusedOutputTensor,
-)
-from extensibility import (
     _TileProjection as TileProjection,
-)
-from extensibility import (
-    StableAddrEngine,
-    StableInputTensor,
-    StableInputVariadicTensors,
 )
 from extensibility import (
     Fused,
@@ -68,10 +54,12 @@ from extensibility import (
     TensorTuple,
     TileTensorable,
     UnsafeFusedView,
+    Workspace,
     _LegacyComputable,
     _LegacyComputeOutput,
     get_kernel_simd_width,
     unsafe_fused_view,
+    workspace_to_tile_tensor,
 )
 
 from std.utils import IndexList, StaticTuple
@@ -86,137 +74,27 @@ def export() abi("Mojo"):
 
 
 # ===-----------------------------------------------------------------------===#
-# Opaque Reg Types
+# Unsupported Argument Types
 # ===-----------------------------------------------------------------------===#
 
 
-struct MyCustomScalarRegTrivialSI32(TrivialRegisterPassable):
+@fieldwise_init
+struct UnsupportedStruct(TrivialRegisterPassable):
     var val: Int32
 
-    @implicit
-    def __init__(out self, val: Int32):
-        print("MyCustomScalarRegTrivialSI32.__init__", val)
-        self.val = val
 
-
-@extensibility.register("tensor_to_custom_scalar_si32_reg_trivial")
-struct OpaqueToCustomScalarSI32RegTrivial:
+@extensibility.register("kernel_with_struct_argument")
+struct KernelWithStructArgument:
     @staticmethod
-    def execute(
-        x: Some[Input & TileTensorable],
-    ) -> MyCustomScalarRegTrivialSI32:
-        return MyCustomScalarRegTrivialSI32(
-            x.to_tile_tensor[.int32]().as_imm().load[width=1](Coord(0))
-        )
+    def execute(outp: Some[Output & Tensor], x: UnsupportedStruct):
+        pass
 
 
-struct MyCustomScalarRegSI32(ImplicitlyCopyable, RegisterPassable):
-    var val: Int32
-
-    @implicit
-    def __init__(out self, val: Int32):
-        print("MyCustomScalarRegSI32.__init__", val)
-        self.val = val
-
-    def __deinit__(deinit self):
-        print("MyCustomScalarRegSI32.__deinit__", self.val)
-
-
-# It is intentional there are no methods which consume this.
-# It is here to support some level of type checking.
-struct MyCustomScalarRegF32(ImplicitlyCopyable, RegisterPassable):
-    var val: Float32
-
-    @implicit
-    def __init__(out self, val: Float32):
-        print("MyCustomScalarRegF32.__init__", val)
-        self.val = val
-
-    def __deinit__(deinit self):
-        print("MyCustomScalarRegF32.__deinit__", self.val)
-
-
-@extensibility.register("tensor_to_custom_scalar_si32_reg")
-struct OpaqueToCustomScalarSI32Reg:
+@extensibility.register("kernel_returning_struct")
+struct KernelReturningStruct:
     @staticmethod
-    def execute(x: Some[Input & TileTensorable]) -> MyCustomScalarRegSI32:
-        return MyCustomScalarRegSI32(
-            x.to_tile_tensor[.int32]().as_imm().load[width=1](Coord(0))
-        )
-
-
-# Adds two custom scalar types (one of which is register passable) and writes
-# to a tensor
-@extensibility.register("opaque_add_to_tensor_si32_reg")
-struct OpaqueAddToTensorSI32Reg:
-    @staticmethod
-    def execute(
-        outp: Some[Output & TileTensorable],
-        x: MyCustomScalarRegSI32,
-        y: MyCustomScalarRegSI32,
-    ):
-        outp.to_tile_tensor[.int32]().store(Coord(0), x.val + y.val)
-
-
-@extensibility.register("opaque_add_to_tensor_f32_reg")
-struct OpaqueAddToTensorF32:
-    @staticmethod
-    def execute(
-        outp: Some[Output & TileTensorable],
-        x: MyCustomScalarRegF32,
-        y: MyCustomScalarRegF32,
-    ):
-        outp.to_tile_tensor[.float32]().store(Coord(0), x.val + y.val)
-
-
-# ===-----------------------------------------------------------------------===#
-# Opaque Mem. Types
-# ===-----------------------------------------------------------------------===#
-
-
-struct MyCustomScalarSI32(ImplicitlyCopyable):
-    var val: Int32
-
-    @implicit
-    def __init__(out self, val: Int32):
-        print("MyCustomScalarSI32.__init__", val)
-        self.val = val
-
-    def __deinit__(deinit self):
-        print("MyCustomScalarSI32.__deinit__", self.val)
-
-
-@extensibility.register("tensor_to_custom_scalar_si32")
-struct OpaqueToCustomScalarSI32:
-    @staticmethod
-    def execute(x: Some[Input & TileTensorable]) -> MyCustomScalarSI32:
-        return MyCustomScalarSI32(
-            x.to_tile_tensor[.int32]().as_imm().load[width=1](Coord(0))
-        )
-
-
-# Adds two custom scalar types (one of which is register passable) and writes
-# to a tensor
-@extensibility.register("opaque_add_to_tensor_si32")
-struct OpaqueAddToTensorSI32:
-    @staticmethod
-    def execute(
-        outp: Some[Output & TileTensorable],
-        x: MyCustomScalarSI32,
-        y: MyCustomScalarSI32,
-    ):
-        outp.to_tile_tensor[.int32]().store(Coord(0), x.val + y.val)
-
-
-@extensibility.register("opaque_add_to_tensor_si32_raises")
-struct OpaqueAddToTensorSI32Raises:
-    @staticmethod
-    def execute(
-        outp: Some[Output & TileTensorable],
-        x: MyCustomScalarSI32,
-        y: MyCustomScalarSI32,
-    ) raises:
-        outp.to_tile_tensor[.int32]().store(Coord(0), x.val + y.val)
+    def execute(outp: Some[Output & Tensor]) -> UnsupportedStruct:
+        return UnsupportedStruct(0)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -247,10 +125,8 @@ struct Foo:
 
 
 @extensibility.register_shape_function("imposter_add")
-def imposter_add_shape(
-    x: Some[Tensor], y: Some[Tensor]
-) -> IndexList[type_of(x).rank]:
-    return rebind[IndexList[type_of(x).rank]](coord_to_index_list(x.shape()))
+def imposter_add_shape(x: Some[Tensor], y: Some[Tensor]) -> type_of(x.shape()):
+    return x.shape()
 
 
 # Same as `imposter_add`, but its shape function raises, so the generated shape
@@ -280,10 +156,10 @@ struct FooRaisingShape:
 @extensibility.register_shape_function("imposter_add_raising_shape")
 def imposter_add_raising_shape_shape(
     x: Some[Tensor], y: Some[Tensor]
-) raises -> IndexList[type_of(x).rank]:
+) raises -> type_of(x.shape()):
     if type_of(x).rank == 0:
         raise "imposter_add_raising_shape: rank-0 is not supported"
-    return rebind[IndexList[type_of(x).rank]](coord_to_index_list(x.shape()))
+    return x.shape()
 
 
 # Device entry for the GPU negate path: one thread per flat element, negating
@@ -294,7 +170,7 @@ def _gpu_negate_kernel[
     dtype: DType, LayoutType: TensorLayout
 ](
     output: TileTensor[dtype, LayoutType, MutAnyOrigin],
-    input: TileTensor[dtype, LayoutType, ImmutAnyOrigin],
+    input: TileTensor[dtype, LayoutType, ImmAnyOrigin],
     num_elements_dev: Int32,
 ):
     var num_elements = Int(num_elements_dev)
@@ -354,65 +230,6 @@ struct TraitNegate:
                 grid_dim=(ceildiv(n, block_size),),
                 block_dim=(block_size,),
             )
-
-
-# Device entry for the stable negate path: `input` is a slot-backed tile
-# (`StableAddrEngine`), so every load reads the data pointer out of the slot on
-# the device before indexing.
-def _gpu_stable_negate_kernel[
-    dtype: DType, LayoutType: TensorLayout, in_origin: Origin
-](
-    output: TileTensor[dtype, LayoutType, MutAnyOrigin],
-    input: TileTensor[
-        dtype,
-        LayoutType,
-        in_origin,
-        Engine=StableAddrEngine[element_width=1],
-    ],
-    num_elements_dev: Int32,
-):
-    var num_elements = Int(num_elements_dev)
-    var linear_idx = global_idx.x
-    if linear_idx >= num_elements:
-        return
-    var output_flat = output.reshape(row_major(num_elements))
-    var input_flat = input.reshape(row_major(num_elements))
-    output_flat[Int(linear_idx)] = -input_flat[Int(linear_idx)]
-
-
-# Trait-lane `Stable` kernel: `x` arrives as an emitted `_MoggStableTensorArg`
-# whose `Engine` is `StableAddrEngine`, so its projection keeps reading through
-# the stable address slot. GPU only: the slot is device memory.
-@extensibility.register("trait_stable_negate")
-struct TraitStableNegate:
-    @staticmethod
-    def execute(
-        z: Some[Output & TileTensorable],
-        x: Some[Input & Tensor & Stable],
-        ctx: DeviceContext,
-    ) raises:
-        comptime assert (
-            not ctx.target.is_cpu()
-        ), "trait_stable_negate: a stable address slot is device memory"
-        comptime assert conforms_to(type_of(z), DevicePassable)
-        comptime assert conforms_to(type_of(x), TileTensorable)
-        var xt = x.to_tile_tensor()
-        # The stable arg must project through the slot engine; a pointer-backed
-        # default here would read the slot address as data.
-        comptime assert type_of(xt).Engine == StableAddrEngine[element_width=1]
-        comptime block_size = 64
-        var n = Int(x.shape().product())
-        ctx.enqueue_function[
-            _gpu_stable_negate_kernel[
-                type_of(z).dtype, type_of(z).LayoutType, type_of(xt).origin
-            ]
-        ](
-            z,
-            xt,
-            Int32(n),
-            grid_dim=(ceildiv(n, block_size),),
-            block_dim=(block_size,),
-        )
 
 
 # Top-level TileTensor projection variant of `trait_negate`: both CPU and GPU
@@ -586,7 +403,7 @@ def _fused_load_negate[
             )
 
         comptime block_size = 64
-        ctx.enqueue_function(
+        ctx.enqueue_closure(
             device_body,
             grid_dim=(ceildiv(n, block_size),),
             block_dim=(block_size,),
@@ -597,8 +414,7 @@ def _fused_load_negate[
 # real) pattern from the parameter-closure route: the closure is built on the
 # host as a first-class value, threaded down through a helper, and either
 # called directly on CPU or re-captured into the device-kernel body on GPU.
-# It proves the projection works for kernels that layer this way (e.g. the
-# CPU path of `RMSNormFusedResidualAdd`).
+# It proves the projection works for kernels that layer this way.
 @extensibility.register("trait_fused_load_host_unified_closure")
 struct TraitFusedLoadHostUnifiedClosure:
     @staticmethod
@@ -800,7 +616,7 @@ def _gpu_tensor_tuple_add_kernel[
     BiasLayoutType: TensorLayout,
 ](
     outputs: TensorTuple[*Outs].device_type,
-    bias: TileTensor[bias_dtype, BiasLayoutType, ImmutAnyOrigin],
+    bias: TileTensor[bias_dtype, BiasLayoutType, ImmAnyOrigin],
     inputs: TensorTuple[*Ins].device_type,
     offsets: StaticTuple[Int32, len(Ins) + 1],
     n_dev: Int32,
@@ -982,8 +798,8 @@ def _gpu_array_tuple_add_kernel[
     size: Int,
 ](
     outputs: Array[TileTensor[out_dtype, OutputLayoutType, MutAnyOrigin], size],
-    bias: TileTensor[bias_dtype, BiasLayoutType, ImmutAnyOrigin],
-    inputs: Array[TileTensor[in_dtype, InputLayoutType, ImmutAnyOrigin], size],
+    bias: TileTensor[bias_dtype, BiasLayoutType, ImmAnyOrigin],
+    inputs: Array[TileTensor[in_dtype, InputLayoutType, ImmAnyOrigin], size],
     n_dev: Int32,
 ):
     var i = Int(global_idx.x)
@@ -1027,14 +843,14 @@ struct TraitTensorTupleAddArray:
             comptime out_dtype = Outs[0].dtype
             comptime in_dtype = Ins[0].dtype
             comptime DynamicLayout1D = Layout[
-                shape_types=DynamicCoord[.int64, 1].element_types,
-                stride_types=DynamicCoord[.int64, 1].element_types,
+                shape_types=DynamicCoord[.int64, 1].Ts,
+                stride_types=DynamicCoord[.int64, 1].Ts,
             ]
             comptime OutputTile = TileTensor[
                 out_dtype, DynamicLayout1D, MutAnyOrigin
             ]
             comptime InputTile = TileTensor[
-                in_dtype, DynamicLayout1D, ImmutAnyOrigin
+                in_dtype, DynamicLayout1D, ImmAnyOrigin
             ]
 
             def output_tile[k: Int]() {imm outputs} -> OutputTile:
@@ -1119,7 +935,7 @@ def _gpu_fused_tuple_concat_kernel[
 struct TraitTensorTupleFusedConcat:
     @staticmethod
     def execute[
-        Ins: TypeList[Trait=Input & Fused & LoadAccess, ...],
+        Ins: TypeList[Trait=Input & Fused & LoadAccess & Tensor, ...],
         //,
     ](
         z: Some[Output & TileTensorable],
@@ -1182,7 +998,7 @@ def _gpu_fused_tuple_split_kernel[
     *Outs: StoreAccess,
 ](
     outputs: TensorTuple[*Outs].device_type,
-    input: TileTensor[dtype, LayoutType, ImmutAnyOrigin],
+    input: TileTensor[dtype, LayoutType, ImmAnyOrigin],
     offsets: StaticTuple[Int32, len(Outs) + 1],
     n_dev: Int32,
 ):
@@ -1207,7 +1023,7 @@ def _gpu_fused_tuple_split_kernel[
 struct TraitTensorTupleFusedStoreSplit:
     @staticmethod
     def execute[
-        Outs: TypeList[Trait=Output & Fused & StoreAccess, ...],
+        Outs: TypeList[Trait=Output & Fused & StoreAccess & Tensor, ...],
         //,
     ](
         outputs: TensorTuple[*Outs],
@@ -1263,7 +1079,7 @@ def _gpu_fused_store_double_kernel[
     LayoutType: TensorLayout,
 ](
     output: ZHost.device_type,
-    input: TileTensor[dtype, LayoutType, ImmutAnyOrigin],
+    input: TileTensor[dtype, LayoutType, ImmAnyOrigin],
     n_dev: Int32,
 ):
     comptime assert conforms_to(
@@ -1281,7 +1097,7 @@ def _gpu_fused_store_double_kernel[
 struct TraitFusedStoreDouble:
     @staticmethod
     def execute(
-        z: Some[Output & Fused & StoreAccess],
+        z: Some[Output & Fused & StoreAccess & Tensor],
         x: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
@@ -1321,7 +1137,7 @@ def _gpu_fused_store_parameter_closure_kernel[
     ) thin -> None,
 ](
     output: ZHost.device_type,
-    input: TileTensor[dtype, LayoutType, ImmutAnyOrigin],
+    input: TileTensor[dtype, LayoutType, ImmAnyOrigin],
     n_dev: Int32,
 ):
     comptime assert conforms_to(
@@ -1371,7 +1187,7 @@ def _launch_fused_store_parameter_closure[
 struct TraitFusedStoreParameterClosure:
     @staticmethod
     def execute(
-        z: Some[Output & Fused & StoreAccess],
+        z: Some[Output & Fused & StoreAccess & Tensor],
         x: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
@@ -1418,7 +1234,7 @@ def _gpu_fused_store_unified_closure_kernel[
     LayoutType: TensorLayout,
 ](
     output: ZHost.device_type,
-    input: TileTensor[dtype, LayoutType, ImmutAnyOrigin],
+    input: TileTensor[dtype, LayoutType, ImmAnyOrigin],
     n_dev: Int32,
 ):
     comptime assert conforms_to(
@@ -1442,7 +1258,7 @@ def _gpu_fused_store_unified_closure_kernel[
 struct TraitFusedStoreUnifiedClosure:
     @staticmethod
     def execute(
-        z: Some[Output & Fused & StoreAccess],
+        z: Some[Output & Fused & StoreAccess & Tensor],
         x: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
@@ -1495,26 +1311,26 @@ struct TraitFusedStoreHostNegative:
         z.store[1]((0,), SIMD[type_of(z).dtype, 1](0))
 
 
-# Output-transform (compute-output) fusion: the kernel computes `x[i] + 1`.
-# In the compute form it applies the fused transform via `z.compute`, then
-# performs the final dense store itself (a compute-form operand transforms a
+# Legacy compute-output fusion: the kernel computes `x[i] + 1`.
+# In the compute form it applies the fused compute via `z.compute`, then
+# performs the final dense store itself (a compute-form operand maps a
 # computed value and leaves the parent responsible for the store).
 # `_LegacyComputable` is the sole access form; `TileTensorable` adds only the
 # dense projection used for that final store. In the store form (the graph
 # compiler downgraded a cast, reshape, or multi-store epilogue) it calls
 # `z.store`, which runs the whole epilogue. `x` is a plain dense input.
-# Device entry for the fused-transform path: one thread per element computes
-# `x[i] + 1`, applies the fused transform via `z.compute`, and stores through
-# the output-buffer projection `z.to_tile_tensor()`. `z` is the device-projected
-# transform wrapper, `ZHost.device_type`. The body assert requires ONLY
-# `_LegacyComputable & TileTensorable`.
-def _gpu_fused_transform_bias_kernel[
+# Device entry for the fused legacy compute path: one thread per element
+# computes `x[i] + 1`, applies the fused compute via `z.compute`, and stores
+# through the output-buffer projection `z.to_tile_tensor()`. `z` is the
+# device-projected compute wrapper, `ZHost.device_type`. The body assert
+# requires ONLY `_LegacyComputable & TileTensorable`.
+def _gpu_fused_legacy_compute_bias_kernel[
     ZHost: DevicePassable,
     dtype: DType,
     LayoutType: TensorLayout,
 ](
     z: ZHost.device_type,
-    x: TileTensor[dtype, LayoutType, ImmutAnyOrigin],
+    x: TileTensor[dtype, LayoutType, ImmAnyOrigin],
     n_dev: Int32,
 ):
     comptime assert conforms_to(
@@ -1536,13 +1352,13 @@ def _gpu_fused_transform_bias_kernel[
 # Device entry for the store form of a `_LegacyComputeOutput` slot: one thread
 # per element computes `x[i] + 1` and stores it through `z.store`, which runs
 # the whole downgraded epilogue.
-def _gpu_fused_transform_bias_store_form_kernel[
+def _gpu_fused_legacy_compute_bias_store_form_kernel[
     ZHost: DevicePassable,
     dtype: DType,
     LayoutType: TensorLayout,
 ](
     z: ZHost.device_type,
-    x: TileTensor[dtype, LayoutType, ImmutAnyOrigin],
+    x: TileTensor[dtype, LayoutType, ImmAnyOrigin],
     n_dev: Int32,
 ):
     comptime assert conforms_to(
@@ -1556,15 +1372,15 @@ def _gpu_fused_transform_bias_store_form_kernel[
     z.store[1](Coord(i), raw)
 
 
-@extensibility.register("trait_fused_transform_bias")
-struct TraitFusedTransformBias:
+@extensibility.register("trait_fused_legacy_compute_bias")
+struct TraitFusedLegacyComputeBias:
     @staticmethod
     def execute(
         # The output declares only `Output & Fused & _LegacyComputeOutput`.
         # The body branches on the form the graph compiler delivered:
         # `_LegacyComputable & TileTensorable` (the transform plus the output
         # projection for the parent store) or `Storable`.
-        z: Some[Output & Fused & _LegacyComputeOutput],
+        z: Some[Output & Fused & _LegacyComputeOutput & Tensor],
         x: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
@@ -1592,7 +1408,7 @@ struct TraitFusedTransformBias:
             comptime block_size = 64
             comptime if conforms_to(type_of(z), _LegacyComputable):
                 ctx.enqueue_function[
-                    _gpu_fused_transform_bias_kernel[
+                    _gpu_fused_legacy_compute_bias_kernel[
                         type_of(z), type_of(z).dtype, type_of(x).LayoutType
                     ]
                 ](
@@ -1604,7 +1420,7 @@ struct TraitFusedTransformBias:
                 )
             else:
                 ctx.enqueue_function[
-                    _gpu_fused_transform_bias_store_form_kernel[
+                    _gpu_fused_legacy_compute_bias_store_form_kernel[
                         type_of(z), type_of(z).dtype, type_of(x).LayoutType
                     ]
                 ](
@@ -1616,21 +1432,21 @@ struct TraitFusedTransformBias:
                 )
 
 
-# UNIFIED-closure fused-transform variant: the device kernel binds the PROJECTED
-# transform proxy (`ZHost.device_type`, access-enabled), asserts that it is
-# `_LegacyComputable & TileTensorable`, and applies the transform + final store
+# UNIFIED-closure fused legacy compute variant: the device kernel binds the
+# PROJECTED compute proxy (`ZHost.device_type`, access-enabled), asserts that it
+# is `_LegacyComputable & TileTensorable`, and applies the compute + final store
 # through a unified closure that captures that projected value. Same context
 # gate as store/load: the closure captures `device_type`, so the
 # `compute`/`to_tile_tensor` bodies' `comptime assert _access_enabled` passes; a
-# host-side transform is a compile error (see
-# `trait_fused_transform_host_negative`).
-def _gpu_fused_transform_bias_unified_closure_kernel[
+# host-side compute is a compile error (see
+# `trait_fused_legacy_compute_host_negative`).
+def _gpu_fused_legacy_compute_bias_unified_closure_kernel[
     ZHost: DevicePassable,
     dtype: DType,
     LayoutType: TensorLayout,
 ](
     z: ZHost.device_type,
-    x: TileTensor[dtype, LayoutType, ImmutAnyOrigin],
+    x: TileTensor[dtype, LayoutType, ImmAnyOrigin],
     n_dev: Int32,
 ):
     comptime assert conforms_to(
@@ -1652,11 +1468,11 @@ def _gpu_fused_transform_bias_unified_closure_kernel[
     transform_and_store(coord, raw)
 
 
-@extensibility.register("trait_fused_transform_bias_unified_closure")
-struct TraitFusedTransformBiasUnifiedClosure:
+@extensibility.register("trait_fused_legacy_compute_bias_unified_closure")
+struct TraitFusedLegacyComputeBiasUnifiedClosure:
     @staticmethod
     def execute(
-        z: Some[Output & Fused & _LegacyComputeOutput],
+        z: Some[Output & Fused & _LegacyComputeOutput & Tensor],
         x: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
@@ -1684,7 +1500,7 @@ struct TraitFusedTransformBiasUnifiedClosure:
             comptime block_size = 64
             comptime if conforms_to(type_of(z), _LegacyComputable):
                 ctx.enqueue_function[
-                    _gpu_fused_transform_bias_unified_closure_kernel[
+                    _gpu_fused_legacy_compute_bias_unified_closure_kernel[
                         type_of(z), type_of(z).dtype, type_of(x).LayoutType
                     ]
                 ](
@@ -1696,7 +1512,7 @@ struct TraitFusedTransformBiasUnifiedClosure:
                 )
             else:
                 ctx.enqueue_function[
-                    _gpu_fused_transform_bias_store_form_kernel[
+                    _gpu_fused_legacy_compute_bias_store_form_kernel[
                         type_of(z), type_of(z).dtype, type_of(x).LayoutType
                     ]
                 ](
@@ -1711,7 +1527,7 @@ struct TraitFusedTransformBiasUnifiedClosure:
 # A fused-output `TensorTuple` declared before a `_LegacyComputeOutput` slot,
 # so each argument's position differs from its result position. Copies `x`
 # into every tuple element through its fused store, and computes `z` as in
-# `trait_fused_transform_bias`.
+# `trait_fused_legacy_compute_bias`.
 @extensibility.register("trait_tuple_then_compute_output")
 struct TraitTupleThenComputeOutput:
     @staticmethod
@@ -1720,7 +1536,7 @@ struct TraitTupleThenComputeOutput:
         //,
     ](
         outputs: TensorTuple[*Outs],
-        z: Some[Output & Fused & _LegacyComputeOutput],
+        z: Some[Output & Fused & _LegacyComputeOutput & Tensor],
         x: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
@@ -1753,13 +1569,13 @@ struct TraitTupleThenComputeOutput:
             raise Error("trait_tuple_then_compute_output is CPU-only")
 
 
-# NEGATIVE control: transforms DIRECTLY on the fused-transform proxy at the host
-# entry. On a GPU device the emitted proxy is the device-passable HOST proxy
-# (`_access_enabled=False`), so the compute body's `comptime assert
+# NEGATIVE control: computes DIRECTLY on the fused legacy compute proxy at the
+# host entry. On a GPU device the emitted proxy is the device-passable HOST
+# proxy (`_access_enabled=False`), so the compute body's `comptime assert
 # _access_enabled` fails at instantiation -- must NOT compile. Exercised
-# (expecting failure) by `mogg-kernel-api-e2e-trait-fused-transform-host-negative.mlir`.
-@extensibility.register("trait_fused_transform_host_negative")
-struct TraitFusedTransformHostNegative:
+# (expecting failure) by `mogg-kernel-api-e2e-trait-fused-legacy-compute-host-negative.mlir`.
+@extensibility.register("trait_fused_legacy_compute_host_negative")
+struct TraitFusedLegacyComputeHostNegative:
     @staticmethod
     def execute(
         z: Some[Output & Fused & _LegacyComputeOutput],
@@ -1806,8 +1622,8 @@ struct FooWithStructParam[flip: Bool]:
 @extensibility.register_shape_function("imposter_add_struct_param")
 def imposter_add_struct_param_shape(
     x: Some[Tensor],
-) -> IndexList[type_of(x).rank]:
-    return rebind[IndexList[type_of(x).rank]](coord_to_index_list(x.shape()))
+) -> type_of(x.shape()):
+    return x.shape()
 
 
 def _matmul(
@@ -1873,10 +1689,10 @@ struct ImposterMatmul:
 def imposter_matmul_shape(
     a: Some[Tensor],
     b: Some[Tensor],
-) -> IndexList[2]:
-    var shape = coord_to_index_list(a.shape())
-    shape[1] = coord_to_index_list(b.shape())[1]
-    return rebind[IndexList[2]](shape)
+) -> DynamicCoord[.int, 2]:
+    var shape = rebind[DynamicCoord[.int, 2]](a.shape().make_dynamic[.int]())
+    shape[1] = Int(b.shape()[1])
+    return shape
 
 
 @extensibility.register("print_tensor_spec")
@@ -1909,8 +1725,8 @@ struct PrintTensorSpecOp:
 
 
 @extensibility.register_shape_function("print_tensor_spec")
-def print_tensor_spec_shape(x: Some[Tensor]) -> IndexList[type_of(x).rank]:
-    return rebind[IndexList[type_of(x).rank]](coord_to_index_list(x.shape()))
+def print_tensor_spec_shape(x: Some[Tensor]) -> type_of(x.shape()):
+    return x.shape()
 
 
 @extensibility.register("print_tensor")
@@ -2099,7 +1915,7 @@ struct AddFuseInputs:
 struct AddComputeFusion:
     @staticmethod
     def execute(
-        z: Some[Output & Fused & _LegacyComputeOutput],
+        z: Some[Output & Fused & _LegacyComputeOutput & Tensor],
         x: Some[Input & Tensor],
         y: Some[Input & Tensor],
         ctx: DeviceContext,
@@ -2152,15 +1968,15 @@ struct AddComputeFusion:
 @extensibility.register_shape_function("imposter_add_compute_fusion")
 def imposter_add_compute_fusion_shape(
     x: Some[Tensor], y: Some[Tensor]
-) -> IndexList[type_of(x).rank]:
-    return rebind[IndexList[type_of(x).rank]](coord_to_index_list(x.shape()))
+) -> type_of(x.shape()):
+    return x.shape()
 
 
 @extensibility.register("imposter_add_fuse_output")
 struct AddFuseOutput:
     @staticmethod
     def execute(
-        z: Some[Output & Fused & StoreAccess],
+        z: Some[Output & Fused & StoreAccess & Tensor],
         x: Some[Input & Tensor],
         y: Some[Input & Tensor],
         ctx: DeviceContext,
@@ -2237,10 +2053,10 @@ struct MatmulClassFuseOut:
 def matmul_fuse_out_shape(
     a: Some[Tensor],
     b: Some[Tensor],
-) -> IndexList[2]:
-    var shape = coord_to_index_list(a.shape())
-    shape[1] = coord_to_index_list(b.shape())[1]
-    return rebind[IndexList[2]](shape)
+) -> DynamicCoord[.int, 2]:
+    var shape = rebind[DynamicCoord[.int, 2]](a.shape().make_dynamic[.int]())
+    shape[1] = Int(b.shape()[1])
+    return shape
 
 
 # Simple, expects variadics to have the same size, and simply copies the first
@@ -2373,8 +2189,8 @@ struct FusedVariadicInputs:
 struct ElementwisePrintShape:
     @staticmethod
     def execute(
-        z: Some[Output & Fused & StoreAccess],
-        x: Some[Input & Fused & LoadAccess],
+        z: Some[Output & Fused & StoreAccess & Tensor],
+        x: Some[Input & Fused & LoadAccess & Tensor],
         ctx: DeviceContext,
     ) raises:
         comptime assert conforms_to(
@@ -2393,8 +2209,8 @@ struct ElementwisePrintShape:
 
 
 @extensibility.register_shape_function("print_shape_fused")
-def print_shape_fused_shape(x: Some[Tensor]) -> IndexList[type_of(x).rank]:
-    return rebind[IndexList[type_of(x).rank]](coord_to_index_list(x.shape()))
+def print_shape_fused_shape(x: Some[Tensor]) -> type_of(x.shape()):
+    return x.shape()
 
 
 # Raises if input shape is 10
@@ -2423,12 +2239,12 @@ struct CustomOpThatRaises:
 @extensibility.register_shape_function("custom_op_that_raises")
 def custom_op_that_raises_shape(
     x: Some[Tensor],
-) raises -> IndexList[type_of(x).rank]:
+) raises -> type_of(x.shape()):
     print("Hello")
-    var out_shape = coord_to_index_list(x.shape())
-    if out_shape[0] == 20:
+    var out_shape = x.shape()
+    if Int(out_shape[0]) == 20:
         raise ("data.get_shape()[0] == 20")
-    return rebind[IndexList[type_of(x).rank]](out_shape)
+    return out_shape
 
 
 @extensibility.register("test.failing_constraint")
@@ -2586,39 +2402,6 @@ struct BasicTarget:
         print("hello from kernel on", ctx.target.device_kind_label())
 
 
-struct MyCustomScalarReg[dtype: DType](ImplicitlyCopyable, RegisterPassable):
-    var val: Scalar[Self.dtype]
-
-    @implicit
-    def __init__(out self, val: Scalar[Self.dtype]):
-        print("MyCustomScalarReg.__init__", val)
-        self.val = val
-
-    def __deinit__(deinit self):
-        print("MyCustomScalarReg.__deinit__", self.val)
-
-
-@extensibility.register("buff_to_my_custom_scalar_reg")
-struct BuffToMyCustomScalarReg:
-    @staticmethod
-    def execute(
-        x: Some[Input & TileTensorable],
-    ) -> MyCustomScalarReg[DType.int32]:
-        return MyCustomScalarReg(
-            x.to_tile_tensor[.int32]().as_imm().load[width=1](Coord(0))
-        )
-
-
-@extensibility.register("my_custom_scalar_reg_to_buff")
-struct CustomScalarRegToBuff:
-    @staticmethod
-    def execute(
-        input: Some[Output & TileTensorable],
-        x: MyCustomScalarReg[.int32],
-    ):
-        input.to_tile_tensor[.int32]().store(Coord(0), x.val)
-
-
 @extensibility.register("test_custom_op")
 struct TestCustomOp:
     @staticmethod
@@ -2630,11 +2413,9 @@ struct TestCustomOp:
 
 
 @extensibility.register_shape_function("test_custom_op")
-def test_custom_op_shape(input: Some[Tensor]) -> IndexList[type_of(input).rank]:
+def test_custom_op_shape(input: Some[Tensor]) -> type_of(input.shape()):
     print("Hello")
-    return rebind[IndexList[type_of(input).rank]](
-        coord_to_index_list(input.shape())
-    )
+    return input.shape()
 
 
 # A custom op whose shape function is trait-typed: a metadata-only, no-role
@@ -2665,8 +2446,8 @@ struct TraitMetadataShapeOp:
 @extensibility.register_shape_function("trait_metadata_shape_op")
 def trait_metadata_shape_op_shape[
     T: TileTensorable
-](input: T) -> IndexList[T.rank]:
-    return rebind[IndexList[T.rank]](coord_to_index_list(input.shape()))
+](input: T) -> type_of(input.shape()):
+    return input.shape()
 
 
 # A custom op whose shape function binds the bare `Tensor` metadata trait
@@ -2695,8 +2476,8 @@ struct TraitTensorShapeOp:
 
 
 @extensibility.register_shape_function("trait_tensor_shape_op")
-def trait_tensor_shape_op_shape[T: Tensor](input: T) -> IndexList[T.rank]:
-    return rebind[IndexList[T.rank]](coord_to_index_list(input.shape()))
+def trait_tensor_shape_op_shape[T: Tensor](input: T) -> type_of(input.shape()):
+    return input.shape()
 
 
 # A custom op whose shape function reads element values off a
@@ -2730,9 +2511,9 @@ struct TraitReshapeShapeOp:
 @extensibility.register_shape_function("trait_reshape_shape_op")
 def trait_reshape_shape_op_shape[
     D: Tensor, S: TileTensorable
-](data: D, sizes: S) -> IndexList[2]:
+](data: D, sizes: S) -> DynamicCoord[.int, 2]:
     var new_shape = sizes.to_tile_tensor()
-    var shape = IndexList[2]()
+    var shape = DynamicCoord[.int, 2]()
     shape[0] = Int(new_shape[0])
     shape[1] = Int(new_shape[1])
     return shape
@@ -2769,8 +2550,8 @@ struct TraitTensorTupleShapeOp:
 @extensibility.register_shape_function("trait_tensor_tuple_shape_op")
 def trait_tensor_tuple_shape_op_shape[
     Ts: TypeList[Trait=Tensor, ...], //
-](inputs: TensorTuple[*Ts]) -> IndexList[Ts[0].rank]:
-    return rebind[IndexList[Ts[0].rank]](coord_to_index_list(inputs[0].shape()))
+](inputs: TensorTuple[*Ts]) -> type_of(inputs[0].shape()):
+    return inputs[0].shape()
 
 
 @extensibility.register("single_device_context")
@@ -2845,8 +2626,8 @@ struct PrintVectorSize:
     def elementwise[
         dtype: DType,
         width: SIMDLength,
-    ](x: SIMD[dtype, width], idx: IndexList) -> SIMD[dtype, width]:
-        if idx[0] == 0:
+    ](x: SIMD[dtype, width], idx: Coord) -> SIMD[dtype, width]:
+        if Int(idx[0]) == 0:
             # Only print once
             # We can't directly print `width` as it's HW-dependent.
             # Instead compare it with the width of i8 / f32.
@@ -2859,18 +2640,6 @@ struct PrintVectorSize:
                 width == simd_width_of[DType.float32](),
             )
         return x
-
-
-@extensibility.register("tensor_opaque_tensor_kernel")
-struct TensorOpaqueTensorKernel:
-    @staticmethod
-    def execute(
-        output1: Some[Output & Tensor],
-        output2: Some[Output & Tensor],
-        opaque: MyCustomScalarSI32,
-        input: Some[Input & Tensor],
-    ) raises:
-        pass
 
 
 @extensibility.register("test_simd_input_size_1")
@@ -2923,10 +2692,8 @@ struct CustomOpWithCustomParameterShapeFunc:
 )
 def custom_op_with_custom_parameter_shape_func_shape[
     test_flag: Int
-](input_tensor: Some[Tensor]) -> IndexList[type_of(input_tensor).rank]:
-    return rebind[IndexList[type_of(input_tensor).rank]](
-        coord_to_index_list(input_tensor.shape())
-    )
+](input_tensor: Some[Tensor]) -> type_of(input_tensor.shape()):
+    return input_tensor.shape()
 
 
 @extensibility.register("custom_op_with_mixed_bound_shape_func")
@@ -2947,93 +2714,16 @@ def custom_op_with_mixed_bound_shape_func_shape(
     metadata_only: Some[Tensor],
     value_read: Some[TileTensorable],
     num_rows: Int32,
-) -> IndexList[2]:
+) -> DynamicCoord[.int, 2]:
     _ = value_read.to_tile_tensor()
-    var cols = coord_to_index_list(metadata_only.shape())
-    return IndexList[2](Int(num_rows), cols[1])
-
-
-comptime _WrapperLayout = Layout[
-    shape_types=Coord[Int64, Int64].element_types,
-    stride_types=Coord[Int64, Int64].element_types,
-]
-
-
-@fieldwise_init
-struct TensorWrapper(RegisterPassable):
-    var buffer: TileTensor[
-        .float32, origin=MutUntrackedOrigin, LayoutType=_WrapperLayout
-    ]
-
-
-@extensibility.register("to_tensor_wrapper")
-struct ToTensorWrapper:
-    @inline(.always)
-    @staticmethod
-    def execute(tensor: Some[Input & TileTensorable]) -> TensorWrapper:
-        var tile = tensor.to_tile_tensor[.float32]()
-        var shape_coord = Coord[Int64, Int64]()
-        var stride_coord = Coord[Int64, Int64]()
-        shape_coord[0] = Int64(tile.dim[0]())
-        shape_coord[1] = Int64(tile.dim[1]())
-        stride_coord[0] = Int64(tile.layout.stride[0]().value())
-        stride_coord[1] = Int64(tile.layout.stride[1]().value())
-        return TensorWrapper(
-            TileTensor(
-                tile.unsafe_ptr()
-                .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
-                _WrapperLayout(shape_coord, stride_coord),
-            )
-        )
-
-
-@extensibility.register("print_tensor_wrapper")
-struct TensorWrapperPrinter:
-    @inline(.always)
-    @staticmethod
-    def execute(
-        tw: TensorWrapper,
-    ):
-        print(tw.buffer)
-
-
-@extensibility.register("fused_write_to_tensor_wrapper")
-struct MutableStore:
-    @staticmethod
-    def execute[
-        _trace_name: StaticString,
-    ](
-        tw: TensorWrapper,
-        tensor: Some[Input & Fused & LoadAccess],
-        ctx: DeviceContext,
-    ) raises:
-        comptime assert conforms_to(
-            type_of(tensor), Loadable & TrivialRegisterPassable
-        )
-        var buffer = tw.buffer
-
-        @inline(.always)
-        def out_func[
-            width: Int, alignment: Int = 1
-        ](index: Coord) {var tensor, var buffer}:
-            var val = rebind[SIMD[.float32, width]](tensor.load[width](index))
-            var idx = coord_to_index_list(index)
-            idx[0] += 1
-            idx[1] += 1
-            buffer.store[width=width](Coord(idx), val)
-
-        elementwise[
-            simd_width=get_kernel_simd_width[.float32, ctx.target](),
-            _trace_description=_trace_name,
-        ](out_func, tensor.shape(), ctx)
+    return DynamicCoord[.int, 2](Int(num_rows), Int(metadata_only.shape()[1]))
 
 
 @extensibility.register("my_square_compute_out_fusion")
 struct MySquareComputeOutFusion:
     @staticmethod
     def execute(
-        outp: Some[Output & Fused & _LegacyComputeOutput],
+        outp: Some[Output & Fused & _LegacyComputeOutput & Tensor],
         input: Some[Input & TileTensorable],
     ):
         comptime dtype = type_of(outp).dtype
@@ -3092,37 +2782,6 @@ struct InplaceNoOutFunc:
         ](func, output.shape(), ctx)
 
 
-@fieldwise_init
-struct SIMDPair[S0: Int, S1: Int](RegisterPassable):
-    var x: SIMD[.int32, Self.S0]
-    var y: SIMD[.int32, Self.S1]
-
-
-@extensibility.register("make_simd_pair")
-struct MakeSimdPair:
-    @staticmethod
-    def execute[P0: Int, P1: Int]() -> SIMDPair[P0, P1]:
-        return SIMDPair[P0, P1](iota[.int32, P0](), iota[.int32, P1](Int32(P0)))
-
-
-@extensibility.register("kernel_with_parameterized_opaque")
-struct ParameterizedOpaqueType:
-    @staticmethod
-    def execute[
-        P0: Int
-    ](output: Some[Output & TileTensorable], x: SIMDPair[P0, _],):
-        var out = output.to_tile_tensor[.int32]()
-        out.store[width=P0](Coord(0), x.x)
-        out.store[width=x.S1](Coord(P0), x.y)
-
-
-@extensibility.register_shape_function("kernel_with_parameterized_opaque")
-def kernel_with_parameterized_opaque_shape[
-    P0: Int
-](x: SIMDPair[P0, _]) -> IndexList[1]:
-    return IndexList[1](x.S0 + x.S1)
-
-
 @extensibility.register("kernel_with_default_parameter")
 struct KernelWithDefaultParameter:
     @staticmethod
@@ -3164,26 +2823,6 @@ struct TraitKernelWithStructParamDefault[negate: Bool]:
             zf.store((i,), v)
 
 
-@extensibility.register("unique-parameters")
-struct UniqueParameters:
-    @inline(.always)
-    @staticmethod
-    def execute[
-        num_heads: Int,
-        head_dim: Int,
-        page_size: Int,
-    ](
-        blocks: Some[Input & Tensor],
-        cache_lengths: Some[Input & Tensor],
-        lookup_table: Some[Input & Tensor],
-        max_lengths: Some[Input & Tensor],
-    ) -> MyCustomScalarRegTrivialSI32:
-        comptime if page_size:
-            return MyCustomScalarRegTrivialSI32(0)
-        else:
-            return MyCustomScalarRegTrivialSI32(1)
-
-
 @extensibility.register("shape_func_with_mutable")
 struct ShapeFuncWithMutable:
     @staticmethod
@@ -3199,9 +2838,9 @@ struct ShapeFuncWithMutable:
 @extensibility.register_shape_function("shape_func_with_mutable")
 def shape_func_with_mutable_shape(
     x: Some[Tensor],
-) -> IndexList[2]:
+) -> type_of(x.shape()):
     comptime assert type_of(x).rank == 2, "x must be rank 2"
-    return rebind[IndexList[2]](coord_to_index_list(x.shape()))
+    return x.shape()
 
 
 @extensibility.register("elemwise_add_with_param")
@@ -3221,13 +2860,10 @@ struct ElemwiseAddWithIndex:
     def elementwise[
         dtype: DType,
         width: SIMDLength,
-        rank: Int,
-    ](input: SIMD[dtype, width], indices: IndexList[rank]) -> SIMD[
-        dtype, width
-    ]:
+    ](input: SIMD[dtype, width], indices: Coord) -> SIMD[dtype, width]:
         var bias = SIMD[dtype, width]()
         comptime for i in range(width):
-            bias[i] = Scalar[dtype](indices[0] + i)
+            bias[i] = Scalar[dtype](Int(indices[0]) + i)
         return input + bias
 
 
@@ -3249,100 +2885,94 @@ struct ExecuteOnly:
 @extensibility.register("imposter_build_graph_capable")
 struct BuildGraphCapable:
     @staticmethod
-    def execute[
-        dtype: DType, rank: Int
-    ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
-        x: InputTensor[dtype=dtype, rank=rank, ...],
+    def execute(
+        output: Some[Output & Tensor],
+        x: Some[Input & Tensor],
         ctx: DeviceContext,
     ):
         pass
 
     @staticmethod
-    def build_graph[
-        dtype: DType, rank: Int
-    ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
-        x: InputTensor[dtype=dtype, rank=rank, ...],
+    def build_graph(
+        output: Some[Output & Tensor],
+        x: Some[Input & Tensor],
         builder: DeviceGraphBuilder,
     ):
         pass
 
 
 # Fused-output sibling of `imposter_build_graph_capable`: both entry points
-# declare the output `FusedOutputTensor` and take `has_epilogue_fusion`, so an
-# epilogue MAP fuses into the kernel records through `build_graph` the same
-# way it executes. Signature-only stub.
+# declare the output `Output & Fused & StoreAccess` and take
+# `has_epilogue_fusion`, so an epilogue MAP fuses into the kernel records
+# through `build_graph` the same way it executes. Signature-only stub.
 @extensibility.register("imposter_fused_output_build_graph")
 struct FusedOutputBuildGraph:
     @staticmethod
     def execute[
-        dtype: DType, rank: Int, has_epilogue_fusion: Bool
+        has_epilogue_fusion: Bool
     ](
-        output: FusedOutputTensor[dtype=dtype, rank=rank, ...],
-        x: InputTensor[dtype=dtype, rank=rank, ...],
+        output: Some[Output & Fused & StoreAccess],
+        x: Some[Input & Tensor],
         ctx: DeviceContext,
     ):
         pass
 
     @staticmethod
     def build_graph[
-        dtype: DType, rank: Int, has_epilogue_fusion: Bool
+        has_epilogue_fusion: Bool
     ](
-        output: FusedOutputTensor[dtype=dtype, rank=rank, ...],
-        x: InputTensor[dtype=dtype, rank=rank, ...],
+        output: Some[Output & Fused & StoreAccess],
+        x: Some[Input & Tensor],
         builder: DeviceGraphBuilder,
     ):
         pass
 
 
 # Kernel whose `build_graph` reads its variadic peers through stable address
-# slots (`StableInputVariadicTensors`) while `execute` takes the plain
-# pointer-backed pack. Mirrors the shape of the bundled collectives; the bodies
-# are no-op stubs for import / verify / emit tests.
+# slots (`Stable` elements of a `TensorTuple`) while `execute` takes the plain
+# tuple. Mirrors the shape of the bundled collectives; the bodies are no-op
+# stubs for import / verify / emit tests.
 @extensibility.register("imposter_stable_build_graph")
 struct StableBuildGraph:
     @staticmethod
     def execute[
-        dtype: DType, rank: Int
+        Ins: TypeList[Trait=Input & Tensor, ...],
+        //,
     ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
-        inputs: InputVariadicTensors[dtype=dtype, rank=rank, ...],
+        output: Some[Output & Tensor],
+        inputs: TensorTuple[*Ins],
         ctx: DeviceContext,
     ):
         pass
 
     @staticmethod
     def build_graph[
-        dtype: DType, rank: Int
+        Ins: TypeList[Trait=Input & Tensor & Stable, ...],
+        //,
     ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
-        inputs: StableInputVariadicTensors[dtype=dtype, rank=rank, ...],
+        output: Some[Output & Tensor],
+        inputs: TensorTuple[*Ins],
         builder: DeviceGraphBuilder,
     ):
         pass
 
 
 # Single-argument sibling of `imposter_stable_build_graph`: `build_graph`
-# takes one `StableInputTensor` where `execute` takes an `InputTensor`.
+# takes a `Stable` input where `execute` takes a plain one.
 @extensibility.register("imposter_stable_single_build_graph")
 struct StableSingleBuildGraph:
     @staticmethod
-    def execute[
-        dtype: DType, rank: Int
-    ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
-        x: InputTensor[dtype=dtype, rank=rank, ...],
+    def execute(
+        output: Some[Output & Tensor],
+        x: Some[Input & Tensor],
         ctx: DeviceContext,
     ):
         pass
 
     @staticmethod
-    def build_graph[
-        dtype: DType, rank: Int
-    ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
-        x: StableInputTensor[dtype=dtype, rank=rank, ...],
+    def build_graph(
+        output: Some[Output & Tensor],
+        x: Some[Input & Tensor & Stable],
         builder: DeviceGraphBuilder,
     ):
         pass
@@ -3362,31 +2992,33 @@ struct DeviceGraphFill:
     comptime _fill_value = 7
 
     @staticmethod
-    def execute[
-        dtype: DType, rank: Int
-    ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
-        x: InputTensor[dtype=dtype, rank=rank, ...],
+    def execute(
+        output: Some[Output & Tensor],
+        x: Some[Input & Tensor],
         ctx: DeviceContext,
     ) raises:
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        comptime dtype = type_of(output).dtype
+        var out_tile = output.to_tile_tensor[dtype]()
+
         @inline(.always)
-        def func[width: Int, alignment: Int = 1](idx: Coord) {var output}:
-            output._fused_store[element_alignment=alignment](
+        def func[width: Int, alignment: Int = 1](idx: Coord) {var out_tile}:
+            out_tile.store[width=width](
                 idx, SIMD[dtype, width](Self._fill_value)
             )
 
-        elementwise[1](func, output.shape_coord(), ctx)
+        elementwise[1](func, output.shape(), ctx)
 
     @staticmethod
-    def build_graph[
-        dtype: DType, rank: Int
-    ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
-        x: InputTensor[dtype=dtype, rank=rank, ...],
+    def build_graph(
+        output: Some[Output & Tensor],
+        x: Some[Input & Tensor],
         builder: DeviceGraphBuilder,
     ) raises:
-        var ptr = output.unsafe_ptr()
-        var length = Int32(output.size())
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        comptime dtype = type_of(output).dtype
+        var ptr = output.to_tile_tensor[dtype]().unsafe_ptr()
+        var length = Int32(Int(output.shape().product()))
 
         # Record a real compiled kernel that fills every output element with the
         # constant. The closure captures the output pointer and length by value;
@@ -3436,14 +3068,15 @@ struct DeviceGraphFillFromHost:
 
     @staticmethod
     def execute[
-        dtype: DType, rank: Int
+        dtype: DType
     ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
+        output: Some[Output & Tensor],
         h: Scalar[dtype=dtype],
         ctx: DeviceContext,
     ) raises:
-        var ptr = output.unsafe_ptr()
-        var length = Int32(output.size())
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        var ptr = output.to_tile_tensor[dtype]().unsafe_ptr()
+        var length = Int32(Int(output.shape().product()))
 
         comptime block_dim = 256
         ctx.enqueue_function[Self.fill_kernel[dtype]](
@@ -3456,17 +3089,18 @@ struct DeviceGraphFillFromHost:
 
     @staticmethod
     def build_graph[
-        dtype: DType, rank: Int
+        dtype: DType
     ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
+        output: Some[Output & Tensor],
         h: Scalar[dtype=dtype],
         builder: DeviceGraphBuilder,
     ) raises:
         # The enqueue-time host read: the value is frozen into the recorded
         # kernel here, so replay soundness rests on the contents being part of
         # the graph cache key.
-        var ptr = output.unsafe_ptr()
-        var length = Int32(output.size())
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        var ptr = output.to_tile_tensor[dtype]().unsafe_ptr()
+        var length = Int32(Int(output.shape().product()))
 
         comptime block_dim = 256
         _ = builder.add_function[Self.fill_kernel[dtype]](
@@ -3492,35 +3126,38 @@ struct DeviceGraphIncrement:
     comptime _increment = 1
 
     @staticmethod
-    def execute[
-        dtype: DType, rank: Int
-    ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
-        x: InputTensor[dtype=dtype, rank=rank, ...],
+    def execute(
+        output: Some[Output & Tensor],
+        x: Some[Input & Tensor],
         ctx: DeviceContext,
     ) raises:
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        comptime assert conforms_to(type_of(x), TileTensorable)
+        comptime dtype = type_of(output).dtype
+        var out_tile = output.to_tile_tensor[dtype]()
+        var x_tile = x.to_tile_tensor[dtype]().as_imm()
+
         @inline(.always)
         def func[
             width: Int, alignment: Int = 1
-        ](idx: Coord) {var x, var output}:
-            var val = rebind[SIMD[dtype, width]](x.load[width](idx)) + (
-                Self._increment
-            )
-            output._fused_store[element_alignment=alignment](idx, val)
+        ](idx: Coord) {var x_tile, var out_tile}:
+            var val = x_tile.load[width=width](idx) + Self._increment
+            out_tile.store[width=width](idx, val)
 
-        elementwise[1](func, output.shape_coord(), ctx)
+        elementwise[1](func, output.shape(), ctx)
 
     @staticmethod
-    def build_graph[
-        dtype: DType, rank: Int
-    ](
-        output: OutputTensor[dtype=dtype, rank=rank, ...],
-        x: InputTensor[dtype=dtype, rank=rank, ...],
+    def build_graph(
+        output: Some[Output & Tensor],
+        x: Some[Input & Tensor],
         builder: DeviceGraphBuilder,
     ) raises:
-        var in_ptr = x.unsafe_ptr()
-        var out_ptr = output.unsafe_ptr()
-        var length = Int32(output.size())
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        comptime assert conforms_to(type_of(x), TileTensorable)
+        comptime dtype = type_of(output).dtype
+        var in_ptr = x.to_tile_tensor[dtype]().as_imm().unsafe_ptr()
+        var out_ptr = output.to_tile_tensor[dtype]().unsafe_ptr()
+        var length = Int32(Int(output.shape().product()))
 
         # Record a real compiled kernel that reads each input element, adds the
         # constant, and writes it to the output. The closure captures the input
@@ -3615,79 +3252,31 @@ struct AddOneGPU:
         elementwise[1](func, outp.shape(), ctx)
 
 
-# Mixed-lane e2e proof: a trait-bound dense output alongside two legacy
-# `InputTensor` operands in the same `execute` signature, computing
-# `z[i] = x[i] + y[i]`. Confirms the trait-lane and legacy-lane capture
-# assembly compose in the same `CallExecuteOp::emitMojo` call.
-@extensibility.register("trait_mixed_legacy_add")
-struct TraitMixedLegacyAdd:
+# A trait-bound dense output and two trait-bound dense inputs, computing
+# `z[i] = x[i] + y[i]`.
+@extensibility.register("trait_dense_add")
+struct TraitDenseAdd:
     @staticmethod
     def execute(
         z: Some[Output & TileTensorable],
-        x: InputTensor,
-        y: InputTensor,
-        ctx: DeviceContext,
-    ) raises:
-        comptime assert conforms_to(type_of(z), TileTensorable)
-        var zt = z.to_tile_tensor()
-        var n = x.size()
-        var zf = zt.reshape(row_major(n))
-        for i in range(n):
-            var xv = x[i]
-            var yv = rebind[Scalar[type_of(x).dtype]](y[i])
-            zf.store((i,), rebind[SIMD[type_of(zt).dtype, 1]](xv + yv))
-
-
-# Mirror of `trait_mixed_legacy_add` with the lanes swapped: a legacy
-# `OutputTensor` alongside two trait-bound dense inputs, so the legacy write
-# path (`OutputTensor.__setitem__`) and the trait read path
-# (`.to_tile_tensor().load`) both fire in the same emitted kernel.
-@extensibility.register("trait_mixed_legacy_out_add")
-struct TraitMixedLegacyOutAdd:
-    @staticmethod
-    def execute(
-        z: OutputTensor,
         x: Some[Input & TileTensorable],
         y: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
+        comptime assert conforms_to(type_of(z), TileTensorable)
         comptime assert conforms_to(type_of(x), TileTensorable)
         comptime assert conforms_to(type_of(y), TileTensorable)
+        var zt = z.to_tile_tensor()
         var xt = x.to_tile_tensor()
         var yt = y.to_tile_tensor[type_of(x).dtype]()
         var n = Int(x.shape().product())
+        var zf = zt.reshape(row_major(n))
         var xf = xt.reshape(row_major(n))
         var yf = yt.reshape(row_major(n))
         for i in range(n):
             var xv = xf.load[width=1]((i,))
             var yv = yf.load[width=1]((i,))
-            z[i] = rebind[Scalar[z.dtype]](xv + yv)
-
-
-# One-value-two-lanes proof: a trait-bound dense input NEXT TO a legacy
-# `InputTensor` input, computing `z[i] = x[i] + y[i]`. Called with the same
-# graph value on both input positions, `SimplifyKernelOperands` merges the
-# duplicates into one exec-body argument that must then materialize one
-# representation per lane (the GEX-4071 per-use init split) — one
-# `mogg.tensor_arg.__init__` for the trait position and one
-# `mogg.tensor.__init__` for the legacy position, over the same buffer.
-@extensibility.register("trait_dual_lane_add")
-struct TraitDualLaneAdd:
-    @staticmethod
-    def execute(
-        z: OutputTensor,
-        x: Some[Input & TileTensorable],
-        y: InputTensor,
-        ctx: DeviceContext,
-    ) raises:
-        comptime assert conforms_to(type_of(x), TileTensorable)
-        var xt = x.to_tile_tensor()
-        var n = y.size()
-        var xf = xt.reshape(row_major(n))
-        for i in range(n):
-            var xv = xf.load[width=1]((i,))
-            var yv = rebind[SIMD[type_of(xt).dtype, 1]](y[i])
-            z[i] = rebind[Scalar[z.dtype]](xv + yv)
+            zf.store((i,), rebind[SIMD[type_of(zt).dtype, 1]](xv + yv))
 
 
 # ===----------------------------------------------------------------------=== #
@@ -3773,8 +3362,8 @@ struct MapLowerDeclarative:
         pass
 
 
-# A declarative kernel with two inputs, so that a graph blob's member can read
-# both an earlier member's result and a tensor from outside the blob.
+# A declarative kernel with two inputs, so that a call in a graph blob can read
+# both an earlier call's result and a tensor from outside the blob.
 @extensibility.register("map_lower_declarative_binary")
 struct MapLowerDeclarativeBinary:
     @staticmethod
@@ -3788,6 +3377,28 @@ struct MapLowerDeclarativeBinary:
         res: Some[Output & TileTensorable],
         a: Some[Input & TileTensorable],
         b: Some[Input & TileTensorable],
+    ):
+        pass
+
+
+# A declarative kernel with a scalar input, which the launch passes by value.
+@extensibility.register("map_lower_declarative_scalar")
+struct MapLowerDeclarativeScalar:
+    @staticmethod
+    def execute_configuration[
+        dtype: DType
+    ](
+        res: Some[Tensor], a: Some[Tensor], s: Scalar[dtype]
+    ) -> DeclarativeLaunchConfig:
+        return DeclarativeLaunchConfig(grid_dim=Dim(1), block_dim=Dim(4))
+
+    @staticmethod
+    def execute_device[
+        dtype: DType
+    ](
+        res: Some[Output & TileTensorable],
+        a: Some[Input & TileTensorable],
+        s: Scalar[dtype],
     ):
         pass
 
@@ -4194,7 +3805,7 @@ struct MapLowerPartialFusedInputs:
 struct TraitTensorTupleFusedConcatUnifiedClosure:
     @staticmethod
     def execute[
-        Ins: TypeList[Trait=Input & Fused & LoadAccess, ...],
+        Ins: TypeList[Trait=Input & Fused & LoadAccess & Tensor, ...],
         //,
     ](
         z: Some[Output & TileTensorable],
@@ -4233,7 +3844,7 @@ struct TraitTensorTupleFusedConcatUnifiedClosure:
                         )
 
             comptime block_size = 64
-            ctx.enqueue_function(
+            ctx.enqueue_closure(
                 device_body,
                 grid_dim=(ceildiv(Int(n_dev), block_size),),
                 block_dim=(block_size,),
@@ -4252,8 +3863,8 @@ struct TraitTensorTupleFusedConcatUnifiedClosure:
 struct TraitUnfusedExecute:
     @staticmethod
     def execute(
-        z: Some[Output & Fused & StoreAccess],
-        w: Some[Output & Fused & StoreAccess],
+        z: Some[Output & Fused & StoreAccess & Tensor],
+        w: Some[Output & Fused & StoreAccess & Tensor],
         x: Some[Input & Tensor],
         ctx: DeviceContext,
     ) raises:
@@ -4299,3 +3910,33 @@ struct TraitUnfusedExecute:
                 wt.store((i,), SIMD[type_of(wt).dtype, 1](0))
         else:
             raise Error("trait_unfused_execute is CPU-only")
+
+
+# Copies `x` to `z` through the workspace buffer and adds the size of the buffer
+# to each element, so the result shows both the size and the contents.
+@extensibility.register("workspace_add_size")
+struct WorkspaceAddSize:
+    @staticmethod
+    def workspace_size[factor: Int](x: Some[Tensor]) -> Int:
+        return factor * Int(x.shape().product())
+
+    @staticmethod
+    def execute[
+        factor: Int
+    ](
+        z: Some[Output & TileTensorable],
+        x: Some[Input & TileTensorable],
+        workspace: Some[Workspace],
+        ctx: DeviceContext,
+    ) raises:
+        var n = Int(x.shape().product())
+        var size = workspace.size()
+        var zf = z.to_tile_tensor[.float32]().reshape(row_major(n))
+        var xf = x.to_tile_tensor[.float32]().reshape(row_major(n))
+        var bytes = workspace_to_tile_tensor[DType.uint8](workspace, n)
+        for i in range(n):
+            bytes.store((i,), xf.load((i,)).cast[DType.uint8]())
+        for i in range(n):
+            zf.store(
+                (i,), bytes.load((i,)).cast[DType.float32]() + Float32(size)
+            )

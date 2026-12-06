@@ -12,8 +12,8 @@
 # ===----------------------------------------------------------------------=== #
 """Implements Mixture-of-Experts (MoE) routing, token dispatch, and expert computation kernels."""
 
-from std.math import align_up, ceildiv, exp, log1p
-from std.math.uutils import umod
+from std.math import align_up, ceildiv, exp, log1p, tanh
+from std.math.uutils import udivmod, umod
 from std.memory import unsafe_stack_allocation
 
 from std.atomic import Atomic, Ordering
@@ -34,23 +34,29 @@ from max.gpu import (
     lane_id,
     thread_idx,
 )
+from max.gpu.compute.mma import mma
 from max.gpu.sync import barrier
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.primitives.grid_controls import (
     PDL,
     PDLLevel,
+    launch_dependent_grids,
     pdl_launch_attributes,
+    wait_on_dependent_grids,
 )
 from max.gpu.host.info import is_gpu
 from layout import (
     Coord,
     Idx,
+    ImmTileTensor,
+    MutTileTensor,
     TensorEngine,
     TensorLayout,
     TileTensor,
     row_major,
     stack_allocation as tensor_alloc,
 )
+from linalg.matmul import matmul
 from max.runtime.tracing import Trace, TraceLevel
 
 from std.utils.index import StaticTuple
@@ -168,7 +174,7 @@ def moe_create_indices_kernel[
         Engine=ExpertUsageStatsEngine,
     ],
     topk_ids: TileTensor[
-        input_type, TopkIdsLayoutType, ImmutAnyOrigin, Engine=TopkIdsEngine
+        input_type, TopkIdsLayoutType, ImmAnyOrigin, Engine=TopkIdsEngine
     ],
     scales_offset_p: Optional[MutPointer[UInt32, MutAnyOrigin]],
     expert_offset: Int32,
@@ -213,13 +219,13 @@ def moe_create_indices_kernel[
     var num_experts = Int(expert_ids.dim(0))
     var tid = thread_idx.x
 
-    var counts = tensor_alloc[.uint32, address_space=.SHARED](
+    var counts = tensor_alloc[.uint32, address_space=.shared](
         row_major[block_threads]()
     )
-    var group_start = tensor_alloc[.uint32, address_space=.SHARED](
+    var group_start = tensor_alloc[.uint32, address_space=.shared](
         row_major[slot_smem]()
     )
-    var group_aligned = tensor_alloc[.uint32, address_space=.SHARED](
+    var group_aligned = tensor_alloc[.uint32, address_space=.shared](
         row_major[slot_smem]()
     )
 
@@ -255,7 +261,7 @@ def moe_create_indices_kernel[
                 if e < 0 or e >= chunk_experts:
                     continue
                 _ = Atomic[UInt32, scope=atomic_scope].fetch_add[
-                    ordering=Ordering.RELAXED
+                    ordering=.relaxed
                 ](counts.ptr.unsafe_offset(e), UInt32(1))
             barrier()
 
@@ -286,7 +292,7 @@ def moe_create_indices_kernel[
             if expert < num_experts:
                 expert_ids[expert] = Int32(expert)
                 expert_start_indices[expert] = g_offset
-                if case .Some(scales_offset) = scales_offset_p:
+                if case .some(scales_offset) = scales_offset_p:
                     scales_offset[expert] = (
                         aligned_g_offset // _scale_alignment
                         - g_offset // _scale_alignment
@@ -344,7 +350,7 @@ def moe_create_indices_kernel[
                         ]()
                     continue
                 var pos = Atomic[UInt32, scope=atomic_scope].fetch_add[
-                    ordering=Ordering.RELAXED
+                    ordering=.relaxed
                 ](counts.ptr.unsafe_offset(e), UInt32(1))
                 token_expert_order[pos] = UInt32(i)
                 restore_token_order[i] = pos.cast[restore_type]()
@@ -432,7 +438,7 @@ def _moe_histogram_kernel[
     var total_tokens = Int(total_tokens_i32)
     var num_experts = Int(num_experts_i32)
     var tid = thread_idx.x
-    var counts = tensor_alloc[.uint32, address_space=.SHARED](
+    var counts = tensor_alloc[.uint32, address_space=.shared](
         row_major[experts_per_thread * block_threads]()
     )
     with PDL[overlap_at_beginning=True]():
@@ -445,9 +451,9 @@ def _moe_histogram_kernel[
             var e = Int(topk_ids[unsafe_offset=i])
             if e < 0 or e >= num_experts:
                 continue
-            _ = Atomic[UInt32, scope=atomic_scope].fetch_add[
-                ordering=Ordering.RELAXED
-            ](counts.ptr.unsafe_offset(e), UInt32(1))
+            _ = Atomic[UInt32, scope=atomic_scope].fetch_add[ordering=.relaxed](
+                counts.ptr.unsafe_offset(e), UInt32(1)
+            )
         barrier()
         comptime for r in range(experts_per_thread):
             var e = tid * experts_per_thread + r
@@ -499,10 +505,10 @@ def _moe_scatter_kernel[
     var num_experts = Int(num_experts_i32)
     var num_ctas = Int(num_ctas_i32)
     var tid = thread_idx.x
-    var counts = tensor_alloc[.uint32, address_space=.SHARED](
+    var counts = tensor_alloc[.uint32, address_space=.shared](
         row_major[experts]()
     )
-    var cursor = tensor_alloc[.uint32, address_space=.SHARED](
+    var cursor = tensor_alloc[.uint32, address_space=.shared](
         row_major[experts]()
     )
     with PDL[overlap_at_beginning=True]():
@@ -559,7 +565,7 @@ def _moe_scatter_kernel[
                 if e < num_experts:
                     expert_ids[unsafe_offset=e] = Int32(e)
                     expert_start_indices[unsafe_offset=e] = start
-                    if case .Some(scales_offset) = scales_offset_p:
+                    if case .some(scales_offset) = scales_offset_p:
                         scales_offset[unsafe_offset=e] = (
                             aligned_start // _scale_alignment
                             - start // _scale_alignment
@@ -587,7 +593,7 @@ def _moe_scatter_kernel[
                 restore_token_order[unsafe_offset=i] = UInt32(total_tokens)
                 continue
             var pos = Atomic[UInt32, scope=atomic_scope].fetch_add[
-                ordering=Ordering.RELAXED
+                ordering=.relaxed
             ](cursor.ptr.unsafe_offset(e), UInt32(1))
             token_expert_order[unsafe_offset=Int(pos)] = UInt32(i)
             restore_token_order[unsafe_offset=i] = pos
@@ -862,6 +868,258 @@ def moe_create_indices_with_slots[
         )
 
 
+# At decode `moe_finalize` is latency-bound, not bandwidth-bound: what a small
+# call costs is its gather's dependent round trips, not its bytes. The generic
+# body pays two of them per expert -- the `restore_order` row id, then that row
+# of `down` -- so a top-16 call serializes 16 of them. The gather kernel below
+# reads a token's whole top-k routing first and issues every row load before
+# the first accumulate, so no accumulate waits on a row it does not consume.
+#
+# A small call also has little work to spread across the CUs, so at few enough
+# chunks the launch takes `_FINALIZE_SMALL_BLOCK` threads instead of
+# `_FINALIZE_LARGE_BLOCK`, and below two workgroups per CU it halves the vector
+# too, which doubles the workgroup count. Past that a thread reads whole
+# 16-byte vectors of `down`, as the generic body does.
+comptime _FINALIZE_SMALL_BLOCK = 64
+comptime _FINALIZE_LARGE_BLOCK = 256
+comptime _FINALIZE_SMALL_WORK = 64 * 1024
+
+
+@inline(.always)
+def _moe_finalize_mut_ptr[
+    dtype: DType
+](t: TileTensor[dtype, ...],) -> MutPointer[Scalar[dtype], MutUntrackedOrigin]:
+    """The mutable generic-address-space pointer behind a tile tensor.
+
+    The gather kernel takes dense row-major rows, so its launch rebuilds the
+    tensors as row-major ones over these pointers rather than carrying the
+    caller's layout and engine through the kernel's parameters.
+    """
+    comptime assert t.is_row_major, "moe.finalize tensors must be row-major"
+    return (
+        t.unsafe_ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_address_space_cast[.generic]()
+    )
+
+
+@inline(.always)
+def _moe_finalize_imm_ptr[
+    dtype: DType
+](
+    t: TileTensor[mut=False, dtype, ...],
+) -> ImmPointer[
+    Scalar[dtype], ImmUntrackedOrigin
+]:
+    """The immutable generic-address-space pointer behind a tile tensor."""
+    comptime assert t.is_row_major, "moe.finalize tensors must be row-major"
+    return (
+        t.unsafe_ptr()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_address_space_cast[.generic]()
+    )
+
+
+@__llvm_metadata(
+    MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(block_threads))
+)
+@__name(
+    t"moe_finalize_gather_{down_type}_{weight_type}_{out_type}_k{topk}_b{block_threads}{'_bounded' if bounded else ''}"
+)
+def moe_finalize_gather_kernel[
+    down_type: DType,
+    weight_type: DType,
+    out_type: DType,
+    OutputLayoutType: TensorLayout,
+    DownLayoutType: TensorLayout,
+    RestoreOrderLayoutType: TensorLayout,
+    RouterWeightLayoutType: TensorLayout,
+    ValidRowsLayoutType: TensorLayout,
+    topk: Int,
+    vec: Int,
+    block_threads: Int,
+    bounded: Bool,
+](
+    output: TileTensor[out_type, OutputLayoutType, MutUntrackedOrigin],
+    down: TileTensor[down_type, DownLayoutType, ImmUntrackedOrigin],
+    restore_order: TileTensor[
+        .uint32, RestoreOrderLayoutType, ImmUntrackedOrigin
+    ],
+    router_weight: TileTensor[
+        weight_type, RouterWeightLayoutType, ImmUntrackedOrigin
+    ],
+    valid_rows: TileTensor[.uint32, ValidRowsLayoutType, ImmUntrackedOrigin],
+):
+    """Sums one token's top-k `down` rows per thread, top-k known at compile
+    time.
+
+    One thread owns `vec` consecutive columns of one token's row: it reads the
+    token's `topk` row ids and weights, issues all `topk` row loads, then
+    accumulates them in ascending k in fp32. The arithmetic is the per-term
+    `acc += f32(down) * f32(weight)` of the generic path, in the same order, so
+    a call is bit-identical to it. When `bounded`, a row at or past
+    `valid_rows[0]` is neither loaded nor accumulated, as in the generic path.
+
+    Parameters:
+        down_type: DType of the permuted expert outputs.
+        weight_type: DType of the router weights.
+        out_type: DType of the combined output.
+        OutputLayoutType: Layout of `output` (row-major).
+        DownLayoutType: Layout of `down` (row-major).
+        RestoreOrderLayoutType: Layout of `restore_order`.
+        RouterWeightLayoutType: Layout of `router_weight`.
+        ValidRowsLayoutType: Layout of `valid_rows`.
+        topk: `num_experts_per_token`, as a compile-time constant.
+        vec: Columns per thread; one vector load of `down` per row.
+        block_threads: Threads per workgroup, 64 or 256. It also bounds what the
+            register allocator keeps live, which is why the small-token launch
+            declares its own 64-thread group.
+        bounded: Skip the rows of `down` from `valid_rows[0]` on.
+
+    Args:
+        output: `[num_tokens, row_chunks * vec]`, one combined row per token.
+        down: `[num_tokens * topk, row_chunks * vec]`, expert-permuted rows.
+        restore_order: `[num_tokens * topk]`, token-major index to a `down` row.
+        router_weight: `[num_tokens, topk]`, per-(token, expert) weight.
+        valid_rows: `[1]` row bound of `down`; read only when `bounded`.
+    """
+    # The row width comes from the output view rather than a kernel argument:
+    # `Int` is not `DevicePassable`, so passing it would force an `Int32`
+    # narrowing at the launch and a widening back here.
+    var chunks = Int(output.dim(1)) // vec
+    var tid = block_idx.x * block_threads + thread_idx.x
+    if tid >= Int(output.dim(0)) * chunks:
+        return
+    var token, chunk = udivmod(tid, chunks)
+    var col = chunk * vec
+
+    var rows = Array[UInt32, topk](fill=UInt32(0))
+    var weights = Array[SIMD[.float32, 1], topk](fill=SIMD[.float32, 1](0))
+    var vals = Array[SIMD[down_type, vec], topk](fill=SIMD[down_type, vec](0))
+
+    with PDL():
+        # The token's routing, before anything that depends on it.
+        comptime for k in range(topk):
+            rows[k] = restore_order[token * topk + k]
+        comptime for k in range(topk):
+            weights[k] = router_weight.load[width=1]((token, k)).cast[
+                .float32
+            ]()
+        var acc = SIMD[.float32, vec](0)
+        # Every row load issues here, ahead of the first accumulate.
+        comptime if bounded:
+            var bound = valid_rows[0]
+            comptime for k in range(topk):
+                if rows[k] < bound:
+                    vals[k] = down.load[width=vec]((Int(rows[k]), col))
+            comptime for k in range(topk):
+                if rows[k] < bound:
+                    acc += vals[k].cast[.float32]() * weights[k]
+        else:
+            comptime for k in range(topk):
+                vals[k] = down.load[width=vec]((Int(rows[k]), col))
+            comptime for k in range(topk):
+                acc += vals[k].cast[.float32]() * weights[k]
+        output.store((token, col), acc.cast[out_type]())
+
+
+@inline(.always)
+def _moe_finalize_gather[
+    down_type: DType,
+    weight_type: DType,
+    out_type: DType,
+    //,
+    topk: Int,
+    vec: Int,
+    small_block: Bool,
+    bounded: Bool,
+](
+    output: TileTensor[mut=True, out_type, ...],
+    down: TileTensor[mut=False, down_type, ...],
+    restore_order: TileTensor[mut=False, .uint32, ...],
+    router_weight: TileTensor[mut=False, weight_type, ...],
+    valid_rows: TileTensor[mut=False, .uint32, ...],
+    row_chunks: Int,
+    context: DeviceContext,
+) raises:
+    """Launches `moe_finalize_gather_kernel` over the output's row chunks.
+
+    Parameters:
+        down_type: DType of the permuted expert outputs.
+        weight_type: DType of the router weights.
+        out_type: DType of the combined output.
+        topk: `num_experts_per_token`, as a compile-time constant.
+        vec: Columns per thread; one vector load of `down` per row.
+        small_block: Launch `_FINALIZE_SMALL_BLOCK` threads per workgroup
+            instead of `_FINALIZE_LARGE_BLOCK`.
+        bounded: Skip the rows of `down` from `valid_rows[0]` on.
+
+    Args:
+        output: `[num_tokens, row_chunks * vec]`, the combined rows.
+        down: `[num_tokens * topk, row_chunks * vec]`, the expert rows.
+        restore_order: `[num_tokens * topk]`, token-major index to a `down` row.
+        router_weight: `[num_tokens, topk]`, the router weights.
+        valid_rows: `[1]` row bound of `down`; read only when `bounded`.
+        row_chunks: Vector chunks in a row, `hidden // vec`.
+        context: The device context.
+    """
+    var num_tokens = Int(output.dim(0))
+    var hidden = Int(down.dim(1))
+    # `Idx[topk]` keeps the routing width out of the runtime layout, so the
+    # kernel's `router_weight` row stride stays a compile-time constant.
+    var output_rm = TileTensor(
+        ptr=_moe_finalize_mut_ptr(output),
+        layout=row_major(num_tokens, hidden),
+    )
+    var down_rm = TileTensor(
+        ptr=_moe_finalize_imm_ptr(down),
+        layout=row_major(Int(down.dim(0)), hidden),
+    )
+    var restore_order_rm = TileTensor(
+        ptr=_moe_finalize_imm_ptr(restore_order),
+        layout=row_major(Int(restore_order.dim(0))),
+    )
+    var router_weight_rm = TileTensor(
+        ptr=_moe_finalize_imm_ptr(router_weight),
+        layout=row_major((num_tokens, Idx[topk])),
+    )
+    var valid_rows_rm = TileTensor(
+        ptr=_moe_finalize_imm_ptr(valid_rows), layout=row_major(Idx[1])
+    )
+
+    comptime block_threads = (
+        _FINALIZE_SMALL_BLOCK if small_block else _FINALIZE_LARGE_BLOCK
+    )
+    comptime kernel = moe_finalize_gather_kernel[
+        down_type,
+        weight_type,
+        out_type,
+        output_rm.LayoutType,
+        down_rm.LayoutType,
+        restore_order_rm.LayoutType,
+        router_weight_rm.LayoutType,
+        valid_rows_rm.LayoutType,
+        topk,
+        vec,
+        block_threads,
+        bounded,
+    ]
+    with Trace[TraceLevel.OP, target=context.target.device_kind_label()](
+        "mo.moe.finalize.gather", task_id=Int(context.device().id)
+    ):
+        context.enqueue_function[kernel](
+            output_rm,
+            down_rm,
+            restore_order_rm,
+            router_weight_rm,
+            valid_rows_rm,
+            grid_dim=(ceildiv(num_tokens * row_chunks, block_threads),),
+            block_dim=(block_threads,),
+            attributes=pdl_launch_attributes(PDLLevel.ON),
+        )
+
+
 def moe_finalize[
     down_type: DType,
     weight_type: DType,
@@ -897,6 +1155,65 @@ def moe_finalize[
             sum. Shape: [num_tokens, num_experts_per_token].
         context: The device context.
     """
+    _moe_finalize[bounded=False](
+        output, down, restore_order, router_weight, restore_order, context
+    )
+
+
+def moe_finalize_bounded[
+    down_type: DType,
+    weight_type: DType,
+    out_type: DType,
+    //,
+](
+    output: MutTileTensor[out_type, ...],
+    down: ImmTileTensor[down_type, ...],
+    restore_order: ImmTileTensor[.uint32, ...],
+    router_weight: ImmTileTensor[weight_type, ...],
+    valid_rows: ImmTileTensor[.uint32, ...],
+    context: DeviceContext,
+) raises:
+    """Runs `moe_finalize` over only the rows of `down` below `valid_rows[0]`.
+
+    A row of `down` at or past the bound adds nothing to its token's sum and
+    is never read, so it may hold anything, NaN included. Expert-parallel
+    layers sort the slots of experts held on other devices last, past the
+    local rows, and the bound drops them without masking `down` first.
+
+    Parameters:
+        down_type: DType of the permuted expert outputs.
+        weight_type: DType of the router weights.
+        out_type: DType of the combined output.
+
+    Args:
+        output: As `moe_finalize`.
+        down: As `moe_finalize`; rows from `valid_rows[0]` on are ignored.
+        restore_order: As `moe_finalize`.
+        router_weight: As `moe_finalize`.
+        valid_rows: `[1]` count of the leading rows of `down` that count, on
+            the device.
+        context: The device context.
+    """
+    _moe_finalize[bounded=True](
+        output, down, restore_order, router_weight, valid_rows, context
+    )
+
+
+@inline(.always)
+def _moe_finalize[
+    down_type: DType,
+    weight_type: DType,
+    out_type: DType,
+    //,
+    bounded: Bool,
+](
+    output: MutTileTensor[out_type, ...],
+    down: ImmTileTensor[down_type, ...],
+    restore_order: ImmTileTensor[.uint32, ...],
+    router_weight: ImmTileTensor[weight_type, ...],
+    valid_rows: ImmTileTensor[.uint32, ...],
+    context: DeviceContext,
+) raises:
     comptime assert (
         context.target.is_gpu()
     ), "MoE finalize is only supported on GPU"
@@ -910,6 +1227,9 @@ def moe_finalize[
         var acc = SIMD[.float32, width](0)
         for k in range(num_experts_per_token):
             var row = Int(restore_order[token * num_experts_per_token + k])
+            comptime if bounded:
+                if row >= Int(valid_rows[0]):
+                    continue
             var weight = router_weight.load[width=1]((token, k)).cast[
                 .float32
             ]()
@@ -919,9 +1239,105 @@ def moe_finalize[
     comptime simd_width = simd_width_of[down_type, target=context.target]()
     var shape = output.layout.shape_coord()
 
+    # The gather launch: row-major tensors, whole vectors per row, and a top-k
+    # it has an instantiation for. Everything else falls through to the generic
+    # elementwise body below, which is the only path for a layout whose density
+    # this cannot prove, and for every top-k without an instantiation.
+    var hidden = Int(down.dim(1))
+    comptime gathered = (
+        output.is_row_major
+        and down.is_row_major
+        and restore_order.is_row_major
+        and router_weight.is_row_major
+        and valid_rows.is_row_major
+    )
+    # `is_row_major` compares static strides, so a layout with runtime shape and
+    # stride satisfies it vacuously. The gather reads rows as `row * hidden`,
+    # which is only the caller's addressing when the stride really is dense, so
+    # a runtime stride larger than the row width keeps the generic body.
+    var dense = (
+        Int(output.layout.stride[0]()) == Int(output.dim(1))
+        and Int(output.layout.stride[1]()) == 1
+        and Int(down.layout.stride[0]()) == hidden
+        and Int(down.layout.stride[1]()) == 1
+        and Int(restore_order.layout.stride[0]()) == 1
+        and Int(router_weight.layout.stride[0]()) == Int(router_weight.dim(1))
+        and Int(router_weight.layout.stride[1]()) == 1
+    )
+    comptime if gathered:
+        var num_tokens = Int(output.dim(0))
+        if dense and hidden % simd_width == 0 and num_tokens > 0:
+            comptime sm_count = context.default_device_info.sm_count
+            var row_chunks = hidden // simd_width
+            var small_block = num_tokens * row_chunks <= _FINALIZE_SMALL_WORK
+            # Fewer than two workgroups per CU leaves each CU one wave, with no
+            # second wave to hide a stall. Halving the vector doubles the
+            # workgroup count, which measured faster than whole vectors at these
+            # token counts.
+            comptime narrow = max(1, simd_width // 2)
+            var narrow_vec = (
+                small_block
+                and narrow < simd_width
+                and hidden % narrow == 0
+                and num_tokens * (hidden // narrow)
+                < 2 * _FINALIZE_SMALL_BLOCK * sm_count
+            )
+
+            @inline(.always)
+            def launch_topk[ntopk: Int]() raises {var}:
+                if narrow_vec:
+                    _moe_finalize_gather[ntopk, narrow, True, bounded](
+                        output,
+                        down,
+                        restore_order,
+                        router_weight,
+                        valid_rows,
+                        hidden // narrow,
+                        context,
+                    )
+                elif small_block:
+                    _moe_finalize_gather[ntopk, simd_width, True, bounded](
+                        output,
+                        down,
+                        restore_order,
+                        router_weight,
+                        valid_rows,
+                        row_chunks,
+                        context,
+                    )
+                else:
+                    _moe_finalize_gather[ntopk, simd_width, False, bounded](
+                        output,
+                        down,
+                        restore_order,
+                        router_weight,
+                        valid_rows,
+                        row_chunks,
+                        context,
+                    )
+
+            match num_experts_per_token:
+                case 16:
+                    launch_topk[16]()
+                    return
+                case 8:
+                    launch_topk[8]()
+                    return
+                case 6:
+                    launch_topk[6]()
+                    return
+                case 4:
+                    launch_topk[4]()
+                    return
+                case 2:
+                    launch_topk[2]()
+                    return
+                case _:
+                    pass
+
     # `down` rows are only vector-aligned when the row width is a multiple of
     # `simd_width`; every other shape runs scalar.
-    if Int(down.dim(1)) % simd_width == 0:
+    if hidden % simd_width == 0:
         elementwise[simd_width, _trace_description="moe.finalize"](
             finalize, shape, context
         )
@@ -929,6 +1345,81 @@ def moe_finalize[
         elementwise[1, _trace_description="moe.finalize"](
             finalize, shape, context
         )
+
+
+def moe_exit_act_concat[
+    dtype: DType,
+    simd_width: Int,
+    //,
+    LatentFnType: ImplicitlyCopyable
+    & RegisterPassable
+    & def[width: Int](Coord) -> SIMD[dtype, width],
+    GateUpFnType: ImplicitlyCopyable
+    & RegisterPassable
+    & def[width: Int](Coord) -> SIMD[dtype, width],
+](
+    output: TileTensor[mut=True, dtype, ...],
+    latent_fn: LatentFnType,
+    gate_up_fn: GateUpFnType,
+    latent_cols: Int,
+    half_cols: Int,
+    beta: Float32,
+    linear_beta: Float32,
+    context: DeviceContext,
+) raises:
+    """Writes a normed latent and a SiTU-and-mul beside each other, one launch.
+
+    The MoE exit reads `[normed latent | shared activation]` as one K axis:
+    the routed experts' normed latent followed by the shared expert's
+    SiTU-and-mul of its fused `[gate ; up]` projection. Computing the
+    activation into its own buffer and concatenating afterwards is two
+    launches over tens of KB, so this writes both halves of the destination
+    directly -- the latent half as a copy, the shared half activated.
+
+    Parameters:
+        dtype: Element type of the destination and of both inputs.
+        simd_width: Elements per thread's vector; must divide the latent
+            width and the shared half so no vector straddles them.
+        LatentFnType: The latent input's load closure.
+        GateUpFnType: The `[gate ; up]` input's load closure.
+
+    Args:
+        output: `[num_tokens, latent_cols + half_cols]`, the exit GEMM's
+            activation.
+        latent_fn: Loads `[num_tokens, latent_cols]`, the normed latent.
+        gate_up_fn: Loads `[num_tokens, 2 * half_cols]`, the shared expert's
+            fused gate/up projection, gate half first.
+        latent_cols: Latent width, the output's leading columns.
+        half_cols: Shared FFN width, the gate/up input's half width.
+        beta: `config.activation_situ_beta`; the gate's tanh scale.
+        linear_beta: `config.activation_situ_linear_beta`, or 0 to pass the
+            up half through unchanged.
+        context: The device context.
+    """
+
+    @inline(.always)
+    def body[width: Int, alignment: Int = 1](idx: Coord) {var}:
+        var col = Int(idx[1])
+        if col < latent_cols:
+            output.store[width=width](idx, latent_fn[width](idx))
+            return
+        # The activation is elementwise over the output's trailing columns:
+        # gate at j, up at j + half_cols, both of this output element's row.
+        var row = Int(idx[0])
+        var j = col - latent_cols
+        var gate = gate_up_fn[width]((row, j)).cast[.float32]()
+        var up = gate_up_fn[width]((row, j + half_cols)).cast[.float32]()
+        # `beta * tanh(gate / beta) * sigmoid(gate) * up`, in the operation
+        # order of the graph's SiTU chain the exit used to run.
+        var situ = beta * tanh(gate / beta)
+        situ = situ * sigmoid(gate)
+        if linear_beta != 0.0:
+            up = linear_beta * tanh(up / linear_beta)
+        output.store[width=width](idx, (situ * up).cast[dtype]())
+
+    elementwise[simd_width, _trace_description="moe.exit.act.concat"](
+        body, output.layout.shape_coord(), context
+    )
 
 
 # Function to perform warp-level sorting
@@ -1021,6 +1512,7 @@ def group_limited_router_kernel[
     ExpertIndicesEngine: TensorEngine,
     ExpertWeightsEngine: TensorEngine,
     ExpertBiasEngine: TensorEngine,
+    packed: Bool = False,
 ](
     expert_indices: TileTensor[
         mut=True,
@@ -1037,9 +1529,10 @@ def group_limited_router_kernel[
         Engine=ExpertWeightsEngine,
     ],
     expert_bias: TileTensor[
-        bias_type, ExpertBiasLayoutType, ImmutAnyOrigin, Engine=ExpertBiasEngine
+        bias_type, ExpertBiasLayoutType, ImmAnyOrigin, Engine=ExpertBiasEngine
     ],
     routed_scaling_factor: Float32,
+    packed_p: Optional[MutPointer[Scalar[scores_type], MutUntrackedOrigin]],
     scores_input_fn: ScoresInputFnType,
 ):
     """A manually fused MoE router with the group-limited strategy. It divides all
@@ -1078,6 +1571,7 @@ def group_limited_router_kernel[
         ExpertIndicesEngine: Storage engine backing the `expert_indices` tile.
         ExpertWeightsEngine: Storage engine backing the `expert_weights` tile.
         ExpertBiasEngine: Storage engine backing the `expert_bias` tile.
+        packed: Also write `packed_p`.
 
     Args:
         expert_indices: Output tensor holding the selected expert index per
@@ -1090,6 +1584,8 @@ def group_limited_router_kernel[
             `[n_routed_experts]`.
         routed_scaling_factor: Factor multiplied into the final, optionally
             normalized, expert weights.
+        packed_p: With `packed`, the `[num_tokens, 2 * n_experts_per_tok]`
+            output of each token's ids, as `scores_type`, then its weights.
         scores_input_fn: Closure that loads scores given a
             `(token, expert)` index.
     """
@@ -1128,14 +1624,14 @@ def group_limited_router_kernel[
     var tid = thread_idx.x
     var warp_id = warp_id()
 
-    var shared_mem = unsafe_stack_allocation[
-        topk_group * n_experts_per_tok,
-        TopK_2[scores_type],
-        address_space=.SHARED,
-    ]()
-    var selected_group = unsafe_stack_allocation[
-        topk_group, DType.int32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var shared_mem_storage = Array[
+        TopK_2[scores_type], topk_group * n_experts_per_tok
+    ](uninitialized=True)
+    var shared_mem = shared_mem_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var selected_group_storage = Array[Int32, topk_group](uninitialized=True)
+    var selected_group = selected_group_storage.unsafe_ptr()
     var thread_group_id, tid_in_group = divmod(tid, group_size)
 
     var thread_expert_bias = expert_bias.load[width=1]((tid,)).cast[
@@ -1228,10 +1724,14 @@ def group_limited_router_kernel[
             original_weight *= Scalar[scores_type](routed_scaling_factor)
 
             if tid < n_experts_per_tok:
-                expert_indices.store(
-                    (token_idx, tid), Int32(global_topk_result.p)
-                )
+                var selected = Int32(global_topk_result.p)
+                expert_indices.store((token_idx, tid), selected)
                 expert_weights[token_idx, tid] = original_weight
+                comptime if packed:
+                    var out = packed_p.unsafe_value()
+                    var row = Int(token_idx) * 2 * n_experts_per_tok
+                    out[row + Int(tid)] = selected.cast[scores_type]()
+                    out[row + n_experts_per_tok + Int(tid)] = original_weight
 
 
 @inline(.always)
@@ -1315,6 +1815,7 @@ def router_group_limited[
     n_groups: Int,
     topk_group: Int,
     norm_weights: Bool,
+    packed: Bool = False,
 ](
     expert_indices: TileTensor[mut=True, .int32, ...],
     expert_weights: TileTensor[mut=True, scores_type, ...],
@@ -1323,6 +1824,9 @@ def router_group_limited[
     expert_bias: TileTensor[mut=False, bias_type, ...],
     routed_scaling_factor: Float32,
     context: DeviceContext,
+    packed_p: Optional[
+        MutPointer[Scalar[scores_type], MutUntrackedOrigin]
+    ] = None,
 ) raises:
     """
     A manually fused MoE router with the group-limited strategy.
@@ -1339,6 +1843,7 @@ def router_group_limited[
         n_groups: The number of expert groups.
         topk_group: The number of expert groups to be selected per token.
         norm_weights: Whether to normalize the selected weights.
+        packed: Also write `packed_p`.
 
     Inputs:
         expert_indices: The indices of the routed experts for each token.
@@ -1353,6 +1858,8 @@ def router_group_limited[
         expert_bias: The bias for each expert. Shape: [n_routed_experts].
         routed_scaling_factor: The scaling factor for the routed expert weights.
         context: The device context.
+        packed_p: With `packed`, the `[num_tokens, 2 * n_experts_per_tok]`
+            output of each token's ids, as `scores_type`, then its weights.
     """
     comptime assert (
         context.target.is_gpu()
@@ -1390,6 +1897,7 @@ def router_group_limited[
             ExpertIndicesEngine=expert_indices.Engine,
             ExpertWeightsEngine=expert_weights.Engine,
             ExpertBiasEngine=expert_bias.Engine,
+            packed=packed,
         ]
 
         gpu_ctx.enqueue_function[kernel](
@@ -1397,6 +1905,7 @@ def router_group_limited[
             expert_weights,
             expert_bias,
             routed_scaling_factor,
+            packed_p,
             host_args=(scores_input_fn,),
             grid_dim=num_tokens,
             block_dim=num_threads,
@@ -1472,11 +1981,11 @@ def _block_top_k[
     var warp_id = warp_id()
     var lane_id = lane_id()
 
-    var shared_mem = unsafe_stack_allocation[
-        total_smem,
-        TopK_2[scores_type],
-        address_space=.SHARED,
-    ]()
+    @__address_space(.shared)
+    var shared_mem_storage = Array[TopK_2[scores_type], total_smem](
+        uninitialized=True
+    )
+    var shared_mem = shared_mem_storage.unsafe_ptr()
 
     var shared_mem_phase1 = shared_mem
     var shared_mem_phase2 = shared_mem.unsafe_offset(phase1_candidates)
@@ -1818,10 +2327,10 @@ def single_group_router_eplb_kernel[
     expert_weights: TileTensor[
         mut=True, scores_type, ExpertWeightsLayoutType, MutAnyOrigin
     ],
-    expert_bias: TileTensor[bias_type, ExpertBiasLayoutType, ImmutAnyOrigin],
-    logcnt: TileTensor[.int32, LogcntLayoutType, ImmutAnyOrigin],
-    log2phy: TileTensor[.int32, Log2phyLayoutType, ImmutAnyOrigin],
-    layer_idx: TileTensor[.int32, LayerIdxLayoutType, ImmutAnyOrigin],
+    expert_bias: TileTensor[bias_type, ExpertBiasLayoutType, ImmAnyOrigin],
+    logcnt: TileTensor[.int32, LogcntLayoutType, ImmAnyOrigin],
+    log2phy: TileTensor[.int32, Log2phyLayoutType, ImmAnyOrigin],
+    layer_idx: TileTensor[.int32, LayerIdxLayoutType, ImmAnyOrigin],
     routed_scaling_factor: Float32,
     scores_input_fn: ScoresInputFnType,
 ):
@@ -2295,10 +2804,13 @@ def single_group_router[
 @__llvm_metadata(
     MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(num_threads))
 )
-@__name(t"router_gemv_partials_{hidden_type}_{weight_type}_t{num_threads}")
+@__name(
+    t"router_gemv_partials_{hidden_type}_{weight_type}_{accum_type}_t{num_threads}"
+)
 def router_gemv_partials_kernel[
     hidden_type: DType,
     weight_type: DType,
+    accum_type: DType,
     PartialsLayoutType: TensorLayout,
     HiddenLayoutType: TensorLayout,
     GateWeightLayoutType: TensorLayout,
@@ -2309,18 +2821,18 @@ def router_gemv_partials_kernel[
     num_threads: Int,
 ](
     partials: TileTensor[
-        mut=True, weight_type, PartialsLayoutType, MutAnyOrigin
+        mut=True, accum_type, PartialsLayoutType, MutAnyOrigin
     ],
-    hidden: TileTensor[hidden_type, HiddenLayoutType, ImmutAnyOrigin],
-    gate_weight: TileTensor[weight_type, GateWeightLayoutType, ImmutAnyOrigin],
+    hidden: TileTensor[hidden_type, HiddenLayoutType, ImmAnyOrigin],
+    gate_weight: TileTensor[weight_type, GateWeightLayoutType, ImmAnyOrigin],
 ):
     """Writes `partials[s, t, e] = hidden[t, slice s] . gate_weight[e, slice s]`.
 
     Splits the hidden dimension into `num_splits` slices so that a decode
     batch spreads over the whole GPU. Each block stages a
     `tile_tokens x slice` block of hidden rows and a `tile_experts x slice`
-    block of gate rows in shared memory, then each thread computes one
-    (token, expert) dot product in `weight_type`.
+    block of gate rows in shared memory, both in `weight_type`, then each
+    thread computes one (token, expert) dot product in `accum_type`.
     """
     comptime assert partials.flat_rank == 3
     comptime assert hidden.flat_rank == 2
@@ -2346,13 +2858,13 @@ def router_gemv_partials_kernel[
     var w_smem = unsafe_stack_allocation[
         tile_experts * stride,
         Scalar[weight_type],
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=vec_align,
     ]()
     var x_smem = unsafe_stack_allocation[
         tile_tokens * stride,
         Scalar[weight_type],
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=vec_align,
     ]()
 
@@ -2373,18 +2885,201 @@ def router_gemv_partials_kernel[
         barrier()
 
         var t, e = divmod(tid, tile_experts)
-        var acc = SIMD[weight_type, vec](0)
+        var acc = SIMD[accum_type, vec](0)
         for k in range(0, slice_len, vec):
-            acc += x_smem.unsafe_load[width=vec, alignment=vec_align](
-                t * stride + k
-            ) * w_smem.unsafe_load[width=vec, alignment=vec_align](
-                e * stride + k
+            acc += (
+                x_smem.unsafe_load[width=vec, alignment=vec_align](
+                    t * stride + k
+                ).cast[accum_type]()
+                * w_smem.unsafe_load[width=vec, alignment=vec_align](
+                    e * stride + k
+                ).cast[accum_type]()
             )
         if first_token + t < num_tokens:
             partials.store(
                 (split, first_token + t, first_expert + e),
                 acc.reduce_add(),
             )
+
+
+@__llvm_metadata(
+    MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(num_threads))
+)
+@__name(t"router_gemv_mma_{hidden_type}_{weight_type}_t{num_threads}")
+def router_gemv_mma_kernel[
+    hidden_type: DType,
+    weight_type: DType,
+    logits_type: DType,
+    LogitsLayoutType: TensorLayout,
+    HiddenLayoutType: TensorLayout,
+    GateWeightLayoutType: TensorLayout,
+    hidden_size: Int,
+    num_threads: Int,
+    pdl_level: PDLLevel,
+](
+    logits: TileTensor[mut=True, logits_type, LogitsLayoutType, MutAnyOrigin],
+    hidden: TileTensor[hidden_type, HiddenLayoutType, ImmAnyOrigin],
+    gate_weight: TileTensor[weight_type, GateWeightLayoutType, ImmAnyOrigin],
+):
+    """Writes `logits = hidden @ gate_weight.T` on tensor cores, in float32.
+
+    A block computes one 16-token by 8-expert tile. Each warp takes one slice
+    of the hidden dimension with `m16n8k16` MMAs, loading its fragments from
+    global memory, and the block adds the warps' tiles in shared memory in a
+    fixed order. A lane loads 8 adjacent values of a row a step and gives 4 to
+    each of two MMAs; the hidden and gate fragments take the same permutation
+    of the slice, so a tile still holds the slice's dot products. Products of
+    two bf16 values are exact in float32, so only the rounding of the sums
+    differs from a float32 GEMV. The gate fragments load before the wait on
+    the kernel that writes the hidden states, so the weight read overlaps it.
+    """
+    comptime assert (
+        hidden_type == .bfloat16
+        and weight_type == .bfloat16
+        and logits_type == .float32
+    ), "the MMAs take bf16 operands and accumulate in float32"
+    comptime assert logits.flat_rank == 2
+    comptime assert hidden.flat_rank == 2
+    comptime assert gate_weight.flat_rank == 2
+    comptime warps = num_threads // WARP_SIZE
+    comptime slice_len = hidden_size // warps
+    comptime assert slice_len * warps == hidden_size
+    comptime assert slice_len % 32 == 0, "a step covers 32 of a slice"
+    comptime steps = slice_len // 32
+
+    var num_tokens = Int(hidden.dim(0))
+    var first_expert = block_idx.x * 8
+    var first_token = block_idx.y * 16
+    var warp = Int(warp_id())
+    var lane = Int(lane_id())
+    var g, t = divmod(lane, 4)
+    var k0 = warp * slice_len + 8 * t
+
+    comptime vec_align = align_of[SIMD[logits_type, 4]]()
+    var tiles = unsafe_stack_allocation[
+        num_threads * 4,
+        Scalar[logits_type],
+        address_space=.shared,
+        alignment=vec_align,
+    ]()
+
+    var w = Array[SIMD[weight_type, 8], steps](fill=SIMD[weight_type, 8](0))
+    comptime for s in range(steps):
+        w[s] = gate_weight.load[width=8]((first_expert + g, k0 + 32 * s))
+
+    comptime if pdl_level > PDLLevel.OFF:
+        wait_on_dependent_grids()
+    var r0 = first_token + g
+    var r1 = r0 + 8
+    var acc_lo = SIMD[logits_type, 4](0)
+    var acc_hi = SIMD[logits_type, 4](0)
+    comptime for s in range(steps):
+        var x0 = SIMD[hidden_type, 8](0)
+        var x1 = SIMD[hidden_type, 8](0)
+        if r0 < num_tokens:
+            x0 = hidden.load[width=8]((r0, k0 + 32 * s))
+        if r1 < num_tokens:
+            x1 = hidden.load[width=8]((r1, k0 + 32 * s))
+        # The A fragment holds rows g and g + 8 by column pairs.
+        var a_lo = SIMD[hidden_type, 8](
+            x0[0], x0[1], x1[0], x1[1], x0[2], x0[3], x1[2], x1[3]
+        )
+        var a_hi = SIMD[hidden_type, 8](
+            x0[4], x0[5], x1[4], x1[5], x0[6], x0[7], x1[6], x1[7]
+        )
+        mma(acc_lo, a_lo, w[s].slice[4, offset=0](), acc_lo)
+        mma(acc_hi, a_hi, w[s].slice[4, offset=4](), acc_hi)
+    tiles.unsafe_store[alignment=vec_align](
+        (warp * WARP_SIZE + lane) * 4, acc_lo + acc_hi
+    )
+    barrier()
+    if warp == 0:
+        var acc = tiles.unsafe_load[width=4, alignment=vec_align](lane * 4)
+        comptime for v in range(1, warps):
+            acc += tiles.unsafe_load[width=4, alignment=vec_align](
+                (v * WARP_SIZE + lane) * 4
+            )
+        # The C fragment holds columns 2t and 2t + 1 of rows g and g + 8.
+        var e = first_expert + 2 * t
+        if r0 < num_tokens:
+            logits.store((r0, e), acc.slice[2, offset=0]())
+        if r1 < num_tokens:
+            logits.store((r1, e), acc.slice[2, offset=2]())
+    comptime if pdl_level > PDLLevel.OFF:
+        launch_dependent_grids()
+
+
+@__llvm_metadata(
+    MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(num_threads))
+)
+@__name(
+    t"router_gemv_partials_warp_{hidden_type}_{weight_type}_{accum_type}_t{num_threads}"
+)
+def router_gemv_partials_warp_kernel[
+    hidden_type: DType,
+    weight_type: DType,
+    accum_type: DType,
+    PartialsLayoutType: TensorLayout,
+    HiddenLayoutType: TensorLayout,
+    GateWeightLayoutType: TensorLayout,
+    n_routed_experts: Int,
+    hidden_size: Int,
+    num_splits: Int,
+    num_threads: Int,
+](
+    partials: TileTensor[
+        mut=True, accum_type, PartialsLayoutType, MutUntrackedOrigin
+    ],
+    hidden: TileTensor[hidden_type, HiddenLayoutType, ImmUntrackedOrigin],
+    gate_weight: TileTensor[
+        weight_type, GateWeightLayoutType, ImmUntrackedOrigin
+    ],
+):
+    """Writes the partials of `router_gemv_partials_kernel` for a few tokens.
+
+    Each warp owns one (expert, split) pair and keeps that slice of the gate
+    row in registers, so the gate weights are read once from global memory
+    whatever the token count. A 16-token tile would leave most threads of
+    `router_gemv_partials_kernel` idle on a decode step.
+    """
+    comptime assert partials.flat_rank == 3
+    comptime assert hidden.flat_rank == 2
+    comptime assert gate_weight.flat_rank == 2
+    comptime assert num_threads % WARP_SIZE == 0
+    comptime slice_len = hidden_size // num_splits
+    comptime assert slice_len * num_splits == hidden_size
+    comptime vec = 4
+    comptime assert slice_len % vec == 0
+    comptime steps = ceildiv(slice_len, WARP_SIZE * vec)
+
+    var pair = block_idx.x * (num_threads // WARP_SIZE) + warp_id()
+    if pair >= n_routed_experts * num_splits:
+        return
+    var expert, split = divmod(pair, num_splits)
+    var k0 = split * slice_len
+    var lane = lane_id()
+
+    var w = Array[SIMD[weight_type, vec], steps](fill=SIMD[weight_type, vec](0))
+    comptime for i in range(steps):
+        var k = (i * WARP_SIZE + lane) * vec
+        if k < slice_len:
+            w[i] = gate_weight.load[width=vec]((expert, k0 + k))
+
+    with PDL():
+        for t in range(Int(hidden.dim(0))):
+            var acc = SIMD[accum_type, vec](0)
+            comptime for i in range(steps):
+                var k = (i * WARP_SIZE + lane) * vec
+                if k < slice_len:
+                    acc += (
+                        hidden.load[width=vec]((t, k0 + k))
+                        .cast[weight_type]()
+                        .cast[accum_type]()
+                        * w[i].cast[accum_type]()
+                    )
+            var total = warp.sum(acc)
+            if lane == 0:
+                partials.store((split, t, expert), total)
 
 
 @inline(.always)
@@ -2441,10 +3136,19 @@ def _single_group_router_on_partials[
     )
 
 
+# Rows up to which `sigmoid_gemv_single_group_router` computes a bf16 gate's
+# logits with `router_gemv_mma_kernel`; above it, `matmul` does. The value is
+# the SM100 row window of the `moe.router.gate.mixed.gemv` op, so above it the
+# fused op takes the same matmul dispatch as that op. It is not a measured
+# crossover of the tensor-core kernel.
+comptime _MMA_ROUTER_GEMV_MAX_TOKENS = 128
+
+
 @inline(.always)
 def sigmoid_gemv_single_group_router[
     hidden_type: DType,
     weight_type: DType,
+    scores_type: DType,
     bias_type: DType,
     //,
     n_routed_experts: Int,
@@ -2452,9 +3156,11 @@ def sigmoid_gemv_single_group_router[
     norm_weights: Bool,
 ](
     expert_indices: TileTensor[mut=True, .int32, ...],
-    expert_weights: TileTensor[mut=True, weight_type, ...],
-    hidden: TileTensor[mut=False, hidden_type, ...],
-    gate_weight: TileTensor[mut=False, weight_type, ...],
+    expert_weights: TileTensor[mut=True, scores_type, ...],
+    hidden: TileTensor[mut=False, hidden_type, address_space=.generic, ...],
+    gate_weight: TileTensor[
+        mut=False, weight_type, address_space=.generic, ...
+    ],
     expert_bias: TileTensor[mut=False, bias_type, ...],
     routed_scaling_factor: Float32,
     context: DeviceContext,
@@ -2462,14 +3168,21 @@ def sigmoid_gemv_single_group_router[
     """Runs the sigmoid single-group MoE router, computing its gate GEMV.
 
     Equivalent to `single_group_router` on
-    `sigmoid(hidden.cast[weight_type]() @ gate_weight.T)`. The GEMV splits
-    the hidden dimension across blocks and writes partial dot products; the
-    router kernel adds them and applies the sigmoid as it loads its scores,
-    so no separate reduction runs.
+    `sigmoid(hidden.cast[weight_type]() @ gate_weight.T)`, with the products
+    and their sums in `scores_type`. The GEMV splits the hidden dimension
+    across blocks and writes partial dot products; the router kernel adds
+    them and applies the sigmoid as it loads its scores, so no separate
+    reduction runs. On SM80 and newer NVIDIA GPUs, with bf16 hidden states
+    and gate, float32 scores, `n_routed_experts` a multiple of 8 and
+    `hidden_size` a multiple of 512, `router_gemv_mma_kernel` instead
+    writes the logits on tensor cores (above `_MMA_ROUTER_GEMV_MAX_TOKENS`
+    rows, the matmul dispatch does).
 
     Parameters:
         hidden_type: DType of the hidden states.
-        weight_type: DType of the gate weight, the scores and output weights.
+        weight_type: DType of the gate weight.
+        scores_type: DType the GEMV accumulates in, and of the scores and
+            output weights: `weight_type` or float32.
         bias_type: DType of the expert correction bias.
         n_routed_experts: Total number of experts.
         n_experts_per_tok: Experts selected per token.
@@ -2492,6 +3205,9 @@ def sigmoid_gemv_single_group_router[
     comptime assert (
         not context.target.is_apple_gpu()
     ), "Sigmoid GEMV single group router is not supported on Apple GPUs"
+    comptime assert (
+        scores_type == weight_type or scores_type == .float32
+    ), "the gate GEMV accumulates in the weight's dtype or in float32"
     comptime assert gate_weight.static_shape[0] == n_routed_experts
     comptime hidden_size = gate_weight.static_shape[1]
 
@@ -2499,14 +3215,231 @@ def sigmoid_gemv_single_group_router[
     if num_tokens == 0:
         return
 
-    # The most hidden-dimension splits, up to 16, that leave every slice a
-    # whole number of 4-wide vectors.
-    comptime num_splits = 16 if hidden_size % 64 == 0 else (
-        8 if hidden_size % 32
-        == 0 else (
-            4 if hidden_size % 16 == 0 else (2 if hidden_size % 8 == 0 else 1)
-        )
+    # A bf16 gate accumulating in float32 runs its GEMV on tensor cores, where
+    # one block reads a tile's weight rows once; the CUDA-core split-K GEMV is
+    # slower on B200 at a `[288, 4096]` gate.
+    comptime mma_threads = 512
+    comptime use_mma = (
+        context.target._is_sm_8x_or_newer()
+        and hidden_type == .bfloat16
+        and weight_type == .bfloat16
+        and scores_type == .float32
+        and n_routed_experts % 8 == 0
+        and hidden_size % (mma_threads // WARP_SIZE * 32) == 0
     )
+    # The tensor-core GEMV writes whole logits. The split-K GEMV writes a
+    # block of partial dot products a split, which the router adds.
+    comptime num_splits = 1 if use_mma else _router_gemv_num_splits[hidden_size]
+    var partials = context.enqueue_create_buffer[scores_type](
+        num_splits * num_tokens * n_routed_experts
+    )
+    var scores = TileTensor(
+        partials, row_major((num_splits * num_tokens, Idx[n_routed_experts]))
+    )
+
+    with Trace[TraceLevel.OP, target=context.target.device_kind_label()](
+        "mo.moe.sigmoid_gemv_router_single_group",
+        task_id=Int(context.device().id),
+    ):
+        comptime if use_mma:
+            # Each 16 rows read the weight again, so a large batch takes the
+            # matmul dispatch.
+            if num_tokens > _MMA_ROUTER_GEMV_MAX_TOKENS:
+                matmul[transpose_b=True](scores, hidden, gate_weight, context)
+            else:
+                comptime gemv = router_gemv_mma_kernel[
+                    hidden_type,
+                    weight_type,
+                    scores_type,
+                    scores.LayoutType,
+                    hidden.LayoutType,
+                    gate_weight.LayoutType,
+                    hidden_size,
+                    mma_threads,
+                    PDLLevel.ON,
+                ]
+                context.enqueue_function[gemv](
+                    scores,
+                    hidden,
+                    gate_weight,
+                    grid_dim=(n_routed_experts // 8, ceildiv(num_tokens, 16)),
+                    block_dim=mma_threads,
+                    attributes=pdl_launch_attributes(PDLLevel.ON),
+                )
+        else:
+            _enqueue_router_gemv_partials[n_routed_experts, num_splits](
+                partials, hidden, gate_weight, context
+            )
+        _single_group_router_on_partials[
+            n_routed_experts,
+            n_experts_per_tok,
+            norm_weights=norm_weights,
+            num_splits=num_splits,
+        ](
+            expert_indices,
+            expert_weights,
+            scores.as_imm(),
+            expert_bias,
+            routed_scaling_factor,
+            context,
+        )
+    _ = partials^
+
+
+def sigmoid_gemv_group_limited_router[
+    hidden_type: DType,
+    weight_type: DType,
+    bias_type: DType,
+    //,
+    n_routed_experts: Int,
+    n_experts_per_tok: Int,
+    n_groups: Int,
+    topk_group: Int,
+    norm_weights: Bool,
+    packed: Bool = False,
+](
+    expert_indices: TileTensor[mut=True, .int32, ...],
+    expert_weights: TileTensor[mut=True, weight_type, ...],
+    hidden: TileTensor[mut=False, hidden_type, ...],
+    gate_weight: TileTensor[mut=False, weight_type, ...],
+    expert_bias: TileTensor[mut=False, bias_type, ...],
+    routed_scaling_factor: Float32,
+    context: DeviceContext,
+    packed_p: Optional[
+        MutPointer[Scalar[weight_type], MutUntrackedOrigin]
+    ] = None,
+) raises:
+    """Runs the sigmoid group-limited MoE router, computing its gate GEMV.
+
+    Equivalent to `router_group_limited` on
+    `sigmoid(hidden.cast[weight_type]() @ gate_weight.T)`. The GEMV writes
+    partial dot products over hidden-dimension splits; the router adds them
+    and applies the sigmoid as it loads its scores, so no separate reduction
+    or sigmoid runs.
+
+    Parameters:
+        hidden_type: DType of the hidden states.
+        weight_type: DType of the gate weight, the scores and output weights.
+        bias_type: DType of the expert correction bias.
+        n_routed_experts: Total number of experts.
+        n_experts_per_tok: Experts selected per token.
+        n_groups: Number of expert groups.
+        topk_group: Groups kept per token.
+        norm_weights: If True, normalize selected weights to sum to 1 before
+            applying routed_scaling_factor.
+        packed: Also write `packed_p`.
+
+    Inputs:
+        expert_indices: Output expert indices. Shape: [num_tokens, n_experts_per_tok].
+        expert_weights: Output expert weights. Shape: [num_tokens, n_experts_per_tok].
+        hidden: Hidden states. Shape: [num_tokens, hidden_size].
+        gate_weight: Router weight. Shape: [n_routed_experts, hidden_size].
+        expert_bias: Per-expert correction bias used for selection only.
+        routed_scaling_factor: Scalar multiplied into every output weight.
+        context: The device context.
+        packed_p: With `packed`, the `[num_tokens, 2 * n_experts_per_tok]`
+            output of each token's ids, as `weight_type`, then its weights.
+    """
+    comptime assert (
+        context.target.is_gpu()
+    ), "Sigmoid GEMV group-limited router is only supported on GPU"
+    # TODO(GEX-3342): the warp bitonic top-k is wrong on Metal.
+    comptime assert (
+        not context.target.is_apple_gpu()
+    ), "Sigmoid GEMV group-limited router is not supported on Apple GPUs"
+    comptime assert gate_weight.static_shape[0] == n_routed_experts
+    comptime num_splits = _router_gemv_num_splits[gate_weight.static_shape[1]]
+
+    var num_tokens = Int(hidden.dim(0))
+    if num_tokens == 0:
+        return
+
+    var partials = context.enqueue_create_buffer[weight_type](
+        num_splits * num_tokens * n_routed_experts
+    )
+    var scores = TileTensor(
+        partials,
+        row_major((num_splits * num_tokens, Idx[n_routed_experts])),
+    ).as_imm()
+
+    def load_scores[
+        width: Int
+    ](coords: Coord) {var scores} -> SIMD[weight_type, width]:
+        comptime assert (
+            coords.rank == 2
+        ), "the expert-scores lambda contract is rank 2"
+        var tokens = Int(scores.dim(0)) // num_splits
+        var score = scores.load[width=width](coords)
+        comptime for split in range(1, num_splits):
+            score += scores.load[width=width](
+                (split * tokens + Int(coords[0]), Int(coords[1]))
+            )
+        return sigmoid(score)
+
+    with Trace[TraceLevel.OP, target=context.target.device_kind_label()](
+        "mo.moe.sigmoid_gemv_router_group_limited",
+        task_id=Int(context.device().id),
+    ):
+        _enqueue_router_gemv_partials[n_routed_experts, num_splits](
+            partials, hidden, gate_weight, context
+        )
+        router_group_limited[
+            n_routed_experts,
+            n_experts_per_tok,
+            n_groups,
+            topk_group,
+            norm_weights,
+            packed=packed,
+        ](
+            expert_indices,
+            expert_weights,
+            row_major((num_tokens, Idx[n_routed_experts])),
+            load_scores,
+            expert_bias,
+            routed_scaling_factor,
+            context,
+            packed_p,
+        )
+    _ = partials^
+
+
+comptime _ROUTER_GEMV_WARP_MAX_TOKENS = 16
+"""The most tokens the router GEMV runs with one warp per (expert, split)
+pair; larger batches use shared-memory tiles."""
+
+
+comptime _router_gemv_num_splits[
+    hidden_size: Int
+] = 16 if hidden_size % 64 == 0 else (
+    8 if hidden_size % 32
+    == 0 else (
+        4 if hidden_size % 16 == 0 else (2 if hidden_size % 8 == 0 else 1)
+    )
+)
+"""The most hidden-dimension splits of the router GEMV, up to 16, that leave
+every slice a whole number of 4-wide vectors."""
+
+
+def _enqueue_router_gemv_partials[
+    hidden_type: DType,
+    weight_type: DType,
+    accum_type: DType,
+    //,
+    n_routed_experts: Int,
+    num_splits: Int,
+](
+    partials: DeviceBuffer[accum_type],
+    hidden: TileTensor[mut=False, hidden_type, ...],
+    gate_weight: TileTensor[mut=False, weight_type, ...],
+    context: DeviceContext,
+) raises:
+    """Writes `num_splits` stacked `[num_tokens, n_routed_experts]` blocks of
+    partial gate dot products, one per hidden-dimension split, to `partials`.
+
+    The products and their sums are in the dtype of `partials`: the weight's
+    dtype or float32.
+    """
+    comptime hidden_size = gate_weight.static_shape[1]
     comptime tile_tokens = 16
     comptime tile_experts = 16
     comptime assert n_routed_experts % tile_experts == 0
@@ -2519,60 +3452,60 @@ def sigmoid_gemv_single_group_router[
     ]() <= 48 * 1024, "hidden_size slice does not fit in shared memory"
     comptime gemv_threads = tile_tokens * tile_experts
 
-    var partials = context.enqueue_create_buffer[weight_type](
-        num_splits * num_tokens * n_routed_experts
-    )
+    var num_tokens = Int(hidden.dim(0))
     var partials_by_split = TileTensor(
         partials,
         row_major((Idx[num_splits], num_tokens, Idx[n_routed_experts])),
     )
-
-    with Trace[TraceLevel.OP, target=context.target.device_kind_label()](
-        "mo.moe.sigmoid_gemv_router_single_group",
-        task_id=Int(context.device().id),
-    ):
-        comptime gemv = router_gemv_partials_kernel[
+    if num_tokens <= _ROUTER_GEMV_WARP_MAX_TOKENS:
+        comptime warp_threads = 256
+        comptime warps = warp_threads // WARP_SIZE
+        comptime gemv_warp = router_gemv_partials_warp_kernel[
             hidden_type,
             weight_type,
+            accum_type,
             partials_by_split.LayoutType,
             hidden.LayoutType,
             gate_weight.LayoutType,
+            n_routed_experts,
             hidden_size,
             num_splits,
-            tile_tokens,
-            tile_experts,
-            gemv_threads,
+            warp_threads,
         ]
-        context.enqueue_function[gemv](
+        context.enqueue_function[gemv_warp](
             partials_by_split,
             hidden,
             gate_weight,
-            grid_dim=(
-                n_routed_experts // tile_experts,
-                num_splits,
-                ceildiv(num_tokens, tile_tokens),
-            ),
-            block_dim=gemv_threads,
+            grid_dim=ceildiv(n_routed_experts * num_splits, warps),
+            block_dim=warp_threads,
             attributes=pdl_launch_attributes(PDLLevel.ON),
         )
-
-        _single_group_router_on_partials[
-            n_routed_experts,
-            n_experts_per_tok,
-            norm_weights=norm_weights,
-            num_splits=num_splits,
-        ](
-            expert_indices,
-            expert_weights,
-            TileTensor(
-                partials,
-                row_major((num_splits * num_tokens, Idx[n_routed_experts])),
-            ).as_imm(),
-            expert_bias,
-            routed_scaling_factor,
-            context,
-        )
-    _ = partials^
+        return
+    comptime gemv = router_gemv_partials_kernel[
+        hidden_type,
+        weight_type,
+        accum_type,
+        partials_by_split.LayoutType,
+        hidden.LayoutType,
+        gate_weight.LayoutType,
+        hidden_size,
+        num_splits,
+        tile_tokens,
+        tile_experts,
+        gemv_threads,
+    ]
+    context.enqueue_function[gemv](
+        partials_by_split,
+        hidden,
+        gate_weight,
+        grid_dim=(
+            n_routed_experts // tile_experts,
+            num_splits,
+            ceildiv(num_tokens, tile_tokens),
+        ),
+        block_dim=gemv_threads,
+        attributes=pdl_launch_attributes(PDLLevel.ON),
+    )
 
 
 @__llvm_metadata(
@@ -2602,9 +3535,9 @@ def sink_gate_router_kernel[
     sink_weights: TileTensor[
         mut=True, dtype, SinkWeightsLayoutType, MutAnyOrigin
     ],
-    logits: TileTensor[dtype, LogitsLayoutType, ImmutAnyOrigin],
-    expert_bias: TileTensor[bias_type, ExpertBiasLayoutType, ImmutAnyOrigin],
-    global_scale: TileTensor[.float32, GlobalScaleLayoutType, ImmutAnyOrigin],
+    logits: TileTensor[dtype, LogitsLayoutType, ImmAnyOrigin],
+    expert_bias: TileTensor[bias_type, ExpertBiasLayoutType, ImmAnyOrigin],
+    global_scale: TileTensor[.float32, GlobalScaleLayoutType, ImmAnyOrigin],
     route_scale: Float32,
 ):
     """Fused sigmoid-gate MoE router with always-on sink (shared-expert) lanes.
@@ -3101,10 +4034,10 @@ def eplb_remap_kernel[
     hash_decorrelate: Bool,
 ](
     phy_idx: TileTensor[mut=True, .int32, PhyIdxLayoutType, MutAnyOrigin],
-    router_idx: TileTensor[.int32, RouterIdxLayoutType, ImmutAnyOrigin],
-    logcnt: TileTensor[.int32, LogcntLayoutType, ImmutAnyOrigin],
-    log2phy: TileTensor[.int32, Log2phyLayoutType, ImmutAnyOrigin],
-    layer_idx: TileTensor[.int32, LayerIdxLayoutType, ImmutAnyOrigin],
+    router_idx: TileTensor[.int32, RouterIdxLayoutType, ImmAnyOrigin],
+    logcnt: TileTensor[.int32, LogcntLayoutType, ImmAnyOrigin],
+    log2phy: TileTensor[.int32, Log2phyLayoutType, ImmAnyOrigin],
+    layer_idx: TileTensor[.int32, LayerIdxLayoutType, ImmAnyOrigin],
 ):
     """Fused EPLB per tile_token rows of router idx; one thread per (n,k) element.
     Each block cooperatively caces the current layer's logcnt and log2phy slices in
@@ -3178,17 +4111,15 @@ def eplb_remap_kernel[
 
     var tid = thread_idx.x
 
-    var smem_cnt = unsafe_stack_allocation[
-        num_log,
-        DType.int32,
-        address_space=.SHARED,
-    ]()
+    @__address_space(.shared)
+    var smem_cnt_storage = Array[Int32, num_log](uninitialized=True)
+    var smem_cnt = smem_cnt_storage.unsafe_ptr()
 
-    var smem_phy = unsafe_stack_allocation[
-        num_log * max_replicas,
-        DType.int32,
-        address_space=.SHARED,
-    ]()
+    @__address_space(.shared)
+    var smem_phy_storage = Array[Int32, num_log * max_replicas](
+        uninitialized=True
+    )
+    var smem_phy = smem_phy_storage.unsafe_ptr()
 
     # Release right after the wait; dependents wait for this kernel to finish
     # before they read what it writes (see `PDL`).

@@ -15,8 +15,15 @@
 
 from max import functional as F
 from max.dtype import DType
-from max.nn._graph_ops import _moe_sigmoid_gemv_router
+from max.nn._graph_ops import (
+    _mixed_gemv_epilogue,
+    _moe_sigmoid_gemv_router,
+    _router_gate_mixed_gemv,
+)
 from max.nn._graph_ops import grouped_matmul_ragged as _grouped_matmul_ragged
+from max.nn._graph_ops import (
+    grouped_matmul_weight_only as _grouped_matmul_weight_only,
+)
 from max.nn._graph_ops import moe_create_indices as _moe_create_indices
 from max.nn._graph_ops import (
     moe_create_indices_packed as _moe_create_indices_packed,
@@ -26,12 +33,15 @@ from max.nn._graph_ops import (
     moe_router_group_limited as _moe_router_group_limited,
 )
 from max.nn._graph_ops import (
+    moe_sigmoid_gemv_group_limited_router_packed as _moe_sigmoid_gemv_glr_packed,
+)
+from max.nn._graph_ops import (
     moe_single_group_router_packed as _moe_single_group_router_packed,
 )
 from max.nn._graph_ops.ep import fused_silu as _fused_silu
 from max.nn._graph_ops.ep import fused_silu_quantized as _fused_silu_quantized
 from max.nn.activation import GatedActivation
-from max.tensor.sharding import Sharded, Unknown
+from max.tensor.sharding import Sharded, Unknown, match_operand_placement
 from max.tensor.sharding.action import AxisAssignment
 from max.tensor.sharding.cost import P, R
 from max.tensor.sharding.types import TensorLayout
@@ -80,6 +90,42 @@ grouped_matmul_ragged = F.functional(
 )
 
 
+def grouped_matmul_weight_only_rule(
+    hidden_states: TensorLayout,
+    weight: TensorLayout,
+    weight_scales: TensorLayout,
+    expert_start_indices: TensorLayout,
+    expert_ids: TensorLayout,
+    expert_scales: TensorLayout | None = None,
+    out_type: DType = DType.bfloat16,
+) -> list[AxisAssignment]:
+    """Strategies for the packed-weight MoE matmul ``hidden_states @ weight.T``.
+
+    ``weight`` is ``[num_experts, N, K]`` for MXFP8 and
+    ``[num_experts, N, K // 2]`` for NVFP4, and ``weight_scales`` holds one
+    block scale per ``N`` row, so the two shard the same way. The output is
+    ``[tokens, N]``; the per-expert metadata stays ``Replicated``.
+
+    There is no row-parallel strategy: the packed weight and its scales split
+    the contraction axis at different granularities (``K // 2`` and
+    ``K // 16`` for NVFP4), so that split needs a kernel that reduces a
+    partial contraction first.
+    """
+    per_expert = (R,) if expert_scales is not None else ()
+    return [
+        AxisAssignment((R, R, R, R, R, *per_expert), (R,)),
+        # Column-parallel: weight's N (out) axis sharded -> output's N axis.
+        AxisAssignment(
+            (R, Sharded(1), Sharded(1), R, R, *per_expert), (Sharded(1),)
+        ),
+    ]
+
+
+grouped_matmul_weight_only = F.functional(
+    _grouped_matmul_weight_only, rule=grouped_matmul_weight_only_rule
+)
+
+
 def _moe_create_indices_rule(
     lhs: TensorLayout,
     num_local_experts: int,
@@ -110,17 +156,20 @@ def moe_finalize_rule(
     restore_token_order: TensorLayout,
     router_weight: TensorLayout,
     out_type: DType,
+    valid_rows: TensorLayout | None = None,
 ) -> list[AxisAssignment]:
     """Strategies for ``moe_finalize``: linear in ``down_projs``.
 
     The weighted row sum keeps ``down_projs``' hidden-axis sharding and
-    passes a partial sum through. ``restore_token_order`` and
-    ``router_weight`` are per-token routing state, always ``Replicated``.
+    passes a partial sum through. ``restore_token_order``,
+    ``router_weight`` and ``valid_rows`` are per-token routing state, always
+    ``Replicated``.
     """
+    routing = (R, R) if valid_rows is None else (R, R, R)
     return [
-        AxisAssignment((R, R, R), (R,)),
-        AxisAssignment((Sharded(1), R, R), (Sharded(1),)),
-        AxisAssignment((P, R, R), (P,)),
+        AxisAssignment((R, *routing), (R,)),
+        AxisAssignment((Sharded(1), *routing), (Sharded(1),)),
+        AxisAssignment((P, *routing), (P,)),
     ]
 
 
@@ -169,10 +218,22 @@ def _moe_sigmoid_gemv_router_rule(
     n_experts_per_tok: int,
     norm_weights: bool,
     routed_scaling_factor: float,
+    scores_dtype: DType | None = None,
 ) -> list[AxisAssignment]:
-    # Sigmoid and top-k need the full gate dot product on every device, so
-    # this op runs on replicated inputs rather than on contraction shards.
-    return [AxisAssignment((R, R, R), (R, R))]
+    """Strategies for ``moe_sigmoid_gemv_router``: routing follows the rows.
+
+    Sigmoid and top-k need each row's full gate dot product, so the gate
+    weight and the correction bias are replicated and the hidden axis is
+    never split. Routing is per row: a replicated activation gives
+    replicated expert ids and weights, and a row-sharded one gives each
+    device the routing of its own rows. As for ``router_gate_mixed_gemv``,
+    no other placement has a row, so under the default policy the call
+    raises ``ShardingError`` rather than labelling the routing wrongly.
+    """
+    return [
+        AxisAssignment((R, R, R), (R, R)),
+        AxisAssignment((Sharded(0), R, R), (Sharded(0), Sharded(0))),
+    ]
 
 
 moe_sigmoid_gemv_router = F.functional(
@@ -180,14 +241,82 @@ moe_sigmoid_gemv_router = F.functional(
 )
 
 
+def router_gate_mixed_gemv_rule(
+    hidden_states: TensorLayout,
+    gate_weight: TensorLayout,
+    max_m: int,
+    precise_max_m: int,
+) -> list[AxisAssignment]:
+    """Strategies for ``router_gate_mixed_gemv``: logits follow the activation.
+
+    The gate weight is a replicated graph constant, so the projection is
+    linear in ``hidden_states`` alone: a replicated activation gives
+    replicated logits, and a row-sharded one gives each device the logits of
+    its own rows. No other placement is sound -- an activation sharded on its
+    hidden axis would need a partial sum, and a gate weight sharded by expert
+    would leave each device holding its own experts' logits -- and no row
+    keeps either in place: every row names a replicated gate weight, and
+    neither names an activation sharded on its hidden axis. Satisfying a row
+    therefore moves that operand (a gather of the weight, a re-shard of the
+    activation), which the default policy refuses to do automatically, so the
+    call raises ``ShardingError`` rather than labelling the logits wrongly.
+
+    ``max_m`` and ``precise_max_m`` bound the row window the op runs its
+    fused launch over; neither changes a placement.
+    """
+    return [
+        AxisAssignment((R, R), (R,)),
+        AxisAssignment((Sharded(0), R), (Sharded(0),)),
+    ]
+
+
+# The gate weight is replicated, so each device projects only its own rows:
+# the logits take the activation's placement and no rank gathers another's.
+router_gate_mixed_gemv = F.functional(
+    _router_gate_mixed_gemv, rule=router_gate_mixed_gemv_rule
+)
+
+# The epilogue GEMV runs on the placement of the activation it reads, which is
+# what a column-parallel projection's output keeps.
+mixed_gemv_epilogue = F.functional(
+    _mixed_gemv_epilogue,
+    rule=match_operand_placement(_mixed_gemv_epilogue, "hidden_states"),
+)
+
+
+def _moe_sigmoid_gemv_group_limited_router_packed_rule(
+    hidden_states: TensorLayout,
+    gate_weight: TensorLayout,
+    expert_bias: TensorLayout,
+    n_experts_per_tok: int,
+    n_groups: int,
+    topk_group: int,
+    norm_weights: bool,
+    routed_scaling_factor: float,
+) -> list[AxisAssignment]:
+    # As for `moe_sigmoid_gemv_router`: every device needs the full gate dot
+    # product.
+    return [AxisAssignment((R, R, R), (R,))]
+
+
+moe_sigmoid_gemv_group_limited_router_packed = F.functional(
+    _moe_sigmoid_gemv_glr_packed,
+    rule=_moe_sigmoid_gemv_group_limited_router_packed_rule,
+)
+
+
 __all__ = [
     "fused_silu",
     "fused_silu_quantized",
     "grouped_matmul_ragged",
+    "grouped_matmul_weight_only",
+    "mixed_gemv_epilogue",
     "moe_create_indices",
     "moe_create_indices_packed",
     "moe_finalize",
     "moe_router_group_limited",
+    "moe_sigmoid_gemv_group_limited_router_packed",
     "moe_sigmoid_gemv_router",
     "moe_single_group_router_packed",
+    "router_gate_mixed_gemv",
 ]

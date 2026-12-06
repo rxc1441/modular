@@ -460,6 +460,52 @@ struct List[T: AnyType, /](
         self._len = length
         _ = self._storage.storage().unsafe_init_with(fill_with)
 
+    # TODO(MOCO-4470): Merge into the non-raising overload above once a
+    # non-raising closure can be called as `raises E` with `E` bound to
+    # `Never`.
+    # TODO(https://github.com/modular/modular/issues/7637): Drop `Movable` from
+    # the `T` constraint once a raising call can construct its result in
+    # place behind a `Pointer`, and a raising closure can return a
+    # non-`Movable` type (https://github.com/modular/modular/issues/7636).
+    @inline(.always)
+    def __init__[
+        E: AnyType, //
+    ](
+        out self, *, length: Int, fill_with: Some[def(Int) raises E -> Self.T]
+    ) raises E where conforms_to(Self.T, Movable & Deinitable):
+        """Constructs a list by calling `fill_with(i)` for each index `i`,
+        where `fill_with` can raise.
+
+        If `fill_with` raises, the list destroys the elements it already
+        holds, frees its memory, and propagates the error.
+
+        Parameters:
+            E: The type of error that `fill_with` raises.
+
+        Args:
+            length: The requested length of the list.
+            fill_with: A function called with each index in `[0, length)`,
+                whose result is written to that position.
+
+        Raises:
+            E: If `fill_with` raises for any index.
+
+        Examples:
+
+        ```mojo
+        def num(i: Int) raises -> Int:
+            raise "error"
+
+        try:
+            var numbers = List(length=3, fill_with=num)
+        except e:
+            print(e)  # error
+        ```
+        """
+        self = Self(capacity=length)
+        for i in range(length):
+            self.append(fill_with(i))
+
     @inline(.always)
     def __init__(
         out self, var *values: Self.T, __list_literal__: NoneType
@@ -604,6 +650,7 @@ struct List[T: AnyType, /](
             index += 1
         return True
 
+    @stable(since="1.3")
     def __hash__[
         H: Hasher
     ](self, mut hasher: H) where conforms_to(Self.T, Hashable):
@@ -721,6 +768,9 @@ struct List[T: AnyType, /](
         """
         return {self^, 0}
 
+    # Without this, a call through a mutable `ref self` counts as a write to
+    # the list and invalidates its existing pointers and views. This is safe
+    # because creating an iterator does not change the list or its elements.
     def __iter__(ref self) -> Self.IteratorType[origin_of(self)]:
         """Iterate over elements of the list, returning immutable references.
 
@@ -731,8 +781,12 @@ struct List[T: AnyType, /](
         comptime assert conforms_to(
             Self.T, Copyable
         ), "List iteration requires the element to be `Copyable`."
-        return _ListIter(0, self.unsafe_ptr(), self._len)
+        return _ListIter(0, self._storage_ptr(), self._len)
 
+    # Without this, a call through a mutable `ref self` counts as a write to
+    # the list and invalidates its existing pointers and views. This is safe
+    # because creating a reverse iterator does not change the list or its
+    # elements.
     def __reversed__(
         ref self,
     ) -> _ListIter[Self.T, origin_of(self), False] where conforms_to(
@@ -743,7 +797,9 @@ struct List[T: AnyType, /](
         Returns:
             A reversed iterator of immutable references to the list elements.
         """
-        return _ListIter[forward=False](len(self), self.unsafe_ptr(), self._len)
+        return _ListIter[forward=False](
+            len(self), self._storage_ptr(), self._len
+        )
 
     # ===-------------------------------------------------------------------===#
     # Trait implementations
@@ -808,7 +864,7 @@ struct List[T: AnyType, /](
             fmt.TypeNames[Self.T](),
         ).fields(write_fields)
 
-    comptime _KgenNichedFieldName = "_storage".value
+    comptime _kgen_niched_field_name = "_storage".value
 
     # ===-------------------------------------------------------------------===#
     # Methods
@@ -908,6 +964,7 @@ struct List[T: AnyType, /](
         self._storage.storage()._unchecked_get(self._len).unsafe_write(value^)
         self._len += 1
 
+    @__unsafe_nested_origins_read_only
     @inline(.always)
     @stable(since="1.2")
     def insert(
@@ -1228,7 +1285,8 @@ struct List[T: AnyType, /](
             With no new value provided, the new length must be smaller than or
             equal to the current one. Elements at the end are discarded.
 
-            Calls abort() if the new length is larger than the current length.
+            Calls abort() if the new length is larger than the current length,
+            or if the new length is negative.
 
         Examples:
 
@@ -1244,6 +1302,13 @@ struct List[T: AnyType, /](
                 " current size. If you want to make the List bigger, provide a"
                 " value to fill the new slots with. If not, make sure the new"
                 " size is smaller than the current size."
+            )
+
+        if new_length < 0:
+            abort(
+                t"You are calling List.shrink with a negative value:"
+                t" {new_length}. The new size must be in the range [0,"
+                t" {len(self)}]."
             )
 
         Span(self)._unchecked_subspan(
@@ -1277,6 +1342,9 @@ struct List[T: AnyType, /](
             earlier_idx += 1
             later_idx -= 1
 
+    # Without this, a call through a mutable `ref self` counts as a write to
+    # the list and invalidates its existing pointers and views. This is safe
+    # because the search only reads the list and compares its elements.
     def try_index(
         ref self,
         value: Self.T,
@@ -1306,7 +1374,7 @@ struct List[T: AnyType, /](
         var start_normalized = start
 
         var stop_normalized: Int
-        if case .Some(stop_value) = stop:
+        if case .some(stop_value) = stop:
             stop_normalized = stop_value
         else:
             # Default end
@@ -1325,6 +1393,9 @@ struct List[T: AnyType, /](
                 return i
         return None
 
+    # Without this, a call through a mutable `ref self` counts as a write to
+    # the list and invalidates its existing pointers and views. This is safe
+    # because the search only reads the list and compares its elements.
     def index(
         ref self,
         value: Self.T,
@@ -1354,11 +1425,11 @@ struct List[T: AnyType, /](
         print(my_list.index(2)) # prints `1`
         ```
         """
-        match self.try_index(value, start=start, stop=stop):
-            case .Some(index):
-                return index
-            case .None:
-                raise "ValueError: Given element is not in list"
+        guard case .some(index) = self.try_index(
+            value, start=start, stop=stop
+        ) else:
+            raise "ValueError: Given element is not in list"
+        return index
 
     @stable(since="1.2")
     def clear(
@@ -1461,7 +1532,6 @@ struct List[T: AnyType, /](
             ].copy(),
         )
 
-    @__unsafe_nested_origins_read_only
     @stable(since="1.0")
     @inline(.always)
     def __getitem__(
@@ -1495,11 +1565,10 @@ struct List[T: AnyType, /](
         """
         var start, end = check_slice_bounds(slice, len(self))
         return {
-            unsafe_ptr = self._unsafe_interior_ptr().unsafe_offset(start),
+            unsafe_ptr = self.unsafe_ptr().unsafe_offset(start),
             length = end - start,
         }
 
-    @__unsafe_nested_origins_read_only
     @inline(.always)
     def __getitem__(
         ref self, idx: IntLiteral, /
@@ -1521,7 +1590,6 @@ struct List[T: AnyType, /](
         return self.unsafe_get(index(idx))
 
     @stable(since="1.0")
-    @__unsafe_nested_origins_read_only
     @inline(.always)
     def __getitem__(
         ref self, idx: Int, /
@@ -1544,7 +1612,6 @@ struct List[T: AnyType, /](
         check_bounds(idx, length=len(self))
         return self.unsafe_get(index(idx))
 
-    @__unsafe_nested_origins_read_only
     @inline(.always)
     def __getitem__(
         ref self, idx: Some[Indexer]
@@ -1567,7 +1634,6 @@ struct List[T: AnyType, /](
         check_bounds(index(idx), length=len(self))
         return self.unsafe_get(index(idx))
 
-    @__unsafe_nested_origins_read_only
     @inline(.always)
     def unsafe_get(
         ref self, idx: Int
@@ -1591,7 +1657,7 @@ struct List[T: AnyType, /](
             list. Instead, do `my_list.unsafe_get(len(my_list) - 1)`.
         """
         check_bounds[cpu_default=False](idx, length=len(self))
-        return self._unsafe_interior_ptr().unsafe_offset(idx)[]
+        return self.unsafe_ptr().unsafe_offset(idx)[]
 
     @inline(.always)
     def unsafe_set(
@@ -1665,26 +1731,31 @@ struct List[T: AnyType, /](
         )
         Span(self).unsafe_swap_elements(elt_idx_1, elt_idx_2)
 
+    # TODO: Give list iterators and `Span(List)` the interior origin, then
+    # remove this.
     @inline(.always)
-    def _unsafe_interior_ptr[
-        origin: Origin,
-        //,
-    ](ref[origin] self) -> Pointer[Self.T, Self._InteriorOrigin[origin]]:
-        return Pointer(
-            to=self.unsafe_ptr()._get_ref_with_unsafe_interior_origin[
-                "element", origin
-            ]()
-        )
-
-    def unsafe_ptr[
+    def _storage_ptr[
         origin: Origin,
         //,
     ](ref[origin] self) -> Pointer[Self.T, origin]:
+        return self._storage.unsafe_ptr().unsafe_origin_cast[origin]()
+
+    # Without this, a call through a mutable `ref self` counts as a write to
+    # the list and invalidates its existing pointers and views. This is safe
+    # because forming a pointer does not change the list or its elements.
+    def unsafe_ptr[
+        origin: Origin,
+        //,
+    ](ref[origin] self) -> Pointer[Self.T, Self._InteriorOrigin[origin]]:
         """Retrieves a pointer to the underlying memory, or a dangling pointer
         if the `List` has not yet allocated.
 
         You should use the `len` of this `List` to determine if the pointer
         is valid for reads and writes.
+
+        The pointer carries the list's interior origin. Reassigning the list
+        or calling a `mut self` method on it, such as `append()`, can move its
+        storage, so the compiler rejects any use of the pointer after that.
 
         Parameters:
             origin: The origin of the `List`.
@@ -1692,12 +1763,16 @@ struct List[T: AnyType, /](
         Returns:
             The pointer to the underlying memory.
         """
-        return self._storage.unsafe_ptr().unsafe_origin_cast[origin]()
+        return Pointer(
+            to=self._storage.unsafe_ptr()._get_ref_with_unsafe_interior_origin[
+                "element", origin
+            ]()
+        )
 
     @inline(.always)
     def _unsafe_next_uninit_ptr(
         ref self,
-    ) -> Pointer[Self.T, origin_of(self)]:
+    ) -> Pointer[Self.T, Self._InteriorOrigin[origin_of(self)]]:
         """Retrieves a pointer to the next uninitialized element position.
 
         Safety:

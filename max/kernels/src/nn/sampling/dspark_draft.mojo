@@ -62,7 +62,6 @@ from layout import (
     TensorLayout,
     TensorEngine,
     TileTensor,
-    coord_to_index_list,
 )
 
 comptime _DRAFT_CLUSTER_MAX = 4
@@ -139,7 +138,7 @@ struct _DraftBest(Defaultable, TrivialRegisterPassable):
     var index: Int32
 
     def __init__(out self):
-        self.value = -Float32.MAX
+        self.value = -Float32.max
         self.index = Int32(0)
 
     @inline(.always)
@@ -169,12 +168,12 @@ def _draft_warp_reduce(val: _DraftBest) -> _DraftBest:
 def _draft_block_reduce[block_size: Int](val: _DraftBest) -> _DraftBest:
     """Picks the block's best; valid in thread 0."""
     comptime n_warps = block_size // WARP_SIZE
-    var w_value = unsafe_stack_allocation[
-        n_warps, Float32, address_space=.SHARED
-    ]()
-    var w_index = unsafe_stack_allocation[
-        n_warps, Int32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var w_value_storage = Array[Float32, n_warps](uninitialized=True)
+    var w_value = w_value_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var w_index_storage = Array[Int32, n_warps](uninitialized=True)
+    var w_index = w_index_storage.unsafe_ptr()
 
     var res = _draft_warp_reduce(val)
     if lane_id() == 0:
@@ -228,8 +227,8 @@ def DSparkDraftSampleClusterKernel[
         dtype, LogitsLayoutType, logits_origin, Engine=LogitsEngine
     ],
     bias: TileTensor[.float32, BiasLayoutType, bias_origin, Engine=BiasEngine],
-    temperature: ImmPointer[Float32, ImmutAnyOrigin],
-    seed: ImmPointer[UInt64, ImmutAnyOrigin],
+    temperature: ImmPointer[Float32, ImmAnyOrigin],
+    seed: ImmPointer[UInt64, ImmAnyOrigin],
     out_tokens: TileTensor[
         mut=True, .int64, TokensLayoutType, MutAnyOrigin, Engine=TokensEngine
     ],
@@ -260,12 +259,12 @@ def DSparkDraftSampleClusterKernel[
     var vec_begin = min(rank * slice_vec, n_vec)
     var vec_end = min(vec_begin + slice_vec, n_vec)
 
-    var smem = external_memory[Float32, address_space=.SHARED, alignment=16]()
+    var smem = external_memory[Float32, address_space=.shared, alignment=16]()
     var cluster_slot = unsafe_stack_allocation[
         2 * _DRAFT_SLOT_FLOATS,
         Float32,
         alignment=16,
-        address_space=.SHARED,
+        address_space=.shared,
     ]()
 
     wait_on_dependent_grids()
@@ -278,7 +277,7 @@ def DSparkDraftSampleClusterKernel[
     var bias_row = bias[bx : bx + 1, :]
 
     # Stage x and the running max. Each lane writes the slots it reads back.
-    var thread_max = -Float32.MAX
+    var thread_max = -Float32.max
     for i in range(vec_begin + tx, vec_end, _DRAFT_BLOCK):
         var v = (
             logits_row.load[width=_DRAFT_VEC]((Idx[0], i * _DRAFT_VEC)).cast[
@@ -353,12 +352,10 @@ def dspark_draft_sample_gpu[
     temperature: TileTensor[
         .float32,
         TemperatureLayoutType,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
         Engine=TemperatureEngine,
     ],
-    seed: TileTensor[
-        .uint64, SeedLayoutType, ImmutAnyOrigin, Engine=SeedEngine
-    ],
+    seed: TileTensor[.uint64, SeedLayoutType, ImmAnyOrigin, Engine=SeedEngine],
     out_tokens: TileTensor[
         mut=True, .int64, TokensLayoutType, MutAnyOrigin, Engine=TokensEngine
     ],
@@ -379,10 +376,10 @@ def dspark_draft_sample_gpu[
         Error: If the shapes disagree or a row does not fit the staging
             budget even at the widest cluster.
     """
-    var shape = coord_to_index_list(logits.layout.shape_coord())
-    var bias_shape = coord_to_index_list(bias.layout.shape_coord())
-    var rows = shape[0]
-    var d = shape[1]
+    var shape = logits.layout.shape_coord()
+    var bias_shape = bias.layout.shape_coord()
+    var rows = Int(shape[0])
+    var d = Int(shape[1])
 
     def trace_information() {imm} -> String:
         return String(";").join(
@@ -399,9 +396,9 @@ def dspark_draft_sample_gpu[
         Trace[TraceLevel.OP]._get_detail_str(trace_information),
         task_id=Int(ctx.device().id),
     ):
-        if bias_shape[0] != rows or bias_shape[1] != d:
+        if Int(bias_shape[0]) != rows or Int(bias_shape[1]) != d:
             raise Error("dspark_draft_sample: bias must be [rows, vocab]")
-        if Int(coord_to_index_list(dist.layout.shape_coord())[0]) != rows:
+        if Int(dist.layout.shape_coord()[0]) != rows:
             raise Error("dspark_draft_sample: dist must be [rows, vocab]")
         if d % _DRAFT_VEC != 0:
             raise Error(
@@ -427,6 +424,7 @@ def dspark_draft_sample_gpu[
                 _DRAFT_CLUSTER_MAX,
             )
 
+        @__allow_legacy_any_origin_fields
         def launch_cluster[cluster_size: Int]() raises {imm}:
             comptime kernel = DSparkDraftSampleClusterKernel[
                 dtype,

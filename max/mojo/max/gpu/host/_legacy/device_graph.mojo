@@ -41,9 +41,12 @@ from max._driver.max_license.device_context_dispatch.device_buffer import (
     DeviceContext,
     HostBuffer,
 )
-from max._driver.max_license.device_context_dispatch.function import (
+from max._driver.max_license.device_context_dispatch.device_function import (
     DeviceExternalFunction,
     DeviceFunction,
+)
+from max._driver.max_license.device_context_dispatch.backend_selection import (
+    HAL_DEVICE_CONTEXT,
 )
 from max.runtime.async_value import AnyAsyncValueRef
 
@@ -244,7 +247,7 @@ struct LegacyStableAddr(TrivialRegisterPassable):
     `DeviceGraph.replay_collective()` published with
     `DeviceGraphBuilder.place_stable()`. A view over a slot must therefore read
     the data pointer when it is used rather than when it is constructed; see
-    `StableTensor` in the `extensibility` package.
+    `stable_tile_tensor()` in the `extensibility` package.
 
     Both pointer layers are device addresses. The slot lives in device memory
     so that graphs on other devices can read it, and it holds a device data
@@ -363,12 +366,11 @@ struct LegacyDeviceGraphCache(Movable):
         inputs: VariadicPack[
             origin=origin, element_trait=LegacyDeviceGraphInput, False, *Ts
         ],
-        ctx: LegacyDeviceContext.Optional = LegacyDeviceContext.NoneValue,
     ) -> String:
         var key = Self._closure_key(build)
 
-        if case .Some(ctx) = ctx:
-            key.write(t"Device({ctx.device().id})", "|")
+        # if case .some(ctx) = ctx:
+        #     key.write(t"Device({ctx.device().id})", "|")
 
         # Every contribution is separated, so no set of inputs can spell the
         # same key as a different set by running together -- inputs writing
@@ -706,6 +708,10 @@ struct LegacyDeviceGraph(ImplicitlyCopyable, Writable):
             ctx.synchronize()
         ```
         """
+        comptime guard not HAL_DEVICE_CONTEXT else:
+            raise Error(
+                "device graphs are unsupported by the HAL DeviceContext"
+            )
         # const char *AsyncRT_DeviceGraph_replay(DeviceGraph *graph)
         _checked(
             external_call[
@@ -749,6 +755,10 @@ struct LegacyDeviceGraph(ImplicitlyCopyable, Writable):
             If publishing a slot, enqueuing a wait, replaying a graph, or
             synchronizing a context fails.
         """
+        comptime guard not HAL_DEVICE_CONTEXT else:
+            raise Error(
+                "device graphs are unsupported by the HAL DeviceContext"
+            )
         for graph in graphs:
             graph._patch_stable_addresses()
 
@@ -884,6 +894,10 @@ struct LegacyDeviceGraph(ImplicitlyCopyable, Writable):
             ctx.synchronize()
         ```
         """
+        comptime guard not HAL_DEVICE_CONTEXT else:
+            raise Error(
+                "device graphs are unsupported by the HAL DeviceContext"
+            )
         var result = Array[Optional[LegacyDeviceGraph], N]()
 
         # Slots are keyed by the collective alone: every device's graph, in
@@ -994,6 +1008,10 @@ struct LegacyDeviceGraph(ImplicitlyCopyable, Writable):
             ctx.synchronize()
         ```
         """
+        comptime guard not HAL_DEVICE_CONTEXT else:
+            raise Error(
+                "device graphs are unsupported by the HAL DeviceContext"
+            )
         var ctxs: Array[DeviceContext[], 1] = [ctx.assert_default_target()]
 
         def collective_key[n: Int]() {imm} -> String:
@@ -1071,6 +1089,10 @@ struct LegacyDeviceGraph(ImplicitlyCopyable, Writable):
             ctx.synchronize()
         ```
         """
+        comptime guard not HAL_DEVICE_CONTEXT else:
+            raise Error(
+                "device graphs are unsupported by the HAL DeviceContext"
+            )
         var result: _DeviceGraphBuilderPtr[mut=True] = {}
 
         # const char *AsyncRT_DeviceContext_createGraphBuilder(
@@ -1376,9 +1398,9 @@ struct LegacyDeviceGraphBuilder[arena_origin: ImmOrigin](Movable):
         The edge is unioned in (order is irrelevant: the dependency list is an
         unordered predecessor set).
         """
-        if case .Some(floor) = self._region_floor:
+        if case .some(floor) = self._region_floor:
             match self._last_node_id():
-                case .Some(last) if last > floor:
+                case .some(last) if last > floor:
                     # If the lst dependency is named in the dependencies list,
                     # then we don't need to merge. Merging would produce
                     # duplicated dependencies which some graph APIs reject.
@@ -1426,12 +1448,12 @@ struct LegacyDeviceGraphBuilder[arena_origin: ImmOrigin](Movable):
 
         Used internally by the public `add_*` methods to retrieve the
         handle of a node they just added; those call sites always expect
-        a `Some` result and unwrap via `.value()`. The handle is branded
+        a `some` result and unwrap via `.value()`. The handle is branded
         with the builder's `arena_origin` (a stable struct parameter), so it
         ties to the enclosing `DeviceGraph.create` scope.
         """
         var id = self._last_node_id()
-        if case .Some(id) = id:
+        if case .some(id) = id:
             return Self.Node(id)
         return None
 
@@ -1675,10 +1697,6 @@ struct LegacyDeviceGraphBuilder[arena_origin: ImmOrigin](Movable):
             block_dim, location=call_location()
         )
 
-        var inferred_func_attribute = self._ctx._func_attribute_for_launch(
-            func_attribute, shared_mem_bytes
-        )
-
         var gpu_kernel = self.context().compile_function[
             func,
             dump_asm=dump_asm,
@@ -1686,7 +1704,7 @@ struct LegacyDeviceGraphBuilder[arena_origin: ImmOrigin](Movable):
             link_options=link_options,
             _dump_sass=_dump_sass,
             _ptxas_info_verbose=_ptxas_info_verbose,
-        ](func_attribute=inferred_func_attribute)
+        ](func_attribute=func_attribute)
 
         return self.add_function(
             gpu_kernel,
@@ -2124,7 +2142,7 @@ struct LegacyDeviceGraphBuilder[arena_origin: ImmOrigin](Movable):
                 _DeviceBufferPtr[mut=True],
                 UInt64,
                 c_size_t,
-                Pointer[Int32, ImmutAnyOrigin],
+                Pointer[Int32, ImmAnyOrigin],
                 Int64,
             ](
                 self._handle,
@@ -2174,7 +2192,7 @@ struct LegacyDeviceGraphBuilder[arena_origin: ImmOrigin](Movable):
                 "AsyncRT_DeviceGraphBuilder_addEmpty",
                 _CString[],
                 _DeviceGraphBuilderPtr[mut=True],
-                Pointer[Int32, ImmutAnyOrigin],
+                Pointer[Int32, ImmAnyOrigin],
                 Int64,
             ](self._handle, dep_args.ids.as_unsafe_any_origin(), dep_args.count)
         )
@@ -2272,7 +2290,7 @@ struct LegacyDeviceGraphBuilder[arena_origin: ImmOrigin](Movable):
             # node carrying the incoming predecessors, so a downstream consumer
             # still waits for them.
             match self._last_node_id():
-                case .Some(last) if last > floor:
+                case .some(last) if last > floor:
                     result = Self.Node(last)
                 case _:
                     result = self.add_empty()

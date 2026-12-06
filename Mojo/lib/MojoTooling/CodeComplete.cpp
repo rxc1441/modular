@@ -149,8 +149,9 @@ struct CodeCompletionListener : public BaseCompletionListener {
 
     // Compute the viable imports for the given location.
     SmallVector<std::string> searchDirs;
-    shared.getModuleLoader().traverseImportDirectories(
-        completionBufferId, [&](StringRef dir) {
+    ModuleLoader &loader = shared.getModuleLoader();
+    loader.traverseImportDirectories(
+        loader.workingDirectoryFor(completionBufferId), [&](StringRef dir) {
           searchDirs.push_back(dir.str());
           return WalkResult::advance();
         });
@@ -334,7 +335,10 @@ struct CodeCompletionListener : public BaseCompletionListener {
     }
 
     CodeCompletionResult result(name, kind);
-    if (!decl->getToolingKindName().empty())
+    SharedState &sharedState = parserContext->getSharedState();
+    if (!decl->getToolingKindName().empty() &&
+        succeeded(
+            sharedState.getDeclResolver().resolveSignature(*decl, SMLoc())))
       result.documentation = getDeclFullMarkdownString(*decl);
     results.emplace_back(result);
   }

@@ -13,19 +13,25 @@
 """The scratch workspace a fused op's host code stages its own launches through.
 
 A fused graph op sometimes has to hand one kernel's output to a second kernel it
-runs itself, with no graph tensor in between: the grouped FP8 epilogue of
-`mo.composite.distributed.allreduce_add_rms_norm_quant_fp8` writes the normed
-rows and then quantizes them, and those rows are not a value the graph asked
-for. The signal buffer's per-rank scratch is not available for that: the
+runs itself, with no graph tensor in between: the chain arm of
+`mo.composite.distributed.allreduce_rms_norm_exit_concat` writes the reduced
+sum and then normalizes it, and that sum is not a value the graph asked for. The signal buffer's per-rank scratch is not available for that: the
 collectives stage through it themselves, so a region a kernel writes as its
 *output* would alias one they read.
 
 The workspace is one buffer per device, created on first use, grown
 geometrically past the largest request and then kept for the process's life.
-It is published through the compiler runtime's global cache the way
-`comm.multicast_window` publishes its window, so a pointer a captured graph
-baked in stays valid: a device graph capture records the launches, and nothing
+It is published through the compiler runtime's global cache, so a pointer a
+captured graph baked in stays valid: a device graph capture records the launches, and nothing
 here moves or frees what they were handed.
+
+The largest caller today bounds the workspace: the exit collective's chain
+arm stages a `[rows, cols]` sum whose row count is capped by the
+context-encoding batch budget (`max_batch_input_tokens`, 8192 by default),
+which at Kimi K3's 3584-wide float32 latent is 8192 x 3584 x 4 bytes
+= 112 MiB per device. A workspace that had to grow leaves its old buffer
+mapped (see `staging_workspace`), so a device can hold about twice that
+counting the live workspace and the old mappings growth left behind.
 
 A caller owns the workspace for one of its own launch sequences, on one device's
 stream at a time. That is what makes one region enough: the two launches that
@@ -90,7 +96,7 @@ def staging_workspace[
 
     var slot: Optional[Pointer[StagingSlot, MutUntrackedOrigin]]
     var grown = needed
-    if case .Some(cached) = _get_global_or_null(name):
+    if case .some(cached) = _get_global_or_null(name):
         var published = cached.unsafe_bitcast[StagingSlot]()
         if Int(published[].bytes) >= needed:
             return MutPointer[Scalar[dtype], MutUntrackedOrigin](
@@ -116,7 +122,7 @@ def staging_workspace[
     # handle is parked where no destructor reaches it.
     var park = alloc(AllocLayout[DeviceBuffer[dtype]].single()).unsafe_leak()
     park.unsafe_write(buf^)
-    if case .Some(published) = slot:
+    if case .some(published) = slot:
         published[].address = address
         published[].bytes = grown_elements * size_of[dtype]()
     return MutPointer[Scalar[dtype], MutUntrackedOrigin](

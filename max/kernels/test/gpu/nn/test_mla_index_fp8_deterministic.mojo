@@ -47,7 +47,7 @@ from std.memory import bitcast
 from std.random import rand, randn, seed
 from std.testing import assert_equal, assert_true
 
-from max.gpu.host import DeviceAttribute, DeviceContext
+from max.gpu.host import DeviceContext
 from kv_cache.paged_sparse_kv_index_remap import PagedKVRemap
 from kv_cache.types import KVCacheStaticParams, PagedKVCacheCollection
 from layout import Idx, TileTensor, row_major
@@ -99,7 +99,7 @@ struct RankedTopk(IndexerTopk):
         in_dtype: DType, RB: RowBound
     ](
         ctx: DeviceContext,
-        scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+        scores: ImmPointer[Scalar[in_dtype], ImmAnyOrigin],
         out_idxs: MutPointer[Int32, MutAnyOrigin],
         n: Int,
         k: Int,
@@ -252,9 +252,7 @@ def _run_case[
     # is the kernel family it takes; a case that drifted to another arm would
     # stop covering what it names.
     var stride = bound_len + q_len
-    var sm_count = ctx.device().get_attribute(
-        DeviceAttribute.MULTIPROCESSOR_COUNT
-    )
+    var sm_count = ctx.device().multiprocessor_count()
     var took: Int
     if total_q >= sm_count:
         took = ARM_FILLS_GPU
@@ -334,8 +332,8 @@ def _run_case[
         index_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
         scale_dtype_=DType.float32,
         quantization_granularity_=128,
@@ -402,8 +400,8 @@ def _run_case[
         mla_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var mla_collection = MLACollection(

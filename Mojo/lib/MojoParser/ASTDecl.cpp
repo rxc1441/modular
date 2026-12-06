@@ -103,7 +103,7 @@ ArgConvention ASTDecl::getArgConvention() const {
   assert(signature && "function argument must have a resolved signature");
   assert(static_cast<size_t>(argNumber) < signature.getNumArguments() &&
          "argument number is out of range");
-  if (signature.isPosVarArg(argNumber))
+  if (signature.isPosVarArg(argNumber) || signature.isPack(argNumber))
     return signature.getVariadicConvention(argNumber);
   return signature.getArgConventions()[argNumber];
 }
@@ -857,6 +857,13 @@ ASTDecl::collectTypeAndExtensions(ASTType type, llvm::SMLoc callLoc) {
   return result;
 }
 
+/// Returns the scope assumptions of `decl`'s parent, or True at the root.
+static TypedAttr getParentScopeAssumptions(const ASTDecl &decl) {
+  if (const ASTDecl *parent = decl.getParentDecl())
+    return parent->getScopeAssumptions();
+  return decl.getShared().noAssumptions;
+}
+
 void ASTDecl::takeDecls(ASTDecl &src) {
   if (src.isErroneous())
     setErroneous();
@@ -865,8 +872,12 @@ void ASTDecl::takeDecls(ASTDecl &src) {
       child->parentDecl = this;
   declsInScope = std::move(src.declsInScope);
   counter = src.counter;
-  assert(!knownAssumptions && "assumptions should be empty before overwriting");
-  knownAssumptions = std::move(src.knownAssumptions);
+  assert(!scopeAssumptions && "assumptions should be empty before overwriting");
+  assert((!src.scopeAssumptions ||
+          getParentScopeAssumptions(*this) == getParentScopeAssumptions(src)) &&
+         "moving assumptions under a parent with different assumptions");
+  scopeAssumptions = src.scopeAssumptions;
+  src.scopeAssumptions = {};
 }
 
 DenseMap<TraitSymbolAttr, std::pair<TraitSymbolAttr, SMLoc>> *
@@ -876,29 +887,23 @@ TypeScopeASTDecl::getTraitConformanceLineage(bool createIfMissing) {
   return traitConformanceLineage.get();
 }
 
-void ASTDecl::getKnownAssumptionsIncludingParents(
-    SmallVectorImpl<ConstraintAttr> &assumptions) const {
-  const ASTDecl *decl = this;
-  while (decl) {
-    if (decl->knownAssumptions)
-      assumptions.append(decl->knownAssumptions->begin(),
-                         decl->knownAssumptions->end());
-    decl = decl->getParentDecl();
-  }
-}
-
-llvm::SmallVector<ConstraintAttr>
-ASTDecl::getAssumptionsFromScope(const ASTDecl *scope) {
-  llvm::SmallVector<ConstraintAttr> assumptions;
-  if (scope)
-    scope->getKnownAssumptionsIncludingParents(assumptions);
-  return assumptions;
+TypedAttr ASTDecl::getScopeAssumptions() const {
+  TypedAttr result;
+  for (const ASTDecl *decl = this; decl && !result;
+       decl = decl->getParentDecl())
+    result = decl->scopeAssumptions;
+  if (!result)
+    result = getShared().noAssumptions;
+  return result;
 }
 
 void ASTDecl::insertKnownAssumptions(ArrayRef<ConstraintAttr> assumptions) {
-  if (!knownAssumptions)
-    knownAssumptions.reset(new llvm::SetVector<ConstraintAttr>());
-  knownAssumptions->insert(assumptions.begin(), assumptions.end());
+  if (assumptions.empty())
+    return;
+  TypedAttr seed = scopeAssumptions;
+  if (!seed)
+    seed = getParentScopeAssumptions(*this);
+  scopeAssumptions = LIT::conjoinAssumptions(seed, assumptions);
 }
 
 /// Return the nearest parameter scope (i.e. DeclInterface) for the given decl,
@@ -1094,11 +1099,10 @@ Type StructASTDecl::computeSelfType() const {
 
   // Methods on structs (but not classes) take the struct implicitly by
   // pointer so they can use and mutate it.
-  return structOp.legacyBindReference(parameters);
-
-  // FIXME: seems not working due to some auto parameterization issue.
-  // return structOp.bindReference(getShared().getEvaluationContext(),
-  // parameters);
+  //
+  // Build the type directly instead of through `bindReference`, we don't want
+  // to evaluate the constraints on the self type.
+  return LIT::StructType::get(getFullyResolvedSymbolRef(structOp), parameters);
 }
 
 Type TraitASTDecl::computeSelfType(TraitDeclOp traitOp) {

@@ -16,7 +16,6 @@ from max.gpu.host import get_gpu_target
 from max.gpu.host.compile import _compile_code
 from max.gpu.memory import CacheEviction, async_copy
 from max.gpu.sync import async_copy_arrive, mbarrier_init, mbarrier_test_wait
-from std.memory import unsafe_stack_allocation
 from std.testing import assert_true
 
 
@@ -25,8 +24,8 @@ def test_mbarrier[
 ](
     addr0: MutPointer[Int8, origin],
     addr1: MutPointer[UInt8, origin],
-    addr2: MutPointer[Float32, origin, address_space=.SHARED],
-    addr3: MutPointer[Float64, origin, address_space=.SHARED],
+    addr2: MutPointer[Float32, origin, address_space=.shared],
+    addr3: MutPointer[Float64, origin, address_space=.shared],
 ):
     async_copy_arrive(addr0)
     async_copy_arrive(addr1)
@@ -43,7 +42,7 @@ def _verify_mbarrier(asm: StringSpan) raises -> None:
 
 def test_mbarrier_global_rejected[
     origin: MutOrigin
-](addr: MutPointer[Float32, origin, address_space=.GLOBAL]):
+](addr: MutPointer[Float32, origin, address_space=.global]):
     async_copy_arrive(addr)
 
 
@@ -91,7 +90,7 @@ def test_mbarrier_global_rejected_sm90() raises:
 
 def test_mbarrier_init[
     origin: MutOrigin
-](shared_mem: MutPointer[Int32, origin, address_space=.SHARED],):
+](shared_mem: MutPointer[Int32, origin, address_space=.shared],):
     mbarrier_init(shared_mem, 4)
 
 
@@ -120,7 +119,7 @@ def test_mbarrier_init_sm90() raises:
 
 def test_mbarrier_test_wait[
     origin: MutOrigin
-](shared_mem: MutPointer[Int32, origin, address_space=.SHARED], state: Int,):
+](shared_mem: MutPointer[Int32, origin, address_space=.shared], state: Int,):
     var done = False
     while not done:
         done = mbarrier_test_wait(shared_mem, state)
@@ -149,10 +148,10 @@ def test_mbarrier_test_wait_sm90() raises:
 
 def test_async_copy[
     origin: ImmOrigin
-](src: ImmPointer[Float32, origin, address_space=.GLOBAL]):
-    var shared_mem = unsafe_stack_allocation[
-        4, DType.float32, address_space=.SHARED
-    ]()
+](src: ImmPointer[Float32, origin, address_space=.global]):
+    @__address_space(.shared)
+    var shared_mem_storage = Array[Float32, 4](uninitialized=True)
+    var shared_mem = shared_mem_storage.unsafe_ptr()
     async_copy[4](src, shared_mem)
     async_copy[16](src, shared_mem)
 
@@ -180,10 +179,10 @@ def test_async_copy_sm90() raises:
 
 def test_async_copy_l2_prefetch[
     origin: ImmOrigin
-](src: ImmPointer[Float32, origin, address_space=.GLOBAL]):
-    var shared_mem = unsafe_stack_allocation[
-        4, DType.float32, address_space=.SHARED
-    ]()
+](src: ImmPointer[Float32, origin, address_space=.global]):
+    @__address_space(.shared)
+    var shared_mem_storage = Array[Float32, 4](uninitialized=True)
+    var shared_mem = shared_mem_storage.unsafe_ptr()
     async_copy[4, bypass_L1_16B=False, l2_prefetch=128](src, shared_mem)
     async_copy[16, bypass_L1_16B=False, l2_prefetch=64](src, shared_mem)
 
@@ -212,10 +211,10 @@ def test_async_copy_l2_prefetch_sm90() raises:
 
 def test_async_copy_with_zero_fill_kernel[
     origin: ImmOrigin
-](src: ImmPointer[Float32, origin, address_space=.GLOBAL]):
-    var shared_mem = unsafe_stack_allocation[
-        4, DType.float32, address_space=.SHARED
-    ]()
+](src: ImmPointer[Float32, origin, address_space=.global]):
+    @__address_space(.shared)
+    var shared_mem_storage = Array[Float32, 4](uninitialized=True)
+    var shared_mem = shared_mem_storage.unsafe_ptr()
     async_copy[4, bypass_L1_16B=False, l2_prefetch=128, fill=Float32(0)](
         src, shared_mem
     )
@@ -224,24 +223,34 @@ def test_async_copy_with_zero_fill_kernel[
     )
 
 
+def _find_required(
+    text: StringSpan, needle: StaticString, start: Int = 0
+) raises -> Int:
+    """Returns where `needle` first occurs in `text`, at or after `start`."""
+    guard case .some(index) = text.find(needle, start) else:
+        raise Error(t"expected to find {needle}")
+    return index
+
+
+def _rfind_required(text: StringSpan, needle: StaticString) raises -> Int:
+    """Returns where `needle` last occurs in `text`."""
+    guard case .some(index) = text.rfind(needle) else:
+        raise Error(t"expected to find {needle}")
+    return index
+
+
 def _verify_test_async_copy_with_zero_fill(asm: StringSpan) raises -> None:
     # Should contain something like:
     #     cp.async.ca.shared.global.L2::128B [%r1], [%rd2], 4, %r2;
     # Regex would be nice here, but alas...
-    var cp128_begin = asm.find("cp.async.ca.shared.global.L2::128B")
-    assert_true(cp128_begin >= 0)
-    var cp128_end = asm.find(";", cp128_begin)
-    assert_true(cp128_end >= 0)
+    var cp128_begin = _find_required(asm, "cp.async.ca.shared.global.L2::128B")
+    var cp128_end = _find_required(asm, ";", cp128_begin)
     var cp128_str = asm[byte=cp128_begin:cp128_end]
     # Find various parts of the string we expect to be there
-    var cp128_first_reg32_pos = cp128_str.find("[%r")
-    assert_true(cp128_first_reg32_pos >= 0)
-    var cp128_reg64_pos = cp128_str.find("[%rd")
-    assert_true(cp128_reg64_pos >= 0)
-    var cp128_bytes_pos = cp128_str.find(", 4,")
-    assert_true(cp128_bytes_pos >= 0)
-    var cp128_last_reg32_pos = cp128_str.rfind(", %r")
-    assert_true(cp128_last_reg32_pos >= 0)
+    var cp128_first_reg32_pos = _find_required(cp128_str, "[%r")
+    var cp128_reg64_pos = _find_required(cp128_str, "[%rd")
+    var cp128_bytes_pos = _find_required(cp128_str, ", 4,")
+    var cp128_last_reg32_pos = _rfind_required(cp128_str, ", %r")
     # Assert they're in the right order
     assert_true(cp128_first_reg32_pos < cp128_reg64_pos)
     assert_true(cp128_reg64_pos < cp128_bytes_pos)
@@ -250,20 +259,14 @@ def _verify_test_async_copy_with_zero_fill(asm: StringSpan) raises -> None:
     # Should contain something like:
     #     cp.async.ca.shared.global.L2::64B [%r1], [%rd1], 16, %r4;
     # Regex would be nice here, but alas...
-    var cp64_begin = asm.find("cp.async.ca.shared.global.L2::64B")
-    assert_true(cp64_begin >= 0)
-    var cp64_end = asm.find(";", cp64_begin)
-    assert_true(cp64_end >= 0)
+    var cp64_begin = _find_required(asm, "cp.async.ca.shared.global.L2::64B")
+    var cp64_end = _find_required(asm, ";", cp64_begin)
     var cp64_str = asm[byte=cp64_begin:cp64_end]
     # Find various parts of the string we expect to be there
-    var cp64_first_reg32_pos = cp64_str.find("[%r")
-    assert_true(cp64_first_reg32_pos >= 0)
-    var cp64_reg64_pos = cp64_str.find("[%rd")
-    assert_true(cp64_reg64_pos >= 0)
-    var cp64_bytes_pos = cp64_str.find(", 16,")
-    assert_true(cp64_bytes_pos >= 0)
-    var cp64_last_reg32_pos = cp64_str.rfind(", %r")
-    assert_true(cp64_last_reg32_pos >= 0)
+    var cp64_first_reg32_pos = _find_required(cp64_str, "[%r")
+    var cp64_reg64_pos = _find_required(cp64_str, "[%rd")
+    var cp64_bytes_pos = _find_required(cp64_str, ", 16,")
+    var cp64_last_reg32_pos = _rfind_required(cp64_str, ", %r")
     # Assert they're in the right order
     assert_true(cp64_first_reg32_pos < cp64_reg64_pos)
     assert_true(cp64_reg64_pos < cp64_bytes_pos)
@@ -281,11 +284,11 @@ def test_async_copy_with_zero_fill() raises:
 
 def test_async_copy_with_eviction[
     origin: ImmOrigin
-](src: ImmPointer[Float32, origin, address_space=.GLOBAL]):
+](src: ImmPointer[Float32, origin, address_space=.global]):
     print("test_async_copy_with_eviction")
-    var shared_mem = unsafe_stack_allocation[
-        4, DType.float32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var shared_mem_storage = Array[Float32, 4](uninitialized=True)
+    var shared_mem = shared_mem_storage.unsafe_ptr()
     async_copy[4, eviction_policy=CacheEviction.EVICT_FIRST](src, shared_mem)
     async_copy[16, eviction_policy=CacheEviction.EVICT_FIRST](src, shared_mem)
     async_copy[16, eviction_policy=CacheEviction.EVICT_LAST](src, shared_mem)
@@ -293,10 +296,10 @@ def test_async_copy_with_eviction[
 
 def async_copy_with_non_zero_fill_kernel[
     origin: ImmOrigin
-](src: ImmPointer[Int32, origin, address_space=.GLOBAL]):
-    var shared_mem = unsafe_stack_allocation[
-        4, DType.int32, address_space=.SHARED
-    ]()
+](src: ImmPointer[Int32, origin, address_space=.global]):
+    @__address_space(.shared)
+    var shared_mem_storage = Array[Int32, 4](uninitialized=True)
+    var shared_mem = shared_mem_storage.unsafe_ptr()
     async_copy[16, bypass_L1_16B=False, l2_prefetch=128, fill=Int32(32)](
         src, shared_mem, predicate=True
     )

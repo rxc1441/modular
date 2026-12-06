@@ -29,8 +29,9 @@ from max.gpu.sync.sync import (
 
 from .._shuffle import shuffle_words
 from .._trait import MaxPlugin, MaxPluginHooks
-from max._driver.max_license.hal._plugin.cuda.cuda_plugin import (
-    CudaHalPluginHooks,
+from max._driver.max_license.hal.extensions.cuda import CUDAHALExtensions
+from max._driver.max_license.hal.execution_config.gpu_execution_config import (
+    GPUExecutionConfiguration,
 )
 
 
@@ -86,11 +87,16 @@ struct CudaMaxPlugin(MaxPlugin):
     comptime HookFor[target: CompilationTarget] = CudaMaxPluginHooks[target]
 
 
-struct CudaMaxPluginHooks[target: CompilationTarget](MaxPluginHooks):
-    comptime _raw_mlir_target = Self.target._mlir_value
+struct CudaMaxPluginHooks[hooks_target: CompilationTarget](MaxPluginHooks):
     comptime warp_size = 32
 
-    comptime HalHooks = CudaHalPluginHooks[Self.target]
+    comptime ExecutionConfigType = GPUExecutionConfiguration[
+        has_cluster_dim=_supports_cluster_launch[Self.hooks_target](),
+        has_launch_attributes=True,
+        has_constant_memory=True,
+    ]
+    comptime extensions = CUDAHALExtensions
+
     comptime barrier_fn: OptionalReg[_BarrierPluginHookFnType] = _barrier
     comptime syncwarp_fn: OptionalReg[_SyncwarpPluginHookFnType] = _syncwarp
     comptime async_copy_commit_group_fn: OptionalReg[
@@ -217,3 +223,30 @@ struct CudaMaxPluginHooks[target: CompilationTarget](MaxPluginHooks):
                     has_side_effect=False,
                 ](bits, UInt32(0xFFFFFFFF))
             )
+
+
+# ===-----------------------------------------------------------------------===#
+# Helpers
+# ===-----------------------------------------------------------------------===#
+
+
+def _supports_cluster_launch[target: CompilationTarget]() -> Bool:
+    """Returns whether a target can launch thread block clusters.
+
+    True on sm_90, sm_100, sm_101, sm_103 and sm_110, with or without the `a`
+    suffix.
+
+    sm_120 and sm_121 can launch clusters but have no multicast, which cluster
+    kernels rely on, so they are left out.
+
+    Parameters:
+        target: The compilation target to check.
+
+    Returns:
+        True if `target` supports cluster launch.
+    """
+    return (
+        target._is_sm_9x()
+        or target._has_blackwell_tcgen05()
+        or target._is_sm_110x()
+    )

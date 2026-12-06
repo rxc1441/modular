@@ -73,6 +73,7 @@ from max.graph import (
 from max.graph import Module as GraphModule
 from max.graph.weights import Weights, WeightsAdapter
 from max.nn.kv_cache import KVCacheInputs, KVCacheParamInterface
+from max.nn.legacy.comm.ep import EPCommInitializer
 from max.nn.legacy.graph_groups import BatchContext
 from max.nn.legacy.graph_groups import DecoderOutputs as GroupedDecoderOutputs
 from max.nn.legacy.layer import Module as GraphApiModule
@@ -289,7 +290,7 @@ def graph_api_decoder_input_types(
     types["kv"] = kv_params.get_symbolic_inputs()
     if batch_context_lengths is not None:
         types["batch_context_lengths"] = BatchContext(
-            context_lengths=tuple(batch_context_lengths)
+            length=tuple(batch_context_lengths)
         )
     if ep is not None:
         types["ep"] = ep
@@ -740,9 +741,12 @@ class GraphApiDecoderPipelineModel(
                     f"{type(config).__qualname__} doesn't support expert "
                     "parallelism"
                 )
-            runtime, self.ep_comm_initializer = initialize_ep_comm_buffers(
-                config, runtime, self._session
+            runtime, self.ep_comm_initializer, ep_init = (
+                initialize_ep_comm_buffers(
+                    config, runtime, self._session, EPCommInitializer
+                )
             )
+            self.compiled_modules = {**self.compiled_modules, **ep_init}
         self._runtime = runtime
         if isinstance(config, DeploymentConfig):
             return config.apply_runtime(runtime)

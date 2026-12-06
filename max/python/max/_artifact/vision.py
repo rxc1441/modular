@@ -39,6 +39,10 @@ from .value_types import (
 
 VISION_CONFIG_FILE_NAME = "vision_config.json"
 
+# Mach's `multimodal::layout::MAX_IMAGE_PIXELS`: the most pixels an image may
+# decode to.
+_MAX_IMAGE_PIXELS = 64 * 1024 * 1024
+
 # TODO(DISTINF-523): The resize rules are a closed set, mirrored in
 # Mach's `multimodal::ResizeStrategy`; a model that sizes media by another rule
 # needs a new variant on both sides.
@@ -55,6 +59,9 @@ class SmartResize:
             none.
         default_max_long_side_pixel: The long-side cap when a request gives
             none, or ``0`` to bound the area alone.
+        newline_per_row: Whether each merged row ends with one more
+            placeholder, the projector's newline row, for
+            ``rows * (cols + 1)`` placeholders.
     """
 
     rule: ClassVar[str] = "smart_resize"
@@ -62,6 +69,32 @@ class SmartResize:
     max_pixels: int
     min_short_side_pixel: int = 0
     default_max_long_side_pixel: int = 0
+    newline_per_row: bool = False
+
+
+@dataclass(frozen=True)
+class KimiK3NavitResize:
+    """Shrinks by a floor-patch budget, then pads to merged patches.
+
+    The budget applies before padding. The resulting token count can exceed
+    ``in_patch_limit / merge_size**2``.
+
+    Args:
+        in_patch_limit: The floor-patch count used to choose the content scale.
+        patch_limit_on_one_side: The maximum padded patch-grid side.
+    """
+
+    rule: ClassVar[str] = "kimi_k3_navit"
+    in_patch_limit: int
+    patch_limit_on_one_side: int
+
+    def __post_init__(self) -> None:
+        if not _is_int_in(self.in_patch_limit, 1, 2**32 - 1):
+            raise ValueError("in_patch_limit must be a positive uint32")
+        if not _is_int_in(self.patch_limit_on_one_side, 1, 2**16 - 1):
+            raise ValueError(
+                "patch_limit_on_one_side must be a positive uint16"
+            )
 
 
 @dataclass(frozen=True)
@@ -108,8 +141,151 @@ class InklingPatchRows:
     upscale_long_edge: int = 2048
 
 
+@dataclass(frozen=True)
+class MuseSmartResize:
+    """Picks the merged-patch grid nearest the aspect ratio within a token cap.
+
+    The ideal grid, in merged patches, shrinks to the cap, and of the floor
+    and ceiling of each side the grid whose aspect ratio is nearest the
+    item's wins. Unlike :class:`SmartResize`, it bounds merged tokens, not
+    pixels.
+
+    Args:
+        max_tokens: The most merged tokens an item may have.
+    """
+
+    rule: ClassVar[str] = "muse_smart_resize"
+    max_tokens: int
+
+
+@dataclass(frozen=True)
+class Glm5NextSmartResize:
+    """Aligns the canvas up to the merged patch within a decoder-token budget.
+
+    GLM-5.3-Flash's ``smart_resize``: both raw sides align up to
+    ``patch_size * merge_size``, a canvas under ``min_tokens`` scales up, and
+    one over ``max_tokens`` takes the tallest content height whose aligned
+    canvas fits. The budget counts a still image as ``temporal_patch_size``
+    frames, each token covering ``temporal_patch_size * (patch * merge)**2``
+    pixels. The content is resized to fit inside the canvas, never upscaled
+    once it is over the token floor, and the rest of the canvas is zero
+    padding.
+
+    Args:
+        temporal_patch_size: The frames one temporal patch spans; a still
+            image is replicated to fill it.
+        min_tokens: The fewest decoder tokens an item may produce.
+        max_tokens: The most decoder tokens an item may produce.
+        max_entry_tokens: Video only, ``0`` for none: the most decoder tokens
+            one temporal patch may span.
+
+    Raises:
+        ValueError: If a field is not an integer Mach reads as ``u32``, or
+            ``min_tokens`` is over ``max_tokens``.
+    """
+
+    rule: ClassVar[str] = "glm5_next_smart_resize"
+    temporal_patch_size: int
+    min_tokens: int
+    max_tokens: int
+    max_entry_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "temporal_patch_size",
+            "min_tokens",
+            "max_tokens",
+            "max_entry_tokens",
+        ):
+            value = getattr(self, name)
+            low = 0 if name == "max_entry_tokens" else 1
+            if not _is_int_in(value, low, 2**32 - 1):
+                raise ValueError(
+                    f"{name} {value!r} is not an integer from {low} to 2**32 - 1"
+                )
+        if self.min_tokens > self.max_tokens:
+            raise ValueError(
+                f"min_tokens {self.min_tokens} is over max_tokens "
+                f"{self.max_tokens}"
+            )
+
+
+@dataclass(frozen=True)
+class DeepseekV41Letterbox:
+    """Grows small images, then letterboxes them into a span budget.
+
+    An image smaller than ``min_pixels`` grows to that area, and each side
+    rounds up to whole patches. If the span then has more than
+    ``max_span_tokens`` positions, the target shrinks to the largest
+    aspect-preserving size whose span fits. A strip too thin for one merged
+    cell across at that cap gets a target one merged cell across, as long as
+    the cap allows. The image is fitted into the target with a bicubic
+    resize, centered with Python's half-to-even rounding, and padded with
+    gray ``(127, 127, 127)``, so it is not stretched.
+
+    The span is not one position per merged patch: each merged row ends
+    with a newline position, and a start and an end position frame the
+    rows, ``ceil(h / merge) * (ceil(w / merge) + 1) + 2`` positions in all.
+
+    Args:
+        min_pixels: The smallest source area; a smaller image grows to it.
+        max_span_tokens: The most span positions one image may take, the
+            start, newline and end positions included.
+
+    Raises:
+        ValueError: If ``min_pixels`` is not an integer from 0 to the 64
+            Mi-pixel image cap, or ``max_span_tokens`` is not an integer from
+            4, the positions of one merged cell, to ``2**32 - 1``. Mach
+            refuses a ``vision_config.json`` with any other value.
+    """
+
+    rule: ClassVar[str] = "deepseek_v41_letterbox"
+    min_pixels: int
+    max_span_tokens: int
+
+    def __post_init__(self) -> None:
+        # Mach reads `min_pixels` as u64 and `max_span_tokens` as u32.
+        if not _is_int_in(self.min_pixels, 0, _MAX_IMAGE_PIXELS):
+            raise ValueError(
+                f"min_pixels {self.min_pixels!r} is not an integer from 0 to "
+                f"the {_MAX_IMAGE_PIXELS}-pixel image cap"
+            )
+        if not _is_int_in(self.max_span_tokens, 4, 2**32 - 1):
+            raise ValueError(
+                f"max_span_tokens {self.max_span_tokens!r} is not an integer "
+                "from 4, the span of one merged cell, to 2**32 - 1"
+            )
+
+
+def _is_int_in(value: object, low: int, high: int) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and low <= value <= high
+    )
+
+
+@dataclass(frozen=True)
+class Inkling2Blocks:
+    """Pads to whole blocks of ``patch_size * merge_size`` without resizing.
+
+    The image keeps its pixels and grows at the bottom and right to the next
+    whole block; each block is one embedding row.
+    """
+
+    rule: ClassVar[str] = "inkling2_blocks"
+
+
 ResizeStrategy: TypeAlias = (
-    SmartResize | AspectRatioPreserving | VideoSmartResize | InklingPatchRows
+    SmartResize
+    | AspectRatioPreserving
+    | KimiK3NavitResize
+    | VideoSmartResize
+    | InklingPatchRows
+    | MuseSmartResize
+    | Glm5NextSmartResize
+    | DeepseekV41Letterbox
+    | Inkling2Blocks
 )
 
 
@@ -141,7 +317,20 @@ class PerSegmentedClip:
     groups_per_segment: int
 
 
-VideoLayout: TypeAlias = PerFrame | PerClip | PerSegmentedClip
+@dataclass(frozen=True)
+class PerTemporalPatch:
+    """Lays a clip out as one canvas whose temporal patches are its units.
+
+    Each temporal patch is its own encoder item and prompt run, with its
+    timestamp label after the run.
+    """
+
+    mode: ClassVar[str] = "per_temporal_patch"
+
+
+VideoLayout: TypeAlias = (
+    PerFrame | PerClip | PerSegmentedClip | PerTemporalPatch
+)
 
 
 @dataclass(frozen=True)
@@ -200,7 +389,7 @@ class ModalityLayout:
         return {
             "patch_size": self.patch_size,
             "merge_size": self.merge_size,
-            "strategy": {"rule": self.strategy.rule, **asdict(self.strategy)},
+            "strategy": _strategy_json(self.strategy),
             "span": {"static": asdict(self.span)},
             "template_markers": (
                 None
@@ -212,6 +401,22 @@ class ModalityLayout:
                 **asdict(self.video_layout),
             },
         }
+
+
+# The prompt fields a reader defaults when the file leaves them out.
+_PROMPT_DEFAULTS: Mapping[str, JsonValue] = {
+    "video_label_follows_marker": False,
+    "text_only_part_separator": None,
+}
+
+
+def _strategy_json(strategy: ResizeStrategy) -> dict[str, JsonValue]:
+    fields: dict[str, JsonValue] = {"rule": strategy.rule, **asdict(strategy)}
+    # Mach images that predate the field refuse it, so it is written only
+    # where it is set.
+    if fields.get("newline_per_row") is False:
+        del fields["newline_per_row"]
+    return fields
 
 
 @dataclass(frozen=True)
@@ -228,6 +433,11 @@ class PromptText:
         video_clip_close: What closes a clip, after its last unit.
         text_part_separator: What joins two adjacent text parts of one
             message.
+        video_label_follows_marker: Whether a unit's timestamp label follows
+            its run rather than preceding it.
+        text_only_part_separator: What joins the text parts of a message
+            that holds no media, where it differs from
+            ``text_part_separator``, or ``None`` when it doesn't.
     """
 
     video_unit_separator: str = ""
@@ -235,6 +445,20 @@ class PromptText:
     video_clip_open: str = ""
     video_clip_close: str = ""
     text_part_separator: str = ""
+    video_label_follows_marker: bool = False
+    text_only_part_separator: str | None = None
+
+    def to_json(self) -> dict[str, JsonValue]:
+        """Returns the text as ``vision_config.json`` spells it.
+
+        A reader takes an absent optional field as its default, so the file
+        holds one only when it differs from it.
+        """
+        return {
+            name: value
+            for name, value in asdict(self).items()
+            if name not in _PROMPT_DEFAULTS or value != _PROMPT_DEFAULTS[name]
+        }
 
 
 @dataclass(frozen=True)
@@ -260,6 +484,7 @@ class VisionMetadata:
         prompt: PromptText,
         max_images_per_request: int | None = None,
         max_videos_per_request: int | None = None,
+        video_clip_markers: TemplateMarkers | None = None,
     ) -> Self:
         """Returns the metadata for a model's media layouts.
 
@@ -279,6 +504,11 @@ class VisionMetadata:
                 the tokenizer declares none.
             max_videos_per_request: The model's video count cap, or
                 ``None`` for none declared, with the same default.
+            video_clip_markers: The token ids the chat template writes
+                around a whole clip, for a model whose video frames take the
+                image placeholder: a serving engine tells a frame's run from
+                an image's by them. ``None`` for a model whose frames have a
+                placeholder of their own.
         """
         config: dict[str, JsonValue] = {
             "image": image.to_json(),
@@ -290,7 +520,9 @@ class VisionMetadata:
             config["max_images_per_request"] = max_images_per_request
         if max_videos_per_request is not None:
             config["max_videos_per_request"] = max_videos_per_request
-        config["prompt"] = asdict(prompt)
+        if video_clip_markers is not None:
+            config["video_clip_markers"] = asdict(video_clip_markers)
+        config["prompt"] = prompt.to_json()
         return cls(config)
 
     def __serialize__(self) -> Mapping[str, ArtifactType]:

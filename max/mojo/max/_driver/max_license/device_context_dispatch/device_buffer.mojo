@@ -17,11 +17,16 @@ from std.builtin.device_passable import (
     DeviceTypeEncoder,
 )
 from std.format import Writer
-from std.memory import Pointer
-from std.sys import is_gpu
+from std.ffi import external_call
+from std.memory import ArcPointer, Pointer, alloc
+from std.os import abort
+from std.sys import is_gpu, size_of
+from std.utils import Variant
 
-from max._driver.max_license.device_context_hal.device_context_hal import (
-    HALDeviceBuffer,
+from max._driver.max_license.hal import Buffer
+from max._driver.max_license.hal.extensions.traits import (
+    SupportsHostPointerV1,
+    SupportsTensorMapV1,
 )
 from max.gpu.host._driver_handles import (
     _DeviceBufferPtr as _HALDeviceBufferPtr,
@@ -41,7 +46,77 @@ from max._driver.max_license.device_context_dispatch.device_context import (
 )
 from max._driver.max_license.device_context_dispatch.host_buffer import (
     HostBuffer,
+    _HostBufferInner,
 )
+
+
+def _sub_buffer_byte_range(
+    offset: Int, size: Int, elem_size: Int, parent_byte_size: UInt64
+) raises -> Tuple[Int, Int]:
+    """Returns the byte offset and byte size of a sub-buffer view.
+
+    Args:
+        offset: The view's first element.
+        size: The view's element count.
+        elem_size: The size of one view element, in bytes.
+        parent_byte_size: The size of the parent buffer, in bytes.
+
+    Returns:
+        The view's byte offset and byte size within the parent.
+
+    Raises:
+        If the view does not fit inside the parent.
+    """
+    # Check in elements so a huge `offset` or `size` can't wrap the byte
+    # arithmetic back into range.
+    var max_elems = Int(parent_byte_size) // elem_size
+    if offset < 0 or size < 0 or size > max_elems or offset > max_elems - size:
+        raise Error("create_sub_buffer: view is out of range")
+    return (offset * elem_size, size * elem_size)
+
+
+@fieldwise_init
+struct _HALBufferInner(Movable):
+    """Owning wrapper around a non-owning HAL Buffers.
+
+    Owns the `Buffer`, and frees it through the `Context` the `Buffer` holds.
+    """
+
+    comptime Parent = Variant[ArcPointer[Self], ArcPointer[_HostBufferInner]]
+    """The allocation a sub-buffer view keeps alive: a `DeviceBuffer`'s, or a
+    `HostBuffer`'s pinned allocation, which the HAL C exports view as a
+    `DeviceBuffer` for the C++ `DeviceContext`."""
+
+    var _buffer: Buffer.Unknown
+    var _device_addr: UInt64
+    # For sub-buffer views: keeps the parent allocation alive for the view's
+    # lifetime (a view's own `_buffer` is a non-owning wrapper).
+    var _parent: Optional[Self.Parent]
+
+    def __deinit__(deinit self):
+        var context = self._buffer._context
+        try:
+            context[].free_sync(self._buffer^)
+        except e:
+            print("warning: free_sync failed:", e)
+        # Release the parent only after the view's wrapper is freed.
+        _ = self._parent^
+
+
+@fieldwise_init
+struct _HALDeviceBuffer[dtype: DType](ImplicitlyCopyable, Movable):
+    """The state of a `DeviceBuffer` on the HAL backend."""
+
+    comptime _DevicePtr = Pointer[Scalar[Self.dtype], MutUntrackedOrigin]
+
+    # `_device_ptr` must be the first member in the struct. Kernel dispatch code
+    # `rebind`s a `DeviceBuffer` directly to its `device_type` (an `Pointer`),
+    # which reinterprets the struct's initial data as the device address.
+    var _device_ptr: Self._DevicePtr
+    var _ctx: DeviceContext.Unknown
+    # Wrap the inner buffer in an ArcPointer so copies of this DeviceBuffer hold
+    # a reference to the same underlying buffer.
+    var _inner: ArcPointer[_HALBufferInner]
 
 
 struct DeviceBuffer[dtype: DType](
@@ -65,7 +140,7 @@ struct DeviceBuffer[dtype: DType](
     # `DeviceBuffer` carries no target, so it takes the default accelerator's
     # backend. A context that produces or consumes one asserts agreement.
     comptime _Legacy = LegacyDeviceBuffer[Self.dtype]
-    comptime _HAL = HALDeviceBuffer[Self.dtype]
+    comptime _HAL = _HALDeviceBuffer[Self.dtype]
     comptime _Impl = Self._Legacy if use_legacy_backend() else Self._HAL
 
     # ===-------------------------------------------------------------------===#
@@ -93,24 +168,26 @@ struct DeviceBuffer[dtype: DType](
         """This init takes in a constructed `DeviceContext` and schedules an
         owned buffer allocation using the stream in the device context.
         """
-        comptime if use_legacy_backend():
-            self._impl = rebind_var[Self._Impl](
-                Self._Legacy(
-                    rebind[DeviceContext[default_accelerator()]._Legacy](
-                        ctx._impl
-                    ),
-                    size=size,
-                )
+        comptime guard not use_legacy_backend() else:
+            self._impl = Self._Legacy(
+                ctx._impl,
+                size=size,
             )
-        else:
-            self._impl = rebind_var[Self._Impl](
-                Self._HAL(
-                    rebind[DeviceContext[default_accelerator()]._HAL](
-                        ctx._impl
-                    ),
-                    size=size,
-                )
-            )
+            return
+
+        var byte_size = UInt64(size * size_of[Self.dtype]())
+        # Cache the GPU address up front so `unsafe_ptr` is non-raising.
+        var buffer = ctx._impl._context[].alloc_sync(byte_size)
+        var addr = UInt64(0)
+        if byte_size > 0:
+            addr = ctx._impl._context[].memory_get_address(buffer)
+        self._impl = Self._HAL(
+            Self._DevicePtr(unsafe_from_address=Int(addr)),
+            ctx.into_unknown_target(),
+            ArcPointer(
+                _HALBufferInner(buffer^.into_unknown_target(), addr, None)
+            ),
+        )
 
     @doc_hidden
     def __init__(
@@ -120,38 +197,59 @@ struct DeviceBuffer[dtype: DType](
         size: Int,
         *,
         owning: Bool,
-    ):
+    ) raises:
         """Constructs a `DeviceBuffer` that wraps an externally-managed device
         pointer.
+
+        When `owning` is True the wrapper takes ownership of the underlying
+        allocation and will free it when the last reference drops. When
+        `owning` is False the wrapper is non-owning; releasing it leaves the
+        underlying pointer to whoever allocated it.
 
         Args:
             ctx: The device context the pointer belongs to.
             ptr: The device pointer to wrap.
             size: Number of elements addressable through the pointer.
             owning: Whether releasing this buffer should free the pointer.
+
+        Raises:
+            If the HAL plugin refuses to wrap the memory.
         """
-        comptime if use_legacy_backend():
-            self._impl = rebind_var[Self._Impl](
-                Self._Legacy(
-                    rebind[DeviceContext[default_accelerator()]._Legacy](
-                        ctx._impl
-                    ),
-                    rebind[Self._DevicePtr](ptr),
-                    size,
-                    owning=owning,
-                )
+        comptime guard not use_legacy_backend() else:
+            self._impl = Self._Legacy(
+                ctx._impl,
+                rebind[Self._DevicePtr](ptr),
+                size,
+                owning=owning,
             )
-        else:
-            self._impl = rebind_var[Self._Impl](
-                Self._HAL(
-                    rebind[DeviceContext[default_accelerator()]._HAL](
-                        ctx._impl
-                    ),
-                    ptr,
-                    size,
-                    owning=owning,
-                )
+            return
+
+        var byte_size = UInt64(size * size_of[Self.dtype]())
+        var addr = UInt64(Int(ptr))
+        try:
+            # The plugin rejects wrapping a null address; represent the empty
+            # buffer the way a zero-byte allocation does (null memory handle).
+            var buffer = ctx._impl._context[].alloc_sync(
+                0
+            ) if addr == 0 else ctx._impl._context[].wrap_memory(
+                addr, byte_size, owning=owning
             )
+            # The plugin may give the wrapped region an address of its own.
+            # If it can't report one, keep the address we were given.
+            if addr != 0:
+                try:
+                    addr = ctx._impl._context[].memory_get_address(buffer)
+                except:
+                    pass
+            self._impl = Self._HAL(
+                Self._DevicePtr(unsafe_from_address=Int(addr)),
+                ctx.into_unknown_target(),
+                ArcPointer(
+                    _HALBufferInner(buffer^.into_unknown_target(), addr, None)
+                ),
+            )
+        except e:
+            raise Error(t"DeviceBuffer: failed to wrap external memory: {e}")
 
     def __init__(out self, *, var _impl: Self._Impl):
         """Wraps an already-constructed backend buffer.
@@ -168,42 +266,40 @@ struct DeviceBuffer[dtype: DType](
     @staticmethod
     @doc_hidden
     def empty(context: DeviceContext) -> Self:
-        comptime if use_legacy_backend():
+        comptime guard not use_legacy_backend() else:
+            return Self(_impl=Self._Legacy.empty(context._impl))
+
+        # `empty` has no error channel, and only a broken plugin refuses to
+        # wrap zero bytes.
+        try:
             return Self(
-                _impl=rebind_var[Self._Impl](
-                    Self._Legacy.empty(
-                        rebind[DeviceContext[default_accelerator()]._Legacy](
-                            context._impl
-                        )
-                    )
-                )
+                context, Self._DevicePtr.unsafe_dangling(), 0, owning=False
             )
-        else:
-            return Self(
-                _impl=rebind_var[Self._Impl](
-                    Self._HAL.empty(
-                        rebind[DeviceContext[default_accelerator()]._HAL](
-                            context._impl
-                        )
-                    )
-                )
-            )
+        except e:
+            abort(String(e))
 
     # ===-------------------------------------------------------------------===#
     # Trait: DevicePassable
     # ===-------------------------------------------------------------------===#
 
-    comptime device_type: AnyType = Self._Impl.device_type
+    comptime device_type: AnyType = Pointer[
+        mut=True, Scalar[Self.dtype], AnyOrigin[mut=True]
+    ]
     """DeviceBuffer dtypes are remapped to a device `Pointer` when passed to accelerator devices."""
 
     def _to_device_type(
         self, mut encoder: Some[DeviceTypeEncoder], target: MutOpaquePointer[_]
     ):
         """Device dtype mapping from DeviceBuffer to the device's `Pointer`."""
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl)._to_device_type(encoder, target)
-        else:
-            rebind[Self._HAL](self._impl)._to_device_type(encoder, target)
+        comptime guard not use_legacy_backend() else:
+            self._impl._to_device_type(encoder, target)
+            return
+
+        # An empty buffer has no device pointer, so nothing is encoded.
+        try:
+            encoder.encode_device_ptr(self.device_ptr(), target)
+        except:
+            pass
 
     @staticmethod
     def get_type_name() -> String:
@@ -230,7 +326,7 @@ struct DeviceBuffer[dtype: DType](
         comptime assert (
             use_legacy_backend()
         ), "unwrap_legacy is only available in a legacy DeviceContext build"
-        return rebind[Self._Legacy](self._impl)
+        return self._impl
 
     def unwrap_hal(self) -> Self._HAL:
         """Returns the underlying HAL buffer.
@@ -243,7 +339,33 @@ struct DeviceBuffer[dtype: DType](
         comptime assert (
             not use_legacy_backend()
         ), "unwrap_hal is only available in a HAL DeviceContext build"
-        return rebind[Self._HAL](self._impl)
+        return self._impl
+
+    def _legacy_buffer(ref self) -> ref[self] Self._Legacy:
+        comptime assert (
+            use_legacy_backend()
+        ), "_legacy_buffer is only available in a legacy DeviceContext build"
+        return rebind[Pointer[Self._Legacy, origin_of(self)]](
+            Pointer(to=self._impl)
+        )[]
+
+    def _identity(self) -> Int:
+        """Returns a value that is equal for two buffers exactly when
+        `DevicePointer` treats them as the same buffer.
+
+        A legacy buffer is identified by its C++ handle, so a sub-buffer is
+        distinct from its parent even when they start at the same address. A
+        HAL buffer has no handle and is identified by its base device address.
+
+        Returns:
+            The buffer's identity.
+        """
+        comptime guard not use_legacy_backend() else:
+            if case .some(handle) = self._legacy_buffer()._handle:
+                return Int(handle)
+            return 0
+
+        return Int(self._impl._device_ptr)
 
     # ===-------------------------------------------------------------------===#
     # Trait implementations
@@ -258,10 +380,13 @@ struct DeviceBuffer[dtype: DType](
         Returns:
             The number of elements in the buffer.
         """
-        comptime if use_legacy_backend():
-            return len(rebind[Self._Legacy](self._impl))
-        else:
-            return len(rebind[Self._HAL](self._impl))
+        comptime guard not use_legacy_backend() else:
+            return len(self._impl)
+
+        return (
+            Int(self._impl._inner[]._buffer._core.byte_size)
+            // size_of[Self.dtype]()
+        )
 
     # ===-------------------------------------------------------------------===#
     # Methods
@@ -281,7 +406,8 @@ struct DeviceBuffer[dtype: DType](
             view_type: Element dtype of the sub-buffer.
 
         Args:
-            offset: Offset in bytes from the start of this buffer.
+            offset: Offset from the start of this buffer, in elements of
+                `view_type`.
             size: Size of the sub-buffer in elements of `view_type`.
 
         Returns:
@@ -290,22 +416,31 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If the range is invalid.
         """
-        comptime if use_legacy_backend():
+        comptime guard not use_legacy_backend() else:
             return DeviceBuffer[view_type](
-                _impl=rebind_var[DeviceBuffer[view_type]._Impl](
-                    rebind[Self._Legacy](self._impl).create_sub_buffer[
-                        view_type
-                    ](offset, size)
-                )
+                _impl=self._impl.create_sub_buffer[view_type](offset, size)
             )
-        else:
-            return DeviceBuffer[view_type](
-                _impl=rebind_var[DeviceBuffer[view_type]._Impl](
-                    rebind[Self._HAL](self._impl).create_sub_buffer[view_type](
-                        offset, size
-                    )
+
+        var byte_range = _sub_buffer_byte_range(
+            offset,
+            size,
+            size_of[view_type](),
+            self._impl._inner[]._buffer._core.byte_size,
+        )
+        var view = DeviceBuffer[view_type](
+            self.context(),
+            Pointer[Scalar[view_type], MutUntrackedOrigin](
+                unsafe_from_address=Int(
+                    self._impl._inner[]._device_addr + UInt64(byte_range[0])
                 )
-            )
+            ),
+            size,
+            owning=False,
+        )
+        # The view's wrapper is non-owning; retaining the parent's inner keeps
+        # the shared allocation alive for the view's lifetime.
+        view._impl._inner[]._parent = _HALBufferInner.Parent(self._impl._inner)
+        return view^
 
     def unsafe_ptr[
         mut: Bool, //, origin: Origin[mut=mut]
@@ -322,18 +457,16 @@ struct DeviceBuffer[dtype: DType](
         Returns:
             The raw device pointer owned by this buffer.
         """
-        comptime if use_legacy_backend():
+        comptime guard not use_legacy_backend() else:
             return rebind[Pointer[Scalar[Self.dtype], origin]](
-                rebind[Self._Legacy](self._impl).unsafe_ptr()
+                self._impl.unsafe_ptr()
             )
-        else:
-            # The HAL reports an untracked origin; rebuild it against the
-            # caller's borrow so the result behaves like the legacy pointer.
-            return Pointer[Scalar[Self.dtype], origin](
-                unsafe_from_address=Int(
-                    rebind[Self._HAL](self._impl).unsafe_ptr()
-                )
-            )
+
+        # The HAL reports an untracked origin; rebuild it against the caller's
+        # borrow so the result behaves like the legacy pointer.
+        return Pointer[Scalar[Self.dtype], origin](
+            unsafe_from_address=Int(self._impl._device_ptr)
+        )
 
     def unsafe_host_ptr[
         mut: Bool, //, origin: Origin[mut=mut]
@@ -352,12 +485,32 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If this device's memory is not host-accessible.
         """
-        comptime assert (
-            use_legacy_backend()
-        ), "unsafe_host_ptr is only available on the legacy DeviceContext"
-        return rebind[Pointer[Scalar[Self.dtype], origin]](
-            rebind[Self._Legacy](self._impl).unsafe_host_ptr()
-        )
+        comptime guard case False = use_legacy_backend() else:
+            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
+            return rebind[Pointer[Scalar[Self.dtype], origin]](
+                self._impl.unsafe_host_ptr()
+            )
+        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
+
+        comptime assert not is_gpu(), "DeviceBuffer is not supported on GPUs"
+        # A backend without the extension raises rather than failing to
+        # compile, matching the legacy `DeviceContext`.
+        # The buffer's own context has its target erased, so it has no
+        # extensions. The buffer's `DeviceContext` still has them.
+        comptime Ext = type_of(self._impl._ctx._impl._context[].extensions())
+        comptime if conforms_to(Ext, SupportsHostPointerV1):
+            ref ext = self._impl._ctx._impl._context[].extensions()
+            var host_ptr = ext.unsafe_host_ptr(self._impl._inner[]._buffer)
+            return (
+                host_ptr.unsafe_bitcast[Scalar[Self.dtype]]()
+                .unsafe_mut_cast[mut]()
+                .unsafe_origin_cast[origin]()
+            )
+        else:
+            raise Error(
+                "DeviceBuffer.unsafe_host_ptr: this device's HAL plugin does"
+                " not support host pointers"
+            )
 
     def context(self) raises -> DeviceContext[]:
         """Returns the device context associated with this buffer.
@@ -368,14 +521,10 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If the query fails.
         """
-        comptime if use_legacy_backend():
-            return rebind_var[DeviceContext[]](
-                rebind[Self._Legacy](self._impl).context()
-            )
-        else:
-            return rebind_var[DeviceContext[]](
-                rebind[Self._HAL](self._impl).context()
-            )
+        comptime guard not use_legacy_backend() else:
+            return DeviceContext[](_impl=self._impl.context())
+
+        return rebind_var[DeviceContext[]](self._impl._ctx)
 
     @inline(.always)
     def take_ptr(var self) -> Self._DevicePtr:
@@ -388,13 +537,31 @@ struct DeviceBuffer[dtype: DType](
         Returns:
             The raw device pointer that was owned by this buffer.
         """
-        comptime if use_legacy_backend():
-            return rebind[Self._Legacy](self._impl).take_ptr()
-        else:
-            return rebind[Self._HAL](self._impl).take_ptr()
+        comptime guard not use_legacy_backend() else:
+            return self._impl.take_ptr()
+
+        # Ownership of the underlying allocation transfers to the caller: the
+        # wrapper handle (freed when the last reference drops) no longer frees
+        # the memory.
+        try:
+            _ = (
+                self._impl._inner[]
+                ._buffer._context[]
+                .unwrap_memory(self._impl._inner[]._buffer)
+            )
+        except e:
+            abort("DeviceBuffer.take_ptr: failed to release ownership")
+        return Self._DevicePtr(
+            unsafe_from_address=Int(self._impl._inner[]._device_addr)
+        )
 
     def enqueue_copy_to(self, dst: DeviceBuffer[Self.dtype]) raises:
-        """Enqueues an asynchronous copy to another device buffer.
+        """Enqueues an asynchronous copy from this buffer to another device
+        buffer.
+
+        This method schedules a memory copy operation from this buffer to the
+        destination buffer. The operation is asynchronous and will be executed
+        in the stream associated with the destination buffer's context.
 
         Args:
             dst: Device buffer to copy to.
@@ -402,19 +569,15 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_to(
-                rebind[Self._Legacy](dst._impl)
-            )
-        else:
-            # The HAL host buffer copies through spans; it has no direct
-            # host-to-host overload.
-            rebind[Self._HAL](self._impl).enqueue_copy_to(
-                rebind[Self._HAL](dst._impl)
-            )
+        dst.context().enqueue_copy(dst, self)
 
     def enqueue_copy_to(self, dst: HostBuffer[Self.dtype]) raises:
-        """Enqueues an asynchronous copy to host memory.
+        """Enqueues an asynchronous copy from this buffer to a host buffer.
+
+        This method schedules a memory copy operation from this buffer to the
+        destination host buffer. The operation is asynchronous and will be
+        executed in the stream associated with the destination buffer's
+        context.
 
         Args:
             dst: Host buffer to copy to.
@@ -422,14 +585,7 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_to(
-                rebind[HostBuffer[Self.dtype]._Legacy](dst._impl)
-            )
-        else:
-            rebind[Self._HAL](self._impl).enqueue_copy_to(
-                rebind[HostBuffer[Self.dtype]._HAL](dst._impl)
-            )
+        dst.context().enqueue_copy(dst, self)
 
     def enqueue_copy_to(
         self, dst_ptr: Pointer[mut=True, Scalar[Self.dtype], _]
@@ -445,7 +601,12 @@ struct DeviceBuffer[dtype: DType](
         self.context().enqueue_copy(dst_ptr, self)
 
     def enqueue_copy_from(self, src: DeviceBuffer[Self.dtype]) raises:
-        """Enqueues an asynchronous copy from another device buffer.
+        """Enqueues an asynchronous copy to this buffer from another device
+        buffer.
+
+        This method schedules a memory copy operation to this buffer from the
+        source buffer. The operation is asynchronous and will be executed in
+        the stream associated with this buffer's context.
 
         Args:
             src: Device buffer to copy from.
@@ -453,19 +614,14 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_from(
-                rebind[Self._Legacy](src._impl)
-            )
-        else:
-            # The HAL host buffer copies through spans; it has no direct
-            # host-to-host overload.
-            rebind[Self._HAL](self._impl).enqueue_copy_from(
-                rebind[Self._HAL](src._impl)
-            )
+        self.context().enqueue_copy(self, src)
 
     def enqueue_copy_from(self, src: HostBuffer[Self.dtype]) raises:
-        """Enqueues an asynchronous copy from host memory.
+        """Enqueues an asynchronous copy from a host buffer to this buffer.
+
+        This method schedules a memory copy operation from the source host
+        buffer to this buffer. The operation is asynchronous and will be
+        executed in the stream associated with this buffer's context.
 
         Args:
             src: Host buffer to copy from.
@@ -473,19 +629,16 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_from(
-                rebind[HostBuffer[Self.dtype]._Legacy](src._impl)
-            )
-        else:
-            rebind[Self._HAL](self._impl).enqueue_copy_from(
-                rebind[HostBuffer[Self.dtype]._HAL](src._impl)
-            )
+        self.context().enqueue_copy(self, src)
 
     def enqueue_copy_from(
         self, src_ptr: Pointer[mut=False, Scalar[Self.dtype], _]
     ) raises:
-        """Enqueues an asynchronous copy from host memory.
+        """Enqueues an asynchronous copy to this buffer from host memory.
+
+        This method schedules a memory copy operation to this buffer from the
+        given host pointer. The operation is asynchronous and will be executed
+        in the stream associated with this buffer's context.
 
         Args:
             src_ptr: Pointer to the source host memory.
@@ -493,15 +646,12 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_from(src_ptr)
-        else:
-            rebind[Self._HAL](self._impl).enqueue_copy_from(src_ptr)
+        self.context().enqueue_copy(self, src_ptr)
 
     def enqueue_copy_from(
         self, src: Span[mut=False, Scalar[Self.dtype], _]
     ) raises:
-        """Enqueues an asynchronous copy from a host span.
+        """Enqueues an asynchronous copy from a host `Span` to this buffer.
 
         Args:
             src: Host span to copy from.
@@ -509,15 +659,12 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_from(src)
-        else:
-            rebind[Self._HAL](self._impl).enqueue_copy_from(src)
+        self.context().enqueue_copy(self, src)
 
     def enqueue_copy_to(
         self, dst: Span[mut=True, Scalar[Self.dtype], _]
     ) raises:
-        """Enqueues an asynchronous copy to a host span.
+        """Enqueues an asynchronous copy from this buffer to a host `Span`.
 
         Args:
             dst: Host span to copy to.
@@ -525,13 +672,14 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_to(dst)
-        else:
-            rebind[Self._HAL](self._impl).enqueue_copy_to(dst)
+        self.context().enqueue_copy(dst, self)
 
     def enqueue_fill(self, val: Scalar[Self.dtype]) raises:
         """Enqueues an operation to fill this buffer with a specified value.
+
+        This method schedules a memory set operation that fills the entire
+        buffer with the specified value. The operation is asynchronous and will
+        be executed in the stream associated with this buffer's context.
 
         Args:
             val: The value to fill the buffer with.
@@ -539,10 +687,7 @@ struct DeviceBuffer[dtype: DType](
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_fill(val)
-        else:
-            rebind[Self._HAL](self._impl).enqueue_fill(val)
+        self.context().enqueue_memset(self, val)
 
     comptime _Handle = (
         _LegacyDeviceBufferPtr[
@@ -565,31 +710,27 @@ struct DeviceBuffer[dtype: DType](
         comptime assert (
             use_legacy_backend()
         ), "this constructor is only available on the legacy DeviceContext"
-        self._impl = rebind_var[Self._Impl](
-            Self._Legacy(
-                rebind[_LegacyDeviceBufferPtr[mut=True]](handle), device_ptr
-            )
-        )
+        self._impl = Self._Legacy(handle, device_ptr)
 
     def device_ptr(
         ref self,
     ) raises -> DevicePointer[Self.dtype, origin_of(self)]:
-        """Returns a pointer to this buffer's device memory.
+        """Returns a `DevicePointer` referencing the start of this buffer.
+
+        The returned `DevicePointer` is a non-owning borrow of this
+        `DeviceBuffer` and must not outlive it. A function that returns a
+        `DevicePointer` must also return (or otherwise keep alive) the backing
+        `DeviceBuffer`; returning a pointer into a buffer created locally within
+        the function is a borrow-check error.
 
         Returns:
-            A device pointer that borrows from this buffer.
+            A `DevicePointer` referencing offset 0 of this buffer.
 
         Raises:
-            If the pointer cannot be created.
+            If this buffer has size 0.
         """
-        comptime if use_legacy_backend():
-            return rebind_var[DevicePointer[Self.dtype, origin_of(self)]](
-                rebind[Self._Legacy](self._impl).device_ptr()
-            )
-        else:
-            return rebind_var[DevicePointer[Self.dtype, origin_of(self)]](
-                rebind[Self._HAL](self._impl).device_ptr()
-            )
+        comptime assert not is_gpu(), "DeviceBuffer is not supported on GPUs"
+        return DevicePointer[Self.dtype, origin_of(self)](self)
 
     def take_handle(deinit self) -> Self._Handle:
         """Transfers the owning native handle out without releasing it.
@@ -600,14 +741,16 @@ struct DeviceBuffer[dtype: DType](
         Returns:
             The native handle of the buffer.
         """
-        comptime if use_legacy_backend():
-            return rebind[Self._Handle](
-                rebind_var[Self._Legacy](self._impl^).take_handle()
-            )
-        else:
-            return rebind[Self._Handle](
-                rebind_var[Self._HAL](self._impl^).take_handle()
-            )
+        comptime guard not use_legacy_backend() else:
+            return self._impl^.take_handle()
+
+        var ptr = self._impl._device_ptr
+        var byte_size = Int(self._impl._inner[]._buffer._core.byte_size)
+        var box = alloc[DeviceBuffer[Self.dtype]]({length = 1}).unsafe_leak()
+        box.unsafe_write(self^)
+        return external_call[
+            "AsyncRT_DeviceBuffer_adoptMojoBox", _HALDeviceBufferPtr[mut=True]
+        ](box, ptr, byte_size)
 
     def _tensor_map_encode_tiled(
         self,
@@ -623,9 +766,12 @@ struct DeviceBuffer[dtype: DType](
         l2_promotion: Int32,
         oob_fill: Int32,
     ) raises:
-        """Encodes a tiled TMA descriptor for this buffer."""
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl)._tensor_map_encode_tiled(
+        """Encodes a tiled TMA descriptor for this buffer via the HAL plugin.
+
+        Used by `max.gpu.host._legacy._tensormap.create_tensormap`.
+        """
+        comptime guard not use_legacy_backend() else:
+            self._impl._tensor_map_encode_tiled(
                 tensor_map,
                 data_type,
                 rank,
@@ -633,25 +779,36 @@ struct DeviceBuffer[dtype: DType](
                 global_strides,
                 box_dim,
                 element_strides,
+                interleave,
+                swizzle,
+                l2_promotion,
+                oob_fill,
+            )
+            return
+
+        ref ctx = self._impl._ctx._impl._context[]
+        comptime Ext = type_of(ctx.extensions())
+        comptime if conforms_to(Ext, SupportsTensorMapV1):
+            # Same-width reinterpret of the callers' signed arrays to the C
+            # ABI's unsigned element types.
+            ctx.extensions().encode_tensor_map_tiled(
+                ctx.raw_driver()[],
+                ctx.handle(),
+                tensor_map,
+                data_type,
+                rank,
+                self._impl._inner[]._device_addr,
+                global_dim.unsafe_bitcast[UInt64](),
+                global_strides.unsafe_bitcast[UInt64](),
+                box_dim.unsafe_bitcast[UInt32](),
+                element_strides.unsafe_bitcast[UInt32](),
                 interleave,
                 swizzle,
                 l2_promotion,
                 oob_fill,
             )
         else:
-            rebind[Self._HAL](self._impl)._tensor_map_encode_tiled(
-                tensor_map,
-                data_type,
-                rank,
-                global_dim,
-                global_strides,
-                box_dim,
-                element_strides,
-                interleave,
-                swizzle,
-                l2_promotion,
-                oob_fill,
-            )
+            raise Error("this device's plugin has no tensor map encoder")
 
     def _tensor_map_encode_im2col(
         self,
@@ -670,9 +827,12 @@ struct DeviceBuffer[dtype: DType](
         l2_promotion: Int32,
         oob_fill: Int32,
     ) raises:
-        """Encodes an im2col TMA descriptor for this buffer."""
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl)._tensor_map_encode_im2col(
+        """Encodes an im2col TMA descriptor for this buffer via the HAL plugin.
+
+        Used by `max.gpu.host._legacy._tensormap.create_tensormap_im2col`.
+        """
+        comptime guard not use_legacy_backend() else:
+            self._impl._tensor_map_encode_im2col(
                 tensor_map,
                 data_type,
                 rank,
@@ -683,28 +843,37 @@ struct DeviceBuffer[dtype: DType](
                 channels_per_pixel,
                 pixels_per_column,
                 element_strides,
+                interleave,
+                swizzle,
+                l2_promotion,
+                oob_fill,
+            )
+            return
+
+        ref ctx = self._impl._ctx._impl._context[]
+        comptime Ext = type_of(ctx.extensions())
+        comptime if conforms_to(Ext, SupportsTensorMapV1):
+            ctx.extensions().encode_tensor_map_im2col(
+                ctx.raw_driver()[],
+                ctx.handle(),
+                tensor_map,
+                data_type,
+                rank,
+                self._impl._inner[]._device_addr,
+                global_dim.unsafe_bitcast[UInt64](),
+                global_strides.unsafe_bitcast[UInt64](),
+                pixel_box_lower_corner,
+                pixel_box_upper_corner,
+                channels_per_pixel,
+                pixels_per_column,
+                element_strides.unsafe_bitcast[UInt32](),
                 interleave,
                 swizzle,
                 l2_promotion,
                 oob_fill,
             )
         else:
-            rebind[Self._HAL](self._impl)._tensor_map_encode_im2col(
-                tensor_map,
-                data_type,
-                rank,
-                global_dim,
-                global_strides,
-                pixel_box_lower_corner,
-                pixel_box_upper_corner,
-                channels_per_pixel,
-                pixels_per_column,
-                element_strides,
-                interleave,
-                swizzle,
-                l2_promotion,
-                oob_fill,
-            )
+            raise Error("this device's plugin has no tensor map encoder")
 
     def map_to_host(
         self,
@@ -759,7 +928,7 @@ struct DeviceBuffer[dtype: DType](
         comptime assert (
             use_legacy_backend()
         ), "write_to is only available on the legacy DeviceContext"
-        rebind[Self._Legacy](self._impl).write_to(writer)
+        self._impl.write_to(writer)
 
 
 struct _HostMappedBuffer[dtype: DType]:

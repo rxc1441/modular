@@ -67,7 +67,6 @@ from std.collections import Array
 from std.math import align_up, ceildiv, rsqrt
 from std.sys import (
     align_of,
-    get_defined_bool,
     get_defined_int,
     is_amd_gpu,
     is_nvidia_gpu,
@@ -82,7 +81,7 @@ from max.gpu import (
     thread_idx,
 )
 from max.gpu.sync import barrier
-from max.gpu.host import DeviceContext, default_accelerator
+from max.gpu.host import DeviceContext
 from max.gpu.primitives import block
 from max.gpu.primitives.grid_controls import (
     PDLLevel,
@@ -96,7 +95,6 @@ from layout import (
     TensorEngine,
     TensorLayout,
     TileTensor,
-    coord_to_index_list,
     row_major,
 )
 from layout.tile_tensor import _ComptimeConditionalTileTensor
@@ -118,17 +116,9 @@ from .allreduce_lamport_rmsnorm import (
     _lamport_allreduce_rmsnorm_launch,
     lamport_allreduce_rmsnorm_fits,
 )
-from .allreduce_mcast_rmsnorm import (
-    MCAR_GROUP,
-    allreduce_mcast_rmsnorm,
-    mcar_supports_cols,
-)
 from .device_query import get_sm_version, dispatch_select_comm_config
-from .lamport import Lamport
-from .multicast_window import McarWindowRank, mcar_window_rows
 from .reducescatter import _target_address_space
 from .sync import (
-    MAX_GPUS,
     MAX_NUM_BLOCKS_UPPER_BOUND,
     Signal,
     _multi_gpu_barrier,
@@ -184,11 +174,13 @@ def _pdl_release_at_end[pdl_level: PDLLevel]():
 @__name(
     t"allreduce_rmsnorm_fp8_warp_tiling_{in_dtype}_{out_dtype}_{ngpus}_{has_residual}_{multiply_before_cast}",
 )
+@__allow_legacy_any_origin_fields
 def _allreduce_rmsnorm_fp8_kernel_warp_tiling[
     mut: Bool,
     origin: Origin[mut=mut],
     LayoutType: TensorLayout,
     in_dtype: DType,
+    gamma_dtype: DType,
     out_dtype: DType,
     scales_dtype: DType,
     scale_origin: MutOrigin,
@@ -212,8 +204,8 @@ def _allreduce_rmsnorm_fp8_kernel_warp_tiling[
     GammaEngine: TensorEngine,
     ScaleBufferEngine: TensorEngine,
 ](
-    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin], ngpus],
-    gamma: TileTensor[in_dtype, LayoutType, origin, Engine=GammaEngine],
+    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmAnyOrigin], ngpus],
+    gamma: TileTensor[gamma_dtype, LayoutType, origin, Engine=GammaEngine],
     scale_buffer: TileTensor[
         mut=True,
         scales_dtype,
@@ -264,7 +256,8 @@ def _allreduce_rmsnorm_fp8_kernel_warp_tiling[
     comptime assert residual.T.flat_rank >= 2
     comptime assert residual_output.T.flat_rank >= 2
     comptime accum_type = get_accum_type[in_dtype]()
-    comptime align = align_of[SIMD[in_dtype, simd_width]]()
+    comptime gamma_align = align_of[SIMD[gamma_dtype, simd_width]]()
+    _assert_gamma_dtype_supported[gamma_dtype, in_dtype]()
     # Fuse FP8 quantization only when the output dtype differs from the input.
     # When out_dtype == in_dtype the max/scale/quantize phases are skipped.
     comptime quantize = out_dtype != in_dtype
@@ -286,7 +279,7 @@ def _allreduce_rmsnorm_fp8_kernel_warp_tiling[
     var gamma_vec = SIMD[accum_type, simd_width](0)
     if is_valid:
         gamma_vec = (
-            gamma.load[width=simd_width, alignment=align]((idx,)).cast[
+            gamma.load[width=simd_width, alignment=gamma_align]((idx,)).cast[
                 accum_type
             ]()
             + _weight_offset.cast[accum_type]()
@@ -305,7 +298,7 @@ def _allreduce_rmsnorm_fp8_kernel_warp_tiling[
         # round-robin order, which also balances the reads.
         ptrs = Array[_, ngpus](
             fill_with_unrolled=lambda [i: Int]() -> ImmPointer[
-                Scalar[in_dtype], ImmutAnyOrigin
+                Scalar[in_dtype], ImmAnyOrigin
             ]: src_ptrs[(_my_rank + i) % ngpus]
         )
 
@@ -420,11 +413,13 @@ def _allreduce_rmsnorm_fp8_kernel_warp_tiling[
 @__name(
     t"allreduce_rmsnorm_fp8_2stage_{in_dtype}_{out_dtype}_{ngpus}_{has_residual}_{multiply_before_cast}",
 )
+@__allow_legacy_any_origin_fields
 def _allreduce_rmsnorm_fp8_kernel_2stage[
     mut: Bool,
     origin: Origin[mut=mut],
     LayoutType: TensorLayout,
     in_dtype: DType,
+    gamma_dtype: DType,
     out_dtype: DType,
     scales_dtype: DType,
     scale_origin: MutOrigin,
@@ -448,8 +443,8 @@ def _allreduce_rmsnorm_fp8_kernel_2stage[
     GammaEngine: TensorEngine,
     ScaleBufferEngine: TensorEngine,
 ](
-    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin], ngpus],
-    gamma: TileTensor[in_dtype, LayoutType, origin, Engine=GammaEngine],
+    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmAnyOrigin], ngpus],
+    gamma: TileTensor[gamma_dtype, LayoutType, origin, Engine=GammaEngine],
     scale_buffer: TileTensor[
         mut=True,
         scales_dtype,
@@ -531,7 +526,8 @@ def _allreduce_rmsnorm_fp8_kernel_2stage[
     comptime assert residual.T.flat_rank >= 2
     comptime assert residual_output.T.flat_rank >= 2
     comptime accum_type = get_accum_type[in_dtype]()
-    comptime align = align_of[SIMD[in_dtype, simd_width]]()
+    comptime gamma_align = align_of[SIMD[gamma_dtype, simd_width]]()
+    _assert_gamma_dtype_supported[gamma_dtype, in_dtype]()
     # Fuse FP8 quantization only when the output dtype differs from the input.
     # When out_dtype == in_dtype the scratch carries the normalized value in
     # out_dtype (== in_dtype) and no scale section is reserved or written.
@@ -615,7 +611,7 @@ def _allreduce_rmsnorm_fp8_kernel_2stage[
             ).unsafe_bitcast[Scalar[in_dtype]]()
 
     # Round-robin P2P input pointers for NVLink load-balancing.
-    comptime PtrType = ImmPointer[Scalar[in_dtype], ImmutAnyOrigin]
+    comptime PtrType = ImmPointer[Scalar[in_dtype], ImmAnyOrigin]
     var ptrs = Array[_, ngpus](
         fill_with_unrolled=lambda [i: Int]() -> PtrType: src_ptrs[
             (_my_rank + i) % ngpus
@@ -633,9 +629,9 @@ def _allreduce_rmsnorm_fp8_kernel_2stage[
     var gamma_vec = SIMD[accum_type, simd_width](0)
     if is_valid:
         gamma_vec = (
-            gamma.load[width=simd_width, alignment=align]((col_idx,)).cast[
-                accum_type
-            ]()
+            gamma.load[width=simd_width, alignment=gamma_align](
+                (col_idx,)
+            ).cast[accum_type]()
             + _weight_offset.cast[accum_type]()
         )
 
@@ -827,9 +823,9 @@ def _allreduce_rmsnorm_fp8_launch[
 ](
     rows: Int,
     cols: Int,
-    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin], ngpus],
+    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmAnyOrigin], ngpus],
     output: TileTensor[mut=True, out_dtype, ...],
-    gamma: TileTensor[in_dtype, ...],
+    gamma: TileTensor[...],
     epsilon: Float32,
     weight_offset: Scalar[in_dtype],
     scale_ub: Float32,
@@ -842,7 +838,7 @@ def _allreduce_rmsnorm_fp8_launch[
     ] = _ComptimeConditionalTileTensor[
         in_dtype,
         _ZeroSizedLayout,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
         engaged=False,
     ](),
     residual_output: _ComptimeConditionalTileTensor[
@@ -877,6 +873,7 @@ def _allreduce_rmsnorm_fp8_launch[
         origin=gamma.origin,
         LayoutType=gamma.LayoutType,
         in_dtype=in_dtype,
+        gamma_dtype=gamma.dtype,
         out_dtype=out_dtype,
         scales_dtype=scales_dtype,
         scale_origin=scale_output.origin,
@@ -928,9 +925,9 @@ def _allreduce_rmsnorm_fp8_launch_2stage[
 ](
     rows: Int,
     cols: Int,
-    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin], ngpus],
+    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmAnyOrigin], ngpus],
     output: TileTensor[mut=True, out_dtype, ...],
-    gamma: TileTensor[in_dtype, ...],
+    gamma: TileTensor[...],
     epsilon: Float32,
     weight_offset: Scalar[in_dtype],
     scale_ub: Float32,
@@ -943,7 +940,7 @@ def _allreduce_rmsnorm_fp8_launch_2stage[
     ] = _ComptimeConditionalTileTensor[
         in_dtype,
         _ZeroSizedLayout,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
         engaged=False,
     ](),
     residual_output: _ComptimeConditionalTileTensor[
@@ -1034,6 +1031,7 @@ def _allreduce_rmsnorm_fp8_launch_2stage[
         origin=gamma.origin,
         LayoutType=gamma.LayoutType,
         in_dtype=in_dtype,
+        gamma_dtype=gamma.dtype,
         out_dtype=out_dtype,
         scales_dtype=scales_dtype,
         scale_origin=scale_output.origin,
@@ -1076,15 +1074,65 @@ def _allreduce_rmsnorm_fp8_launch_2stage[
 
 
 @inline(.always)
+def _gamma_dtype_supported[gamma_dtype: DType, in_dtype: DType]() -> Bool:
+    """Whether the fused norm kernels can read a `gamma_dtype` gamma.
+
+    Gamma is the input dtype, or a bfloat16/float16 weight on a float32
+    input (Kimi K3's routed-expert norm): it widens exactly in registers,
+    so the norm's value is the one a float32 gamma gives.
+    """
+    return gamma_dtype == in_dtype or (
+        in_dtype == DType.float32
+        and gamma_dtype in (DType.bfloat16, DType.float16)
+    )
+
+
+@inline(.always)
+def _assert_gamma_dtype_supported[gamma_dtype: DType, in_dtype: DType]():
+    """Asserts that the fused norm kernels can read a `gamma_dtype` gamma.
+
+    `_gamma_dtype_supported` lists the dtype pairs that qualify.
+    """
+    comptime assert _gamma_dtype_supported[
+        gamma_dtype, in_dtype
+    ](), "gamma must be the input dtype, or a narrower float on float32 input"
+
+
+@inline(.always)
+def _gamma_as_input_dtype[
+    in_dtype: DType
+](gamma: TileTensor[...]) -> TileTensor[
+    in_dtype,
+    gamma.LayoutType,
+    gamma.origin,
+    Engine=gamma.Engine,
+    address_space=gamma.address_space,
+    linear_idx_type=gamma.linear_idx_type,
+]:
+    """Retypes a gamma known to be `in_dtype` for the paths that require it."""
+    comptime assert gamma.dtype == in_dtype, "gamma must be the input dtype"
+    return rebind[
+        TileTensor[
+            in_dtype,
+            gamma.LayoutType,
+            gamma.origin,
+            Engine=gamma.Engine,
+            address_space=gamma.address_space,
+            linear_idx_type=gamma.linear_idx_type,
+        ]
+    ](gamma)
+
+
 def _rms_norm_rows[
     dtype: DType,
+    gamma_dtype: DType,
     simd_width: Int,
     threads_per_block: Int,
     multiply_before_cast: Bool,
 ](
     output: MutPointer[Scalar[dtype], MutAnyOrigin],
-    input: ImmPointer[Scalar[dtype], ImmutAnyOrigin],
-    gamma: ImmPointer[Scalar[dtype], ImmutAnyOrigin],
+    input: ImmPointer[Scalar[dtype], ImmAnyOrigin],
+    gamma: ImmPointer[Scalar[gamma_dtype], ImmAnyOrigin],
     rows: Int,
     cols: Int,
     epsilon: Float32,
@@ -1128,36 +1176,43 @@ def _rms_norm_rows[
     )
 )
 @__name(
-    t"rms_norm_rows_{dtype}_{simd_width}_{multiply_before_cast}",
+    t"rms_norm_rows_{dtype}_{gamma_dtype}_{simd_width}_{multiply_before_cast}",
 )
 def _rms_norm_rows_kernel[
     dtype: DType,
+    gamma_dtype: DType,
     simd_width: Int,
     threads_per_block: Int,
     multiply_before_cast: Bool,
 ](
     output: MutPointer[Scalar[dtype], MutAnyOrigin],
-    input: ImmPointer[Scalar[dtype], ImmutAnyOrigin],
-    gamma: ImmPointer[Scalar[dtype], ImmutAnyOrigin],
+    input: ImmPointer[Scalar[dtype], ImmAnyOrigin],
+    gamma: ImmPointer[Scalar[gamma_dtype], ImmAnyOrigin],
     rows: Int32,
     cols: Int32,
     epsilon: Float32,
     weight_offset: Scalar[dtype],
 ):
     """RMSNorm over each row of a local `[rows, cols]` buffer, one block per
-    row, with the fused kernels' gamma and cast-order arithmetic."""
+    row, with the fused kernels' gamma and cast-order arithmetic. A
+    `gamma_dtype` narrower than `dtype` widens in registers."""
     var _rows = Int(rows)
     var _cols = Int(cols)
     if _cols % simd_width == 0:
         _rms_norm_rows[
-            dtype, simd_width, threads_per_block, multiply_before_cast
+            dtype,
+            gamma_dtype,
+            simd_width,
+            threads_per_block,
+            multiply_before_cast,
         ](output, input, gamma, _rows, _cols, epsilon, weight_offset)
     else:
-        _rms_norm_rows[dtype, 1, threads_per_block, multiply_before_cast](
-            output, input, gamma, _rows, _cols, epsilon, weight_offset
-        )
+        _rms_norm_rows[
+            dtype, gamma_dtype, 1, threads_per_block, multiply_before_cast
+        ](output, input, gamma, _rows, _cols, epsilon, weight_offset)
 
 
+@__allow_legacy_any_origin_fields
 def _launch_split_allreduce_rmsnorm[
     in_dtype: DType,
     out_dtype: DType,
@@ -1168,7 +1223,7 @@ def _launch_split_allreduce_rmsnorm[
 ](
     rows: Int,
     cols: Int,
-    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin], ngpus],
+    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmAnyOrigin], ngpus],
     output_2d: TileTensor[mut=True, out_dtype, ...],
     gamma: TileTensor[in_dtype, ...],
     epsilon: Float32,
@@ -1213,7 +1268,7 @@ def _launch_split_allreduce_rmsnorm[
     comptime norm_threads = 256
     comptime norm_simd_width = simd_width_of[in_dtype, target=ctx.target]()
     comptime NormKernel = _rms_norm_rows_kernel[
-        in_dtype, norm_simd_width, norm_threads, multiply_before_cast
+        in_dtype, in_dtype, norm_simd_width, norm_threads, multiply_before_cast
     ]
 
     # Pre-compile the RMSNorm kernel before launching allreduce.
@@ -1251,8 +1306,7 @@ def _launch_split_allreduce_rmsnorm[
     ](coords: Coord, val: SIMD[_dtype, length=_width]) {
         var residual_2d, var residual_output_2d
     } -> None:
-        var il = coord_to_index_list(coords)
-        var rc = Coord(il[0], il[1])
+        var rc = Coord(Int(coords[0]), Int(coords[1]))
         var res = residual_2d.load[width=_width, alignment=alignment](rc)
         # Add in f32 for precision parity with the fused kernel,
         # which accumulates allreduce + residual in f32 before casting.
@@ -1292,10 +1346,10 @@ def _launch_split_allreduce_rmsnorm[
         ctx.enqueue_function(
             norm_kernel,
             rebind[MutPointer[Scalar[in_dtype], MutAnyOrigin]](output_2d.ptr),
-            rebind[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin]](
+            rebind[ImmPointer[Scalar[in_dtype], ImmAnyOrigin]](
                 residual_output.ptr
             ),
-            rebind[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin]](gamma.ptr),
+            rebind[ImmPointer[Scalar[in_dtype], ImmAnyOrigin]](gamma.ptr),
             Int32(rows),
             Int32(cols),
             epsilon,
@@ -1357,9 +1411,9 @@ def _dispatch_fused_kernel[
 ](
     rows: Int,
     cols: Int,
-    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin], ngpus],
+    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmAnyOrigin], ngpus],
     output_2d: TileTensor[mut=True, out_dtype, ...],
-    gamma: TileTensor[in_dtype, ...],
+    gamma: TileTensor[...],
     epsilon: Float32,
     weight_offset: Scalar[in_dtype],
     scale_ub: Float32,
@@ -1373,7 +1427,7 @@ def _dispatch_fused_kernel[
     ] = _ComptimeConditionalTileTensor[
         in_dtype,
         _ZeroSizedLayout,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
         engaged=False,
     ](),
     residual_output: _ComptimeConditionalTileTensor[
@@ -1423,7 +1477,7 @@ def _dispatch_fused_kernel[
                 cols,
                 src_ptrs,
                 output_2d,
-                gamma,
+                _gamma_as_input_dtype[in_dtype](gamma),
                 epsilon,
                 weight_offset,
                 scale_ub,
@@ -1450,6 +1504,14 @@ def _dispatch_fused_kernel[
     # crossover is measured against the compact FP8 all-gather. So when not
     # quantizing the dispatch picks the Lamport, 1-stage, or 2-stage kernels.
     comptime quantize = out_dtype != in_dtype
+    comptime gamma_dtype = gamma.dtype
+    # Only the 1- and 2-stage kernels widen a narrower gamma in registers;
+    # the Lamport and split paths require gamma in `in_dtype`.
+    _assert_gamma_dtype_supported[gamma_dtype, in_dtype]()
+    comptime assert gamma_dtype == in_dtype or not has_residual, (
+        "a gamma dtype different from the input is supported only without"
+        " a residual"
+    )
     comptime assert multiply_before_cast or not quantize, (
         "the FP8 epilogue applies gamma before the cast, so"
         " multiply_before_cast=False is supported without quantization only"
@@ -1480,6 +1542,7 @@ def _dispatch_fused_kernel[
     comptime if (
         not quantize
         and lamport_dtype
+        and gamma_dtype == in_dtype
         and (force_stage == 0 or force_stage == 4)
     ):
         comptime sm_version = get_sm_version()
@@ -1503,7 +1566,7 @@ def _dispatch_fused_kernel[
                 rebind[MutPointer[Scalar[in_dtype], MutAnyOrigin]](
                     output_2d.ptr
                 ),
-                rebind[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin]](gamma.ptr),
+                rebind[ImmPointer[Scalar[in_dtype], ImmAnyOrigin]](gamma.ptr),
                 rank_sigs,
                 rows,
                 cols,
@@ -1556,7 +1619,7 @@ def _dispatch_fused_kernel[
         # 1-stage moves over the fabric, plus a second barrier and a scratch
         # round trip (~9 us on 2xB200). At two ranks that ratio is exactly 1,
         # so this is never a win and we always use the 1-stage kernel.
-        threshold = Int.MAX
+        threshold = Int.max
     elif ngpus <= 4:
         threshold = _rank_4_per_rank_thresh()
     elif has_residual and not ctx.target.is_amd_gpu():
@@ -1658,6 +1721,7 @@ def _dispatch_fused_kernel[
             if use_split and split_scratch > scratch_bytes:
                 use_split = False
 
+    @__allow_legacy_any_origin_fields
     def launch_1stage[sw: Int]() raises {imm}:
         _allreduce_rmsnorm_fp8_launch[
             sw,
@@ -1686,6 +1750,7 @@ def _dispatch_fused_kernel[
             residual_output,
         )
 
+    @__allow_legacy_any_origin_fields
     def launch_2stage[sw: Int]() raises {imm}:
         _allreduce_rmsnorm_fp8_launch_2stage[
             sw,
@@ -1731,7 +1796,7 @@ def _dispatch_fused_kernel[
                 cols,
                 src_ptrs,
                 output_2d,
-                gamma,
+                _gamma_as_input_dtype[in_dtype](gamma),
                 epsilon,
                 weight_offset,
                 scale_ub,
@@ -1787,7 +1852,7 @@ def allreduce_rmsnorm[
         TileTensor[in_dtype, in_layout, in_origin, Engine=in_engine], ngpus
     ],
     output: TileTensor[mut=True, out_dtype, ...],
-    gamma: TileTensor[in_dtype, ...],
+    gamma: TileTensor[...],
     epsilon: Float32,
     weight_offset: Scalar[in_dtype],
     scale_ub: Float32,
@@ -1832,7 +1897,9 @@ def allreduce_rmsnorm[
     Args:
         input_buffers: Per-GPU input buffers as TileTensors.
         output: Output buffer (FP8 values when quantizing, else `in_dtype`).
-        gamma: RMSNorm gamma weights (1D TileTensor of length cols).
+        gamma: RMSNorm gamma weights (1D TileTensor of length cols), in
+            `in_dtype` or, on a float32 input, bfloat16/float16 (widened
+            exactly in registers).
         epsilon: RMSNorm epsilon for numerical stability.
         weight_offset: Additive offset for gamma weights.
         scale_ub: Upper bound for FP8 scale clamping (ignored when not
@@ -1891,10 +1958,10 @@ def allreduce_rmsnorm[
     var rows = in_num_elems // cols
 
     # Extract raw pointers from TileTensors.
-    comptime PtrType = ImmPointer[Scalar[in_dtype], ImmutAnyOrigin]
+    comptime PtrType = ImmPointer[Scalar[in_dtype], ImmAnyOrigin]
     var src_ptrs = Array[_, ngpus](
         fill_with=lambda (i: Int) -> PtrType: rebind[
-            ImmPointer[Scalar[in_dtype], ImmutAnyOrigin]
+            ImmPointer[Scalar[in_dtype], ImmAnyOrigin]
         ](input_buffers[i].ptr)
     )
 
@@ -1921,7 +1988,7 @@ def allreduce_rmsnorm[
         scale_output_1d,
         rank_sigs,
         rank,
-        scratch_bytes.or_else(Int.MAX),
+        scratch_bytes.or_else(Int.max),
         ctx,
     )
 
@@ -1956,7 +2023,7 @@ def _dispatch_ar_norm[
     ],
     normed_out: TileTensor[mut=True, in_dtype, ...],
     sum_out: TileTensor[mut=True, in_dtype, ...],
-    gamma: TileTensor[in_dtype, ...],
+    gamma: TileTensor[...],
     epsilon: Float32,
     weight_offset: Scalar[in_dtype],
     rank_sigs: Array[MutPointer[Signal, MutAnyOrigin], ngpus],
@@ -1967,13 +2034,14 @@ def _dispatch_ar_norm[
 ) raises:
     """Runtime-select the fused allreduce+norm vs a two-launch fallback.
 
-    Fuses while the full `[rows, cols]` payload fits `AR_NORM_FUSE_THRESHOLD`;
-    above it, hand off to `two_launch` (a standalone allreduce into `sum_out`
-    followed by a separate norm), caller-supplied so `comm` stays free of
-    `nn`. Nothing is calibrated off-AMD, so those targets always take
-    `two_launch`, as does any host without P2P access: the fused kernels
-    read their peers' inputs directly, while the plain allreduce falls back
-    to staged copies.
+    On AMD, fuses while the full `[rows, cols]` payload fits
+    `AR_NORM_FUSE_THRESHOLD`; above it, hand off to `two_launch` (a
+    standalone allreduce into `sum_out` followed by a separate norm),
+    caller-supplied so `comm` stays free of `nn`. Elsewhere only the
+    payloads `allreduce_rmsnorm` sends to its Lamport kernel fuse, since the
+    other fused kernels are not calibrated there. A host without P2P access
+    always takes `two_launch`: the fused kernels read their peers' inputs
+    directly, while the plain allreduce falls back to staged copies.
 
     Widths the fused kernels cannot warp-tile also take `two_launch`. The
     gate reads only `rows` and `cols`, which are identical on every rank
@@ -1981,9 +2049,13 @@ def _dispatch_ar_norm[
     barriers on shared `rank_sigs`, so a per-rank disagreement would
     deadlock. `sum_out` is written by `two_launch` only.
     """
-    comptime assert (
-        in_dtype == .bfloat16
-    ), "_dispatch_ar_norm fuse threshold is bf16-calibrated (bf16 in/out only)"
+    # The threshold is a byte count calibrated on bf16. A float32 call moves
+    # the same bytes for half the rows, so the same cut keeps it fused only
+    # where a bf16 call of equal traffic was measured to win.
+    comptime assert in_dtype in (
+        DType.bfloat16,
+        DType.float32,
+    ), "_dispatch_ar_norm supports bf16 or float32 in/out only"
 
     # The fused kernels read their peers' inputs directly; without P2P the
     # plain allreduce falls back to staged copies, so run the two-launch
@@ -1994,16 +2066,33 @@ def _dispatch_ar_norm[
         two_launch()
         return
 
-    comptime threshold = (
-        AR_NORM_FUSE_THRESHOLD if ctx.target.is_amd_gpu() else Int(0)
-    )
-
     var payload_bytes = input_buffers[0].num_elements() * size_of[in_dtype]()
     comptime last_dim_idx = in_layout.rank - 1
     var cols = Int(input_buffers[0].dim[last_dim_idx]())
-    if payload_bytes <= threshold and _fused_kernel_tiles_cols[in_dtype](
-        cols, ctx
-    ):
+    var fuse: Bool
+    comptime if ctx.target.is_amd_gpu():
+        fuse = payload_bytes <= AR_NORM_FUSE_THRESHOLD and (
+            _fused_kernel_tiles_cols[in_dtype](cols, ctx)
+        )
+    else:
+        # Off AMD only the latency-bound payloads fuse, the ones
+        # `allreduce_rmsnorm` sends to its Lamport kernel: there one launch
+        # saves the separate norm launch outright. The 1- and 2-stage fused
+        # kernels are not calibrated against the plain allreduce here, and a
+        # gamma narrower than the input only reaches those, so a mismatched
+        # gamma keeps the two-launch chain.
+        comptime sm_version = get_sm_version()
+        comptime lamport_reads_gamma = gamma.dtype == in_dtype
+        var rows = input_buffers[0].num_elements() // cols
+        fuse = (
+            dispatch_select_comm_config[
+                ngpus, sm_version, allreduce_tuning_table
+            ](payload_bytes).algorithm
+            == AllReduceAlgorithm.LAMPORT
+            and lamport_reads_gamma
+            and lamport_allreduce_rmsnorm_fits[in_dtype, ngpus](rows, cols)
+        )
+    if fuse:
         # in == out dtype, so the kernel skips its FP8 epilogue and never
         # touches the scale operand; `sum_out` (unwritten on this arm)
         # doubles as the dummy.
@@ -2024,285 +2113,6 @@ def _dispatch_ar_norm[
         two_launch()
 
 
-comptime MCAR_NORM_MAX_ROWS = 16
-"""Rows past which the arm's normed-row epilogue hands back to the shipped arms.
-
-Equal work, four B200s at TP4 and a 4096-wide hidden, residual and pre-norm
-stream on every arm: 7.4/9.3/10.3 (mcast) against 8.3/10.9/11.5 (Lamport) and
-10.7/13.0/13.6 (1-stage) us a call at 1/8/16 rows, a dead heat at 32, and the
-Lamport arm ahead from 64 (14.4 against 13.0, 20.9 against 15.9 at 128).
-
-This one is a cost bound, and it is the only reason the arm stops before the
-band: the epilogue past it is the same arithmetic on the same rows.
-"""
-
-comptime MCAR_GROUPED_MAX_ROWS = 16
-"""Rows past which the arm's grouped FP8 epilogue hands back to its staging path.
-
-The bound is the speculative decoder's acceptance, not the arm's time. The arm's
-kernel is its own algorithm (an fp32 residual add and its own reduction tree),
-so its group amax is close to the unfused chain's rather than byte-equal, and on
-MiMo-V2.6 that moves draft acceptance by a few percent with a sign that flips
-with the row count. The cap keeps the arm where it was measured to win; past it
-a grouped call runs the unfused chain, which is byte-inert (`distributed.mojo`).
-
-Not a hard ceiling on the kernel: `mcar_rmsnorm` serves any row count the
-window holds, and its oracle runs past this cap. What the cap bounds is the
-fold, i.e. which arm the graph compiler's epilogue may take.
-"""
-
-
-def _mcar_transport_supported[dtype: DType]() -> Bool:
-    """Whether the multicast boundary carries a `dtype` message at all.
-
-    The arm's kernel stores through `multimem`, which only SM90+ NVIDIA GPUs
-    have. On any other target this is false at compile time, so no caller
-    instantiates that kernel there.
-
-    Parameters:
-        dtype: Element type of the message.
-    """
-    return (
-        default_accelerator()._is_sm_9x_or_newer() and dtype == DType.bfloat16
-    )
-
-
-def mcar_rmsnorm_fits[
-    dtype: DType, ngpus: Int, quantized: Bool
-](rows: Int, cols: Int) -> Bool:
-    """Returns whether a `[rows, cols]` boundary belongs to the multicast arm.
-
-    The band is the bucket the arm replaces: the per-rank message has to fit a
-    slot of the symmetric window, which is the same 1 MiB the Lamport arm
-    reserves. Neither epilogue reaches it -- both are capped first, at
-    `MCAR_NORM_MAX_ROWS` and `MCAR_GROUPED_MAX_ROWS` -- so what decides a call
-    here is the epilogue's cap, and past it the existing path serves, unchanged.
-
-    Parameters:
-        dtype: Element type of the message.
-        ngpus: Number of participating ranks.
-        quantized: Whether the call's epilogue is the grouped FP8 row. Both
-            epilogues are capped below the band, for different reasons: the
-            normed row where a shipped arm is cheaper at equal work
-            (`MCAR_NORM_MAX_ROWS`), the grouped one where the arm costs draft
-            acceptance (`MCAR_GROUPED_MAX_ROWS`).
-
-    Args:
-        rows: Number of rows (tokens) the call reduces.
-        cols: Row width; RMSNorm runs over it.
-
-    Returns:
-        True when the multicast arm serves the shape.
-    """
-    comptime if not _mcar_transport_supported[dtype]():
-        return False
-    comptime atomic_width = Lamport.ATOMIC_BYTES // size_of[dtype]()
-    comptime epilogue_cap = (
-        MCAR_GROUPED_MAX_ROWS if quantized else MCAR_NORM_MAX_ROWS
-    )
-    var row_cap = min(mcar_window_rows[dtype](cols), epilogue_cap)
-    return (
-        2 <= ngpus <= MAX_GPUS
-        and mcar_supports_cols[ngpus](cols)
-        and cols % atomic_width == 0
-        and rows <= row_cap
-    )
-
-
-def normalized_scale_group[
-    group_size_or_per_token: Int, static_cols: Int
-]() -> Int:
-    """Returns the FP8 scale granularity with one scale a row spelled `-1`.
-
-    The dialect spells a per-token scale as the row width, so the attribute's
-    own contract makes `-1` and the row width the same granularity, and neither
-    is a group that happens to cover the row. Normalizing once keeps every test
-    downstream a test of grouping (`<= 0`, `== MCAR_GROUP`) rather than a test
-    of spelling: a caller that passes the row width reaches the same fused
-    epilogue and the same arm that `-1` reaches.
-
-    Reads only compile-time values, so a caller can gate on it at compile time.
-
-    Parameters:
-        group_size_or_per_token: The attribute as the graph carries it.
-        static_cols: The row width when the graph knows it, else `-1`.
-
-    Returns:
-        `-1` when the granularity is one scale a row, else the attribute's
-        group size.
-    """
-    comptime if group_size_or_per_token <= 0:
-        return -1
-    comptime if static_cols > 0 and group_size_or_per_token == static_cols:
-        return -1
-    return group_size_or_per_token
-
-
-def mcar_epilogue_serves[
-    in_dtype: DType,
-    out_dtype: DType,
-    scales_dtype: DType,
-    group_size_or_per_token: Int,
-]() -> Bool:
-    """Whether the multicast arm's epilogue is the one this call writes.
-
-    The arm carries two epilogues: the normed row in the message dtype, and the
-    1x128-group E4M3 row with float32 scales its port implements. Every other
-    epilogue -- a per-token scale, another group size, another FP8 flavour or
-    scale type -- is the standalone quantizer's, which a caller runs as its own
-    launch over the normed rows.
-
-    Reads only compile-time values, so a caller can gate on it at compile time.
-
-    Parameters:
-        in_dtype: Message element type of the boundary.
-        out_dtype: Element type of the quantized output.
-        scales_dtype: Element type of the quantized scales.
-        group_size_or_per_token: Columns per FP8 scale (`-1` for one a row).
-
-    Returns:
-        True when the arm's own epilogue writes this call's output.
-    """
-    comptime if not _mcar_transport_supported[in_dtype]():
-        return False
-    comptime if group_size_or_per_token <= 0:
-        return out_dtype == in_dtype
-    return (
-        group_size_or_per_token == MCAR_GROUP
-        and out_dtype == DType.float8_e4m3fn
-        and scales_dtype == DType.float32
-    )
-
-
-def mcar_rmsnorm[
-    in_dtype: DType,
-    out_dtype: DType,
-    scales_dtype: DType,
-    ngpus: Int,
-    has_residual: Bool = False,
-    multiply_before_cast: Bool = True,
-    pdl_level: PDLLevel = PDLLevel(),
-    *,
-    group_size_or_per_token: Int = -1,
-](
-    rows: Int,
-    cols: Int,
-    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin], ngpus],
-    output_2d: TileTensor[mut=True, out_dtype, ...],
-    gamma: TileTensor[in_dtype, ...],
-    epsilon: Float32,
-    weight_offset: Scalar[in_dtype],
-    scale_ub: Float32,
-    scale_output: TileTensor[mut=True, scales_dtype, ...],
-    my_rank: Int,
-    ctx: DeviceContext,
-    residual: _ComptimeConditionalTileTensor[
-        in_dtype, engaged=has_residual, ...
-    ],
-    residual_output: _ComptimeConditionalTileTensor[
-        mut=True, in_dtype, engaged=has_residual, ...
-    ],
-    window: McarWindowRank,
-) raises:
-    """The multicast arm of the fused residual boundary.
-
-    Everything `allreduce_residual_rmsnorm` does, exchanged through the team's
-    symmetric window instead of the Lamport slots: each rank multicasts its own
-    pack once (the fabric performs the fan-out), reads the peers' slots from its
-    own copy, and runs the residual add, the RMSNorm and the group-scaled FP8
-    quant in the same launch. `window` is this rank's views of that window, and
-    its device-resident call state is what rotates the generations, so a
-    captured graph replays without a host argument.
-
-    Only the shapes `mcar_rmsnorm_fits` accepts, and only the epilogues
-    `mcar_epilogue_serves` names, reach here; every other call stays on the
-    shipped paths, which is why this arm cannot regress one.
-
-    Parameters:
-        in_dtype: Input data type (bf16 on every device the arm serves).
-        out_dtype: Output data type: `in_dtype`, or a float8 type when the
-            call quantizes.
-        scales_dtype: Scale factor data type.
-        ngpus: Number of participating ranks.
-        has_residual: Whether the residual add is engaged.
-        multiply_before_cast: Matches `ops.rms_norm`.
-        pdl_level: Programmatic dependent launch level.
-        group_size_or_per_token: Scale granularity of the quantized epilogue
-            this kernel serves (`-1` is one scale a row).
-
-    Args:
-        rows: Rows (tokens) the call reduces.
-        cols: Row width.
-        src_ptrs: Per-rank input pointers.
-        output_2d: `[rows, cols]` output.
-        gamma: RMSNorm weight.
-        epsilon: RMSNorm epsilon.
-        weight_offset: Additive offset for the RMSNorm weight.
-        scale_ub: Upper bound for the quantized scale.
-        scale_output: Quantized scales in the `[cols / K, rows]` grouped
-            layout the consuming block-scaled GEMM reads (unused by the normed
-            row epilogue).
-        my_rank: This rank's index.
-        ctx: Device context for this rank.
-        residual: `[rows, cols]` residual, replicated on every rank.
-        residual_output: `[rows, cols]` pre-norm sum.
-        window: This rank's views of the team's symmetric window.
-    """
-    comptime assert mcar_epilogue_serves[
-        in_dtype, out_dtype, scales_dtype, group_size_or_per_token
-    ](), "only the epilogues the arm ports reach the multicast launch"
-    comptime assert has_residual, "the multicast arm is the residual boundary's"
-    comptime assert (
-        in_dtype == DType.bfloat16
-    ), "the multicast arm transports bf16"
-    var scale_stride = 0
-    comptime if group_size_or_per_token > 0:
-        comptime assert (
-            scale_output.rank == 2
-        ), "a grouped epilogue writes a rank-2 scale tensor"
-        # The consuming block-scaled GEMM pads the scale tensor's row
-        # dimension, so the stride is the tensor's own, never `rows`.
-        scale_stride = Int(scale_output.dim[1]())
-    # The unused epilogue output still needs a valid pointer: the kernel's
-    # `quant` variant writes one of the two, so both name the one output and
-    # its origin is erased rather than borrowed twice. The tensors are global
-    # memory; their pointers only carry the address space as a parameter.
-    var output_ptr = output_2d.ptr.unsafe_address_space_cast[
-        .GENERIC
-    ]().unsafe_origin_cast[MutUntrackedOrigin]()
-    var normed_ptr = output_ptr.unsafe_bitcast[Scalar[DType.bfloat16]]()
-    var q_ptr = output_ptr.unsafe_bitcast[Scalar[DType.float8_e4m3fn]]()
-    var scales_ptr = scale_output.ptr.unsafe_address_space_cast[.GENERIC]()
-    var residual_ptr = residual[].ptr.unsafe_address_space_cast[.GENERIC]()
-    var residual_out_ptr = residual_output[].ptr.unsafe_address_space_cast[
-        .GENERIC
-    ]()
-    var gamma_ptr = gamma.ptr.unsafe_address_space_cast[.GENERIC]()
-    allreduce_mcast_rmsnorm[
-        ngpus,
-        quant=group_size_or_per_token > 0,
-        multiply_before_cast=multiply_before_cast,
-    ](
-        src_ptrs[my_rank].unsafe_bitcast[Scalar[DType.bfloat16]](),
-        residual_ptr.unsafe_bitcast[Scalar[DType.bfloat16]](),
-        residual_out_ptr.unsafe_bitcast[Scalar[DType.bfloat16]](),
-        normed_ptr,
-        gamma_ptr.unsafe_bitcast[Scalar[DType.bfloat16]](),
-        q_ptr,
-        scales_ptr.unsafe_bitcast[Float32](),
-        scale_stride,
-        rows,
-        cols,
-        epsilon,
-        weight_offset.cast[DType.float32](),
-        scale_ub,
-        my_rank,
-        window,
-        ctx,
-        pdl_level,
-    )
-
-
 def allreduce_residual_rmsnorm[
     in_dtype: DType,
     out_dtype: DType,
@@ -2313,8 +2123,6 @@ def allreduce_residual_rmsnorm[
     in_engine: TensorEngine,
     //,
     multiply_before_cast: Bool = True,
-    *,
-    group_size_or_per_token: Int = -1,
 ](
     input_buffers: Array[
         TileTensor[in_dtype, in_layout, in_origin, Engine=in_engine], ngpus
@@ -2331,7 +2139,6 @@ def allreduce_residual_rmsnorm[
     ctx: DeviceContext,
     my_rank: Optional[Int] = None,
     scratch_bytes: Optional[Int] = None,
-    window: Optional[McarWindowRank] = None,
 ) raises:
     """Fused allreduce + residual add + RMSNorm with optional FP8 quantization.
 
@@ -2356,12 +2163,6 @@ def allreduce_residual_rmsnorm[
             float32 before the single cast to the output dtype; False casts
             the normalized value to `in_dtype` first and applies gamma in
             `in_dtype`. False requires `out_dtype == in_dtype`.
-        group_size_or_per_token: Scale granularity of the quantized epilogue:
-            `K` is one scale per `K` columns of a row, and `-1` (or the row
-            width) is one per row, the row width normalized to `-1` here. Only
-            the multicast arm serves a grouped epilogue (1x128 groups, float32
-            scales); another grouped epilogue is the caller's to run over this
-            kernel's normed output.
 
     Args:
         input_buffers: Per-GPU input buffers as TileTensors.
@@ -2383,11 +2184,6 @@ def allreduce_residual_rmsnorm[
         scratch_bytes: Bytes after each `Signal` header that kernels may
             stage through. Paths that need more take the 1-stage kernel.
             None means the caller sized it for every path.
-        window: This rank's views of the team's symmetric multicast window,
-            when the caller allocated one. Its presence is what lets the
-            dispatch take the multicast arm for the shapes that arm serves;
-            its absence is the fallback, and every path this op had before
-            still runs.
     """
     comptime assert (
         in_dtype.is_floating_point()
@@ -2408,21 +2204,14 @@ def allreduce_residual_rmsnorm[
     # to 2D, so we only need the last dim for cols and total/cols for rows.
     var in_num_elems = input_buffers[0].num_elements()
     comptime last_dim_idx = in_layout.rank - 1
-    # The graph's own spelling of one scale a row is the row width, so the
-    # granularity is normalized before anything tests it. `_shape_types` carries
-    # the same static width the composite reads, and `-1` when it is dynamic.
-    comptime group = normalized_scale_group[
-        group_size_or_per_token,
-        in_layout._shape_types[last_dim_idx].static_value,
-    ]()
     var cols = Int(input_buffers[0].dim[last_dim_idx]())
     var rows = in_num_elems // cols
 
     # Extract raw pointers from TileTensors.
-    comptime PtrType = ImmPointer[Scalar[in_dtype], ImmutAnyOrigin]
+    comptime PtrType = ImmPointer[Scalar[in_dtype], ImmAnyOrigin]
     var src_ptrs = Array[_, ngpus](
         fill_with=lambda (i: Int) -> PtrType: rebind[
-            ImmPointer[Scalar[in_dtype], ImmutAnyOrigin]
+            ImmPointer[Scalar[in_dtype], ImmAnyOrigin]
         ](input_buffers[i].ptr)
     )
 
@@ -2434,72 +2223,14 @@ def allreduce_residual_rmsnorm[
     var residual_output_2d = residual_output.as_unsafe_any_origin().reshape(
         row_major(rows, cols)
     )
+    var scale_output_1d = scale_output.reshape(row_major(rows))
+
     # PDL is verified on 2 GPUs only; 4/8-GPU runs stay OFF until someone
     # measures them. The fused kernels wait for their predecessor before they
     # signal their peers, and release the next kernel right after that wait.
     comptime pdl_level = (
         PDLLevel.OVERLAP_AT_BEGINNING if ngpus <= 2 else PDLLevel.OFF
     )
-
-    # The multicast arm takes the bucket the Lamport arm serves, for the two
-    # epilogues it ports (`mcar_epilogue_serves`). `window` is absent unless the
-    # caller allocated one, so a run that cannot carry a multicast mapping
-    # simply never reaches this branch. The define is what puts the arm in the
-    # binary at all: it is validated on one model, and a graph compiled without
-    # it never allocates a window (`distributed.mojo`), so instantiating the
-    # kernels there would be codegen nothing can reach.
-    comptime if get_defined_bool[
-        "MODULAR_MULTICAST_ALLREDUCE_RMS_NORM", False
-    ]() and mcar_epilogue_serves[in_dtype, out_dtype, scales_dtype, group]():
-        if case .Some(rank_window) = window:
-            if (
-                mcar_rmsnorm_fits[in_dtype, ngpus, quantized=group > 0](
-                    rows, cols
-                )
-                and rank_window.rows >= rows
-            ):
-                mcar_rmsnorm[
-                    in_dtype,
-                    out_dtype,
-                    scales_dtype,
-                    ngpus,
-                    has_residual=True,
-                    multiply_before_cast=multiply_before_cast,
-                    pdl_level=pdl_level,
-                    group_size_or_per_token=group,
-                ](
-                    rows,
-                    cols,
-                    src_ptrs,
-                    output_2d,
-                    gamma,
-                    epsilon,
-                    weight_offset,
-                    scale_ub,
-                    scale_output,
-                    rank,
-                    ctx,
-                    residual_2d,
-                    residual_output_2d,
-                    rank_window,
-                )
-                return
-
-    # A grouped epilogue is not this kernel's to write below the arm: the paths
-    # that follow take one scale a row. A caller asking for groups runs the
-    # boundary in the message dtype and the quantizer over its output, so
-    # reaching here means the caller lost that branch.
-    comptime if group > 0:
-        raise Error(
-            "a grouped quantized epilogue needs the multicast boundary arm;"
-            " callers that miss it run the quantizer themselves"
-        )
-
-    # The paths below address one scale a row (a grouped epilogue keeps the
-    # rank-2 tensor its consumer reads, and only the multicast arm serves it),
-    # so the flatten happens once a grouped call has been routed away.
-    var scale_output_1d = scale_output.reshape(row_major(rows))
-
     _dispatch_fused_kernel[
         in_dtype,
         out_dtype,
@@ -2520,7 +2251,7 @@ def allreduce_residual_rmsnorm[
         scale_output_1d,
         rank_sigs,
         rank,
-        scratch_bytes.or_else(Int.MAX),
+        scratch_bytes.or_else(Int.max),
         ctx,
         residual_2d,
         residual_output_2d,

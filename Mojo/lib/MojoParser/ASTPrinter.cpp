@@ -134,9 +134,8 @@ static StringRef tryGetTypeNameFromSymbolRef(SymbolRefAttr symbol) {
 /// type, allowing us to print just "x" instead.
 ///
 /// This is safe because StructType::getParamValues() always contains an entry
-/// for every declared parameter (unbound slots use UnboundAttr), so we never
-/// match a partial application — any non-auto-param entry causes early
-/// bail-out.
+/// for every declared parameter, so we never match a partial application — any
+/// non-auto-param entry causes early bail-out.
 static StringRef getIdentityReconstructionArgName(ArrayRef<TypedAttr> params) {
   if (params.empty())
     return {};
@@ -378,16 +377,6 @@ static void printParamList(raw_ostream &os, PogListAttr paramInfo,
   }
 }
 
-/// Bind every input of a generator to an UnboundAttr, so that a generator over
-/// a struct prints as the partially bound struct, e.g. `SIMD[.int, _]`.
-static ParameterEvaluator getUnboundInputsEvaluator(ArrayRef<Type> inputTypes) {
-  ParameterEvaluator evaluator;
-  for (Type type : inputTypes)
-    evaluator.appendIndexBinding(
-        UnboundAttr::get(evaluator.getReboundType(type)));
-  return evaluator;
-}
-
 /// Print the input parameter types of a generator type/attr.
 /// This needs to handle the case when 'paramInfo' is null.
 /// An additional attr/type body can be provided that will also be rebound with
@@ -434,10 +423,6 @@ printGeneratorInterface(raw_ostream &os, ArrayRef<Type> inputParamTypes,
       }
       // Any direct use of this should print as _ since we're not going to show
       // the declaration.
-      // Use UnknownAttr instead of UnboundAttr here since UnboundAttr are
-      // treated specially in a lot of places. E.g., by `BindParamAttr`. In this
-      // case, we mean a concrete value that we don't care (instead of a
-      // unprovided parameter values).
       evaluator.appendIndexBinding(UnknownAttr::get(reboundType));
       continue;
     }
@@ -729,7 +714,10 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
           // Don't print extracts out of Int.value.
           if (auto extract = dyn_cast<LIT::StructExtractAttr>(value))
             value = extract.getStructValue();
-          printParam(os, value, ctx);
+          if (!value)
+            os << "_";
+          else
+            printParam(os, value, ctx);
         },
         separator);
     os << rSeparator;
@@ -742,13 +730,15 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
     PogListAttr paramList =
         sugarCast<GeneratorType>(bindParams.getGenerator().getType())
             .getParamListAttrs();
-    if (ctx.shared && paramList &&
-        paramList.size() == bindParams.getParamValues().size()) {
-      printParamList(os, paramList, bindParams.getParamValues(), ctx,
+
+    if (ctx.shared && paramList && bindParams.getParams().isFullyBound()) {
+      printParamList(os, paramList,
+                     bindParams.getParams().getDenseBindingArray(), ctx,
                      /*typesImplied=*/true);
       return;
     }
-    printOperands(bindParams.getParamValues(), ", ", "[", "]");
+    printOperands(bindParams.getParams().getDenseBindingArray(), ", ", "[",
+                  "]");
     return;
   }
 
@@ -765,7 +755,9 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
 
   if (auto genAttr = dyn_cast<GeneratorAttr>(param)) {
     if (auto structGen = StructTypeGenerator::dynCast(genAttr)) {
-      printParam(os, structGen.getBodyWithUnboundInputs(), ctx);
+      ASTTypePrinterContext bodyCtx = ctx;
+      bodyCtx.printGeneratorInputsAsUnbound = true;
+      ASTType(structGen.getStructType()).print(os, bodyCtx);
       return;
     }
     os << "comptime";
@@ -1325,7 +1317,7 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
           if (intAttr.getValue().isZero()) {
             if (!hasContextualType)
               os << "AddressSpace";
-            os << ".GENERIC";
+            os << ".generic";
             return;
           }
         }
@@ -1421,6 +1413,10 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
 
   // Try to resolve an indexRef to a ParamDeclRefAttr for better printing.
   if (auto indexRef = dyn_cast<ParamIndexRefAttr>(param)) {
+    if (ctx.printGeneratorInputsAsUnbound && indexRef.getDepth() == 0) {
+      os << '_';
+      return;
+    }
     if (auto declRef = findDeclRefForIndexRef(indexRef, diagShared))
       return printParam(os, declRef, ctx);
 
@@ -1476,11 +1472,6 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
     os << " == ";
     printOriginParam(os, eqAttr.getRhs(), diagShared, /*elideOriginOf=*/false);
     os << ")";
-    return;
-  }
-
-  if (isa<UnboundAttr>(param)) {
-    os << "_";
     return;
   }
 
@@ -1555,26 +1546,14 @@ void ASTType::printOriginParam(raw_ostream &os, TypedAttr param,
 
 static void printRef(RefType refType, raw_ostream &os,
                      ASTTypePrinterContext ctx) {
-  os << "ref";
-  bool printed = false;
-
-  // Just print "ref" in the presence of "ref [_]".
-  // NOTE: This makes it impossible to know what the mutability is if hard
-  // coded - print something like "ref [mut=True]"?
-  if (!isa<UnboundAttr>(refType.getOrigin())) {
-    os << '[';
-    ASTType::printRefOriginParam(os, refType.getOrigin(), ctx.shared);
-    printed = true;
-  }
-
+  os << "ref[";
+  ASTType::printRefOriginParam(os, refType.getOrigin(), ctx.shared);
   if (!refType.isDefaultAddrSpace()) {
-    if (printed)
-      os << ", ";
+    os << ", ";
     ASTType::printParam(
         os, ASTType::getAddressSpaceForDisplay(refType.getAddressSpace()), ctx);
-    printed = true;
   }
-  os << (printed ? "] " : " ");
+  os << "] ";
 }
 
 static void printFnGeneratorType(FnOrFnLiteralTypeGeneratorType type,
@@ -1715,6 +1694,39 @@ static void printFnGeneratorType(FnOrFnLiteralTypeGeneratorType type,
   else
     ASTType(resultType).print(os, ctx);
   printGeneratorBodyConstraints(os, type.getParamListAttrs(), evaluator, ctx);
+  auto originMetadata = cast<FnOriginMetadataAttr>(fnType.getMetadata());
+  if (!originMetadata.getAccessSets().empty()) {
+    os << " __accesses(";
+    bool first = true;
+    for (OriginAccessSetAttr accessSet : originMetadata.getAccessSets()) {
+      if (accessSet.getAccesses().empty()) {
+        if (!first)
+          os << ", ";
+        first = false;
+        os << "none ";
+        ASTType::printOriginParam(os, accessSet.getRoot(), ctx.shared,
+                                  /*elideOriginOf=*/true);
+        continue;
+      }
+      for (TypedAttr access : accessSet.getAccesses()) {
+        if (!first)
+          os << ", ";
+        first = false;
+        bool isMutable =
+            cast<OriginType>(access.getType()).isMutableKnown(true);
+        os << (isMutable ? "mut " : "imm ");
+        ASTType::printOriginParam(os, OriginMutCastAttr::strip(access),
+                                  ctx.shared, /*elideOriginOf=*/true);
+      }
+    }
+    os << ')';
+  } else if (originMetadata.getNestedOriginAccess() ==
+             NestedOriginAccess::ReadOnly) {
+    os << " __accesses(\"__unsafe_nested_origins_read_only\")";
+  } else if (originMetadata.getNestedOriginAccess() ==
+             NestedOriginAccess::ReadNone) {
+    os << " __accesses(\"__unsafe_nested_origins_read_none\")";
+  }
 }
 
 static bool tryPrintParamClosureSourceName(ASTTypePrinterContext ctx,
@@ -1941,9 +1953,10 @@ void ASTType::print(raw_ostream &os, ASTTypePrinterContext ctx) const {
     printParam(os, paramRef.getParam(), ctx);
   } else if (auto genType = dyn_cast<GeneratorType>(type);
              genType && sugarIsa<StructMetaType>(genType.getBody())) {
-    ASTType(getUnboundInputsEvaluator(genType.getInputParamTypes())
-                .getReboundType(genType.getBody()))
-        .print(os, ctx);
+    // Print the generator as the partially bound struct, e.g. `SIMD[.int, _]`.
+    ASTTypePrinterContext bodyCtx = ctx;
+    bodyCtx.printGeneratorInputsAsUnbound = true;
+    ASTType(genType.getBody()).print(os, bodyCtx);
   } else if (auto genType = dyn_cast<GeneratorType>(type)) {
     PogListAttr paramList = genType.getParamListAttrs();
     ParameterEvaluator evaluator;

@@ -19,6 +19,10 @@ include "Common/DiagnosticFormatOptions.td"
 include "Common/DiagnosticOptions.td"
 include "Common/FixItOptions.td"
 include "Common/IncludeOptions.td"
+include "Common/ParserStatsOptions.td"
+include "Common/MLIRTimingOptions.td"
+include "Common/TimingReportOptions.td"
+include "Common/RunParameterVerifierOptions.td"
 include "Support/Driver/CommonOptions.td"
 
 //===----------------------------------------------------------------------===//
@@ -36,3 +40,5 @@ defm o : CommandOption<["-"], "o", OutputOptionGroup,
     "generated in the current working directory, with a name based on the name "
     "of the input directory."
   >>;
+
+include "Common/NamespaceOptions.td"

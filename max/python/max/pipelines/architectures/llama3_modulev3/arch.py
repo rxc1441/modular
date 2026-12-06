@@ -12,6 +12,9 @@
 # ===----------------------------------------------------------------------=== #
 """Registers Llama3 on ModuleV3 with the registry."""
 
+from max.experimental.cascade.pipelines.common_textgen import (
+    CommonTextGenPipeline,
+)
 from max.graph.weights import WeightsFormat
 from max.pipelines.context import TextContext
 from max.pipelines.lib import GraphRole, SupportedArchitecture, TextTokenizer
@@ -40,11 +43,13 @@ llama_modulev3_arch = SupportedArchitecture(
     default_weights_format=WeightsFormat.safetensors,
     multi_gpu_supported=True,
     weight_adapters={
-        WeightsFormat.safetensors: weight_adapters.convert_safetensor_state_dict,
         WeightsFormat.gguf: weight_adapters.convert_gguf_state_dict,
     },
+    weight_rules=weight_adapters.llama3_weight_rules,
+    use_weight_rules=True,
     task=PipelineTask.TEXT_GENERATION,
     config=Llama3DecoderConfig,
     supports_overlap_scheduler=False,
     supports_device_graph_capture=False,
+    cascade_pipeline_factory=CommonTextGenPipeline,
 )

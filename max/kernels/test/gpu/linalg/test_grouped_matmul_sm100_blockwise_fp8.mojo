@@ -42,6 +42,7 @@ def test_grouped_matmul_sm100_blockwise_scaled_fp8[
     use_epilogue: Bool = False,
     scales_type: DType = .float32,
     persistent: Bool = True,
+    swap_ab: Bool = False,
 ](
     num_active_experts: Int,
     num_tokens_by_expert: List[Int],
@@ -72,6 +73,7 @@ def test_grouped_matmul_sm100_blockwise_scaled_fp8[
         t" shape: ( {total_num_tokens} x {N} x {K} ) block_tile_shape: ("
         t" {block_tile_shape[0]} x {block_tile_shape[1]} x"
         t" {block_tile_shape[2]} ) transpose_b: {transpose_b}"
+        t" swap_ab: {swap_ab}"
     )
 
     assert K % BLOCK_SCALE_K == 0, "K must be divisible by BLOCK_SCALE_K"
@@ -234,7 +236,9 @@ def test_grouped_matmul_sm100_blockwise_scaled_fp8[
     )
 
     comptime if persistent:
-        grouped_matmul_sm100_blockwise_scaled_fp8_persistent[config=config](
+        grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
+            config=config, swap_ab=swap_ab
+        ](
             c_device_tt,
             a_device_tt,
             b_device_tt,
@@ -353,8 +357,8 @@ def main() raises:
         ](2, [707, 709], [0, 1], ctx)
 
         # Misaligned per-expert offset against the production umma_shape
-        # (64, 128, 32) so the BN=128 dispatch hits the partial-tile A copy
-        # path. Expert 1 starts at row 5 → byte offset 5*4=20, not 16-aligned.
+        # (64, 128, 32) so the BN=128 dispatch copies the scales by warp.
+        # Expert 1 starts at row 5 → byte offset 5*4=20, not 16-aligned.
         test_grouped_matmul_sm100_blockwise_scaled_fp8[
             .float8_e4m3fn,
             .bfloat16,
@@ -362,6 +366,54 @@ def main() raises:
             expert_shape=(256, 256),
             umma_shape=(Int(64), Int(128), Int(32)),
         ](2, [5, 11], [0, 1], ctx)
+
+        # Groups packed with no padding, as `moe_create_indices` lays them
+        # out: every group start after the first is off the 4-row (fp32
+        # scales) alignment. These tiles, and the buffer-tail tiles, load A
+        # by TMA and only the scales strip by the producer warp. Both tile
+        # heights the dispatch picks (64 and 128 rows).
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=8,
+            expert_shape=(512, 1024),
+            umma_shape=(Int(64), Int(128), Int(32)),
+        ](
+            8,
+            [37, 129, 3, 250, 67, 1, 190, 63],
+            [5, 0, 7, 2, 6, 1, 4, 3],
+            ctx,
+        )
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=8,
+            expert_shape=(512, 1024),
+            umma_shape=(Int(128), Int(128), Int(32)),
+        ](
+            8,
+            [37, 129, 3, 250, 67, 1, 190, 63],
+            [5, 0, 7, 2, 6, 1, 4, 3],
+            ctx,
+        )
+        # bf16 scales align to 8 rows: starts 36, 300 and 524 are off it.
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=6,
+            expert_shape=(512, 1024),
+            umma_shape=(Int(64), Int(128), Int(32)),
+            scales_type=.bfloat16,
+        ](6, [36, 260, 4, 132, 92, 4], [1, 3, 0, 5, 2, 4], ctx)
+        # Swapped AB: 32-row token tiles at unaligned group starts.
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=4,
+            expert_shape=(512, 1024),
+            umma_shape=(Int(32), Int(128), Int(32)),
+            swap_ab=True,
+        ](4, [37, 70, 3, 46], [2, 0, 3, 1], ctx)
 
         # total_m stride misalignment: total_num_tokens=7 with fp32 scales
         # gives a K-row stride of 7*4=28, not a multiple of 16, so
@@ -381,6 +433,90 @@ def main() raises:
             num_experts=1,
             expert_shape=(512, 1024),
         ](1, [256], [0], ctx)
+
+        # Swapped AB: the 128 weight rows of a tile on the MMA's M side and
+        # its 32 token rows on N. 36 and 64 rows take two token tiles each.
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=4,
+            expert_shape=(512, 1024),
+            umma_shape=(Int(32), Int(128), Int(32)),
+            swap_ab=True,
+        ](4, [4, 8, 36, 64], [2, 0, 3, 1], ctx)
+
+        # Swapped AB, 16 token rows a tile, at the GLM-5.3-Flash expert width;
+        # the second group's last tile runs past the buffer's 32 rows.
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=3,
+            expert_shape=(4096, 2048),
+            umma_shape=(Int(16), Int(128), Int(32)),
+            swap_ab=True,
+        ](3, [4, 20, 8], [1, 2, 0], ctx)
+
+        # Swapped AB at hidden-6144 expert shapes and decode group sizes, packed
+        # with no padding (12 rows keep the scales stride 16-byte aligned).
+        # The buffer holds fewer rows than a token tile, so the producer warp
+        # copies every tile's scales asynchronously.
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=6,
+            expert_shape=(4096, 6144),
+            umma_shape=(Int(32), Int(128), Int(32)),
+            swap_ab=True,
+        ](5, [1, 2, 4, 1, 4], [3, 0, 5, 1, 4], ctx)
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=6,
+            expert_shape=(6144, 2048),
+            umma_shape=(Int(16), Int(128), Int(32)),
+            swap_ab=True,
+        ](5, [1, 2, 4, 1, 4], [3, 0, 5, 1, 4], ctx)
+        # 192 tiles over 148 CTAs: with the scheduler's tile order, a CTA can
+        # copy a small group's scales by warp and then load the 64-row
+        # group's aligned strips by TMA, the path that fences.
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=6,
+            expert_shape=(4096, 6144),
+            umma_shape=(Int(32), Int(128), Int(32)),
+            swap_ab=True,
+        ](5, [1, 2, 4, 1, 64], [3, 0, 5, 1, 4], ctx)
+        # Three K blocks: the swapped promotion runs its last block alone.
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=6,
+            expert_shape=(4096, 384),
+            umma_shape=(Int(32), Int(128), Int(32)),
+            swap_ab=True,
+        ](5, [1, 2, 4, 1, 4], [3, 0, 5, 1, 4], ctx)
+
+        # Swapped AB with a misaligned group start (row 5): the warp copies
+        # the token tile's scales. With bf16 scales a 32-row strip is 64
+        # bytes in a 128-byte SMEM stage.
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=2,
+            expert_shape=(256, 256),
+            umma_shape=(Int(32), Int(128), Int(32)),
+            swap_ab=True,
+        ](2, [5, 11], [0, 1], ctx)
+        test_grouped_matmul_sm100_blockwise_scaled_fp8[
+            .float8_e4m3fn,
+            .bfloat16,
+            num_experts=2,
+            expert_shape=(256, 256),
+            umma_shape=(Int(32), Int(128), Int(32)),
+            scales_type=.bfloat16,
+            swap_ab=True,
+        ](2, [40, 24], [1, 0], ctx)
 
         # Simple expert routing
         test_grouped_matmul_sm100_blockwise_scaled_fp8[

@@ -12,8 +12,7 @@
 # ===----------------------------------------------------------------------=== #
 """Kimi K3's Kimi Delta Attention (ModuleV3).
 
-Direct V3 port of ``kimi_k3/layers/kda_attention.py``'s
-``kimi_k3_kda_attention`` orchestration, calling the same ``kda_decode``
+The ``KimiK3KDAAttention`` orchestration, calling the ``kda_decode``
 custom op via :func:`max.functional.inplace_custom`.
 
 Every batch takes ``kda_decode``, and the op itself picks the recurrence,
@@ -58,7 +57,7 @@ replay reads as its second output. The ring records and the fold contract
 are the unfused ops' own, so the rollback is unchanged; every other config
 keeps the four-launch chain, byte for byte.
 
-Both gate-lower-bound arms V2 supports are kept (not scoped out): the
+Both gate-lower-bound arms are kept (not scoped out): the
 "original" arm (``gate_lower_bound is None``, the kernel's own per-head
 ``-exp(A_log) * softplus(pre)``) and the "safe" arm
 (``log_alpha = bound * sigmoid(exp(A_log) * (raw_gate + dt_bias))``).
@@ -90,7 +89,10 @@ from max.nn._graph_ops.state_space.kimi_delta import (
     KdaGateMode,
 )
 from max.nn._graph_ops.state_space.kimi_delta import (
-    kda_verify_ring_conv as kda_verify_ring_conv_op,
+    kda_verify_ring_conv_packed as kda_verify_ring_conv_op,
+)
+from max.nn._graph_ops.state_space.kimi_delta import (
+    kda_verify_ring_conv_packed_gate_up as kda_verify_ring_conv_gate_up_op,
 )
 from max.nn.common_layers.mesh_axis import TP
 from max.tensor import Tensor
@@ -99,13 +101,17 @@ from max.tensor.sharding.action import PerShard
 
 from .norm import KimiRMSNormGated, kimi_rms_norm_gated
 from .short_conv import kimi_short_conv_qkv
-from .tensor_parallel import check_divisible, shard_interleaved_blocks
+from .tensor_parallel import check_divisible, fuse_rows
 
 _KIMI_O_NORM_EPS = 1e-5
-"""``KIMI_RMS_NORM_EPS`` in ``kimi_k3/layers/norm.py`` -- ``o_norm``'s eps,
+"""``KIMI_RMS_NORM_EPS`` in ``norm.py`` -- ``o_norm``'s eps,
 distinct from MLA's ``q_a_layernorm``/``kv_a_layernorm`` eps."""
 _FUSED_CONV_ARCH = "gfx950"
 """The one target the fused verify kernel is built for (CDNA4, MI355X)."""
+_GATE_UP_HEAD_MULTIPLE = 4
+"""The per-device head count the folded op requires a multiple of: it loads
+the gate's down projection in 4-element vectors from column
+``4 * inner + heads`` of the packed row."""
 
 
 def _static_extent(dim: Dim) -> int | None:
@@ -256,12 +262,11 @@ kda_verify_ring = F.functional(_kda_verify_ring)
 
 
 def _kda_verify_ring_conv(
-    raw_qkv: Tensor,
+    packed_qkvg: Tensor,
     conv_weight: Tensor,
     conv_pool: Tensor,
     conv_row_id: Tensor,
     raw_gate: Tensor,
-    beta_logits: Tensor,
     a_log: Tensor,
     dt_bias: Tensor,
     input_row_offsets: Tensor,
@@ -271,13 +276,12 @@ def _kda_verify_ring_conv(
     ring_row_id: Tensor | PerShard[Tensor],
     verify_width: TensorValue,
     norm_weight: Tensor,
-    norm_gate: Tensor,
     out_type: TensorType,
     *,
     gate_mode: KdaGateMode,
     norm_eps: float,
 ) -> tuple[TensorValue, TensorValue]:
-    """Runs the fused verify op; see ``kimi_delta.kda_verify_ring_conv``.
+    """Runs the fused verify op; see ``kimi_delta.kda_verify_ring_conv_packed``.
 
     A thin bridge onto the shared wrapper rather than a local
     ``ops.inplace_custom`` call, so the operand contract and its checks
@@ -290,24 +294,24 @@ def _kda_verify_ring_conv(
     assert isinstance(ring_pool, Tensor)
     assert isinstance(ring_row_id, Tensor)
     return kda_verify_ring_conv_op(
-        TensorValue(raw_qkv),
+        TensorValue(packed_qkvg),
         TensorValue(conv_weight),
         BufferValue(conv_pool),
         TensorValue(conv_row_id),
         TensorValue(raw_gate),
-        TensorValue(beta_logits),
         TensorValue(a_log),
         TensorValue(dt_bias),
-        ops.cast(TensorValue(input_row_offsets), DType.int32),
+        TensorValue(input_row_offsets),
         BufferValue(state_pool),
-        ops.cast(TensorValue(recurrent_row_id), DType.int32),
+        TensorValue(recurrent_row_id),
         BufferValue(ring_pool),
         TensorValue(ring_row_id),
         verify_width,
         TensorValue(norm_weight),
-        TensorValue(norm_gate),
         out_type=TensorType(
-            out_type.dtype, out_type.shape, device=TensorValue(raw_qkv).device
+            out_type.dtype,
+            out_type.shape,
+            device=TensorValue(packed_qkvg).device,
         ),
         norm_eps=norm_eps,
         gate_mode=gate_mode,
@@ -317,6 +321,65 @@ def _kda_verify_ring_conv(
 
 
 kda_verify_ring_conv = F.functional(_kda_verify_ring_conv)
+
+
+def _kda_verify_ring_conv_gate_up(
+    packed_qkvg: Tensor,
+    conv_weight: Tensor,
+    conv_pool: Tensor,
+    conv_row_id: Tensor,
+    gate_up_weight: Tensor,
+    a_log: Tensor,
+    dt_bias: Tensor,
+    input_row_offsets: Tensor,
+    state_pool: Tensor,
+    recurrent_row_id: Tensor,
+    ring_pool: Tensor | PerShard[Tensor],
+    ring_row_id: Tensor | PerShard[Tensor],
+    verify_width: TensorValue,
+    norm_weight: Tensor,
+    out_type: TensorType,
+    *,
+    gate_mode: KdaGateMode,
+    norm_eps: float,
+) -> tuple[TensorValue, TensorValue]:
+    """Runs the fused verify op with the gate's up projection folded in.
+
+    :func:`_kda_verify_ring_conv`'s bridge onto
+    ``kimi_delta.kda_verify_ring_conv_packed_gate_up``: the raw gate operand
+    is replaced by ``f_b_proj``'s weight, and the op reads the gate's down
+    projection from the packed row's tail.
+    """
+    assert isinstance(ring_pool, Tensor)
+    assert isinstance(ring_row_id, Tensor)
+    return kda_verify_ring_conv_gate_up_op(
+        TensorValue(packed_qkvg),
+        TensorValue(conv_weight),
+        BufferValue(conv_pool),
+        TensorValue(conv_row_id),
+        TensorValue(gate_up_weight),
+        TensorValue(a_log),
+        TensorValue(dt_bias),
+        TensorValue(input_row_offsets),
+        BufferValue(state_pool),
+        TensorValue(recurrent_row_id),
+        BufferValue(ring_pool),
+        TensorValue(ring_row_id),
+        verify_width,
+        TensorValue(norm_weight),
+        out_type=TensorType(
+            out_type.dtype,
+            out_type.shape,
+            device=TensorValue(packed_qkvg).device,
+        ),
+        norm_eps=norm_eps,
+        gate_mode=gate_mode,
+        beta_mode="logits",
+        state_layout=STATE_LAYOUT,
+    )
+
+
+kda_verify_ring_conv_gate_up = F.functional(_kda_verify_ring_conv_gate_up)
 
 
 def _kimi_short_conv_qkv_verify(
@@ -330,10 +393,10 @@ def _kimi_short_conv_qkv_verify(
     """Runs the verify form of :func:`.short_conv.kimi_short_conv_qkv`.
 
     Kept here rather than in ``short_conv.py`` so the plain form stays the
-    V2 port alone. Same fp32 working dtype and the same raw fp32 output (the
-    caller applies ``silu`` per q/k/v slice); the kernel writes the live
-    window only at a verify width of zero, and with drafts it returns the
-    copy of its input the conv replay replays over instead.
+    shared-kernel bridge alone. Same fp32 working dtype and the same raw
+    fp32 output (the caller applies ``silu`` per q/k/v slice); the kernel
+    writes the live window only at a verify width of zero, and with drafts
+    it returns the copy of its input the conv replay replays over instead.
     """
     conv, window = gated_delta_conv1d_verify_fwd(
         qkv_input_ragged=ops.cast(TensorValue(x_qkv_ragged), DType.float32),
@@ -427,6 +490,7 @@ class KimiK3KDAAttention(
         gate_lower_bound: float | None,
         *,
         pin_fma: bool = False,
+        a_log_size: int | None = None,
     ) -> None:
         """Builds the KDA attention.
 
@@ -443,6 +507,9 @@ class KimiK3KDAAttention(
             explicit ``fma``s, the bit-identity a speculative build's
             verify-ring and fold kernels need; plain serving keeps the
             kernel's default, which only AMD ever unpins.
+            a_log_size: The length the checkpoint stores ``A_log`` at, which
+                may pad the per-head coefficients with zeros; ``None`` is
+                ``num_heads``.
         """
         super().__init__()
         if gate_lower_bound is not None and gate_lower_bound != -5.0:
@@ -456,28 +523,31 @@ class KimiK3KDAAttention(
         self.pin_fma = pin_fma
         inner = num_heads * head_dim
 
-        # One merged q/k/v/g/beta projection: separate GEMMs reading the
-        # same input cannot share a launch, one wide GEMM can. Under TP the
-        # merged weight is interleaved per rank exactly like `conv_weight`
-        # (see `_fuse_qkvgb_proj` in the weight adapter), so the `split`
-        # below still hands each rank its own q, k, v, g and beta, and the
-        # qkv prefix keeps the per-rank [q_r | k_r | v_r] order the packed
-        # conv weight expects. Beta leaves the GEMM rounded once to the
-        # model dtype and widens back to fp32 for the kda op.
-        self.qkvg_proj = Linear(
-            in_dim=hidden_size,
-            out_dim=4 * inner + num_heads,
-            bias=False,
+        # The checkpoint's tensors as it stores them. The graph fuses the
+        # projections that read the layer input into one GEMM's weight and
+        # packs the three convs into one (`_packed_qkvg_weight`,
+        # `_conv_weight`); both depend only on weights, so they run once,
+        # at initialization.
+        self.q_proj = Linear(in_dim=hidden_size, out_dim=inner, bias=False)
+        self.k_proj = Linear(in_dim=hidden_size, out_dim=inner, bias=False)
+        self.v_proj = Linear(in_dim=hidden_size, out_dim=inner, bias=False)
+        self.g_proj = Linear(in_dim=hidden_size, out_dim=inner, bias=False)
+        self.b_proj = Linear(in_dim=hidden_size, out_dim=num_heads, bias=False)
+        self.q_conv1d = Tensor.zeros(
+            [inner, 1, conv_kernel_size], dtype=DType.float32
         )
-        # Fused q/k/v depthwise conv weight: see `_fuse_qkv_conv_weight`
-        # in the weight adapter, which concatenates the checkpoint's
-        # separate per-projection conv weights at load time.
-        self.conv_weight = Tensor.zeros([3 * inner, conv_kernel_size])
-
+        self.k_conv1d = Tensor.zeros(
+            [inner, 1, conv_kernel_size], dtype=DType.float32
+        )
+        self.v_conv1d = Tensor.zeros(
+            [inner, 1, conv_kernel_size], dtype=DType.float32
+        )
         self.f_a_proj = Linear(in_dim=hidden_size, out_dim=head_dim, bias=False)
         self.f_b_proj = Linear(in_dim=head_dim, out_dim=inner, bias=False)
-        self.a_log = Tensor.zeros([num_heads, head_dim], dtype=DType.float32)
-        self.dt_bias = Tensor.zeros([num_heads, head_dim], dtype=DType.float32)
+        self.a_log = Tensor.zeros(
+            [a_log_size or num_heads], dtype=DType.float32
+        )
+        self.dt_bias = Tensor.zeros([inner], dtype=DType.float32)
 
         self.o_norm = KimiRMSNormGated(head_dim, eps=_KIMI_O_NORM_EPS)
         self.o_proj = Linear(in_dim=inner, out_dim=hidden_size, bias=False)
@@ -489,8 +559,55 @@ class KimiK3KDAAttention(
     :class:`KdaVerifyBinding`.
     """
 
+    def _packed_qkvg_weight(self) -> Tensor:
+        """The fused input GEMM's weight, per rank ``[q | k | v | g | b | f_a]``.
+
+        The qkv prefix keeps the per-rank order the packed conv expects.
+        ``f_a_proj`` is replicated, so every rank's block holds all of it:
+        each rank's ``f_b_proj`` slice reads the whole gate row.
+        """
+        return fuse_rows(
+            [
+                self.q_proj.weight,
+                self.k_proj.weight,
+                self.v_proj.weight,
+                self.g_proj.weight,
+                self.b_proj.weight,
+                self.f_a_proj.weight,
+            ]
+        )
+
+    def _conv_weight(self) -> Tensor:
+        """The packed ``[3 * inner, kernel]`` conv weight, per rank ``[q | k | v]``."""
+        fused = fuse_rows([self.q_conv1d, self.k_conv1d, self.v_conv1d])
+        return F.reshape(
+            fused,
+            [3 * self.num_heads * self.head_dim, int(self.q_conv1d.shape[-1])],
+        )
+
+    def _gate_params(self) -> tuple[Tensor, Tensor]:
+        """``a_log`` and ``dt_bias`` per channel, both ``[num_heads, head_dim]``.
+
+        ``a_log`` holds one coefficient per head, past which a checkpoint may
+        pad it with zeros; each head's coefficient covers its channels.
+        """
+        a_log = F.broadcast_to(
+            F.reshape(self.a_log[: self.num_heads], [self.num_heads, 1]),
+            [self.num_heads, self.head_dim],
+        )
+        dt_bias = F.reshape(self.dt_bias, [self.num_heads, self.head_dim])
+        mesh = self.dt_bias.mesh
+        if TP in mesh.axis_names and mesh.axis_size(TP) > 1:
+            heads = NamedMapping(mesh, (TP, None))
+            a_log = a_log.to(heads)
+            dt_bias = dt_bias.to(heads)
+        return a_log, dt_bias
+
     def _fused_verify_eligible(
-        self, qkv: Tensor, row_offsets: Tensor, verify_width: TensorValue
+        self,
+        packed_qkvg: Tensor,
+        row_offsets: Tensor,
+        verify_width: TensorValue,
     ) -> bool:
         """Whether the fused verify op covers this layer's config and batch.
 
@@ -500,8 +617,8 @@ class KimiK3KDAAttention(
         The qkv family may be bf16 (production) or fp32 (the fp32-exact
         integration tests), and the op binds the o_norm weight and gate to
         that same dtype. Anything else -- the 32-wide head configs, the
-        "original" gate, another accelerator, an o_norm weight the binding
-        would reject -- keeps the unfused verify chain, byte for byte.
+        "original" gate, another accelerator -- keeps the unfused verify
+        chain, byte for byte.
 
         The batch must also be a uniform verify: the op holds every row to
         one token and its drafts. A mixed verify carries prompt rows, which
@@ -512,13 +629,12 @@ class KimiK3KDAAttention(
         if not (
             self.gate_lower_bound is not None
             and self.head_dim == 128
-            and int(self.conv_weight.shape[1]) == 4
-            and qkv.dtype in (DType.bfloat16, DType.float32)
-            and self.o_norm.weight.dtype == qkv.dtype
+            and int(self.q_conv1d.shape[-1]) == 4
+            and packed_qkvg.dtype in (DType.bfloat16, DType.float32)
             and _on_fused_conv_arch()
         ):
             return False
-        total = _static_extent(qkv.shape[0])
+        total = _static_extent(packed_qkvg.shape[0])
         batch = _static_extent(row_offsets.shape[0])
         drafts = _static_extent(verify_width.shape[0])
         if total is None or batch is None:
@@ -533,12 +649,23 @@ class KimiK3KDAAttention(
         # A width of zero is the context step, whose arm takes any rows.
         return drafts == 0 or total == (batch - 1) * (drafts + 1)
 
+    def _folds_gate_up(self, mesh_tp: int) -> bool:
+        """Whether the fused verify op runs ``f_b_proj`` itself.
+
+        The op reads the gate's down projection from the fused input GEMM's
+        tail columns and binds ``f_b_proj``'s weight to the packed row's
+        dtype.
+        """
+        return (
+            self.f_b_proj.weight.dtype == self.q_proj.weight.dtype
+            and (self.num_heads // mesh_tp) % _GATE_UP_HEAD_MULTIPLE == 0
+        )
+
     def _fused_verify_forward(
         self,
         x: Tensor,
-        qkv: Tensor,
-        gate_pre: Tensor,
-        beta_pre: Tensor,
+        packed_qkvg: Tensor,
+        gate_down: Tensor,
         binding: KdaVerifyBinding,
         conv_pool: Tensor,
         conv_row_id: Tensor,
@@ -548,37 +675,22 @@ class KimiK3KDAAttention(
     ) -> Tensor:
         """Runs the whole verify chain as the one fused op.
 
-        The beta and norm-gate blocks come from the one fused input GEMM
-        (`gate_pre`, `beta_pre`); the raw gate -- the two-stage projection
-        the GEMM does not cover -- and the per-channel gate parameters are
-        built here rather than hoisted ahead of the verify branch, so the
-        plain and the unfused-verify paths keep their exact construction
-        order.
+        The op takes the fused input GEMM's packed ``q | k | v | gate | beta``
+        output whole and carves the qkv, the norm-gate and the beta views out
+        of it itself (see ``kimi_delta.kda_verify_ring_conv_packed``), so no
+        block is materialized as a copy ahead of the launch. The raw gate --
+        the up projection the GEMM does not cover -- runs inside the op when
+        ``_folds_gate_up`` holds, which reads the ``gate_down`` columns at the
+        packed row's tail; otherwise it is built here off the ``gate_down``
+        columns `packed_qkvg` is split into, and those tail columns sit past
+        everything the op views -- it walks its own row stride -- so they cost
+        it nothing.
         """
         total_seq_len = x.shape[0]
-        # The fused op takes the gate and beta at the ranks it requires
-        # ([1, T, H, K] and [1, T, H]), which the reshapes below build; it
-        # does not add the leading axis itself.
-        raw_gate = F.reshape(
-            self.f_b_proj(self.f_a_proj(x)),
-            [1, total_seq_len, self.num_heads, self.head_dim],
-        )
-        beta_logits = F.reshape(
-            F.cast(beta_pre, DType.float32),
-            [1, total_seq_len, self.num_heads],
-        )
-        norm_gate = F.reshape(
-            gate_pre,
-            [total_seq_len, self.num_heads, self.head_dim],
-        )
-        # The fused op runs its conv over the same fp32 weight cast the
-        # unfused arm's conv op takes, so both arms round the weight once,
-        # identically.
-        conv_weight = self.conv_weight.cast(DType.float32)
         # The output type is the caller's declaration, as the unfused path's
         # own op call: under TP the op's output holds the per-device head
         # count, which only the layer knows.
-        mesh = self.conv_weight.mesh
+        mesh = self.q_proj.weight.mesh
         tp_active = TP in mesh.axis_names and mesh.axis_size(TP) > 1
         tp_size = mesh.axis_size(TP) if tp_active else 1
         heads_per_device = self.num_heads // tp_size
@@ -587,23 +699,37 @@ class KimiK3KDAAttention(
             [1, total_seq_len, heads_per_device, self.head_dim],
             device=x.mesh.devices[0] if x.is_distributed else x.device,
         )
-        normed, window = kda_verify_ring_conv(
-            qkv,
-            conv_weight,
+        if self._folds_gate_up(tp_size):
+            # The op runs `f_b_proj` over the packed row's `gate_down` tail,
+            # so the graph launches neither that GEMM nor the copy that made
+            # its input contiguous.
+            verify_op = kda_verify_ring_conv_gate_up
+            gate_operand = self.f_b_proj.weight
+        else:
+            # The fused op takes the gate at the rank it requires ([1, T, H,
+            # K]); it does not add the leading axis itself, so the reshape
+            # here builds it.
+            verify_op = kda_verify_ring_conv
+            gate_operand = F.reshape(
+                self.f_b_proj(gate_down),
+                [1, total_seq_len, self.num_heads, self.head_dim],
+            )
+        a_log, dt_bias = self._gate_params()
+        normed, window = verify_op(
+            packed_qkvg,
+            self._conv_weight(),
             conv_pool,
             conv_row_id,
-            raw_gate,
-            beta_logits,
-            F.cast(self.a_log, DType.float32),
-            F.cast(self.dt_bias, DType.float32),
+            gate_operand,
+            a_log,
+            dt_bias,
             input_row_offsets,
             state_pool,
             recurrent_row_id,
             binding.ring_pool,
             binding.ring_row_id,
             binding.verify_width,
-            self.o_norm.weight,
-            norm_gate,
+            self.o_norm.weight.cast(packed_qkvg.dtype),
             out_type,
             gate_mode="safe",
             norm_eps=self.o_norm.eps,
@@ -659,27 +785,40 @@ class KimiK3KDAAttention(
         binding = self.verify_binding
         total_seq_len = x.shape[0]
         inner = self.num_heads * self.head_dim
-        mesh = self.conv_weight.mesh
+        mesh = self.q_proj.weight.mesh
         tp_active = TP in mesh.axis_names and mesh.axis_size(TP) > 1
         tp_size = mesh.axis_size(TP) if tp_active else 1
 
-        # One fused GEMM for the q/k/v/g/beta projections; the split sizes
-        # are GLOBAL (a distributed `split` sections each rank's own piece),
-        # so each rank lands its own q/k/v block, its own g and its own
-        # beta heads.
-        qkv, gate_pre, beta_pre = self.qkvg_proj(x).split(
-            [3 * inner, inner, self.num_heads], axis=1
+        # One GEMM for every projection that reads the layer input: separate
+        # GEMMs cannot share a launch, and at decode row counts the gate's
+        # `head_dim`-row down projection was a whole launch of its own. The
+        # split sizes are GLOBAL (a distributed `split` sections each rank's
+        # own piece), so each rank lands its own q/k/v block, its own g, its
+        # own beta heads, and -- off the `tp_size *` width -- the whole gate
+        # row, which `f_b_proj` then reduces per head.
+        weight = self._packed_qkvg_weight()
+        packed_qkvg = x.cast(weight.dtype) @ weight.T
+        qkv, gate_pre, beta_pre, gate_down = packed_qkvg.split(
+            [3 * inner, inner, self.num_heads, tp_size * self.head_dim],
+            axis=1,
         )
+        if tp_active:
+            # `f_a_proj`'s rows are replicated, so its slice is whole on
+            # every device despite the GEMM's sharded columns: restate that
+            # placement (the `split` kept the shards local, a slice would
+            # have gathered them).
+            gate_down = gate_down.rebind_mapping(
+                NamedMapping(gate_down.mesh, (None, None))
+            )
         if binding is not None and self._fused_verify_eligible(
-            qkv, input_row_offsets, binding.verify_width
+            packed_qkvg, input_row_offsets, binding.verify_width
         ):
             # The fused verify arm: one launch covers the conv, the glue,
             # the ring and the norm (see the module docstring).
             return self._fused_verify_forward(
                 x,
-                qkv,
-                gate_pre,
-                beta_pre,
+                packed_qkvg,
+                gate_down,
                 binding,
                 conv_pool,
                 conv_row_id,
@@ -687,15 +826,12 @@ class KimiK3KDAAttention(
                 recurrent_row_id,
                 input_row_offsets,
             )
+        conv_weight = self._conv_weight()
         if binding is None:
             qkv = kimi_short_conv_qkv(
-                qkv, self.conv_weight, conv_pool, conv_row_id, input_row_offsets
+                qkv, conv_weight, conv_pool, conv_row_id, input_row_offsets
             )
         else:
-            # The verify conv takes the same fp32 weight cast the fused
-            # arm's in-kernel conv uses, so both arms round the weight
-            # once, identically.
-            conv_weight = self.conv_weight.cast(DType.float32)
             conv_out, window = kimi_short_conv_qkv_verify(
                 qkv,
                 conv_weight,
@@ -713,8 +849,8 @@ class KimiK3KDAAttention(
             qkv = qkv.rebind_mapping(NamedMapping(qkv.mesh, (None, TP)))
         elif mesh.num_devices > 1:
             # Same restatement, for a mesh with no `tp` axis (pure EP).
-            # Here `qkvg_proj` is replicated rather than sharded, but the
-            # custom op's output still needs the mapping restated.
+            # Here the packed weight is replicated rather than sharded, but
+            # the custom op's output still needs the mapping restated.
             qkv = qkv.rebind_mapping(NamedMapping(qkv.mesh, (None, None)))
         q_flat, k_flat, v_flat = qkv.split([inner, inner, inner], axis=1)
 
@@ -752,7 +888,7 @@ class KimiK3KDAAttention(
         v = as_heads(v_flat)
 
         raw_gate = F.reshape(
-            self.f_b_proj(self.f_a_proj(x)),
+            self.f_b_proj(gate_down),
             [1, total_seq_len, self.num_heads, self.head_dim],
         )
         # `kda_decode` takes float32 beta logits; the fused GEMM's
@@ -762,8 +898,9 @@ class KimiK3KDAAttention(
             [1, total_seq_len, self.num_heads],
         )
 
-        a_log_f32 = F.cast(self.a_log, DType.float32)
-        dt_bias_f32 = F.cast(self.dt_bias, DType.float32)
+        a_log, dt_bias = self._gate_params()
+        a_log_f32 = F.cast(a_log, DType.float32)
+        dt_bias_f32 = F.cast(dt_bias, DType.float32)
         raw_gate_f32 = F.cast(raw_gate, DType.float32)
         if self.gate_lower_bound is None:
             kernel_a_log = a_log_f32[:, 0]
@@ -855,7 +992,11 @@ class KimiK3KDAAttention(
         # Called as the function rather than through the module's forward
         # because the output dtype is this layer's per-call choice.
         normed = kimi_rms_norm_gated(
-            o, self.o_norm.weight, gate, self.o_norm.eps, out_dtype=x.dtype
+            o,
+            self.o_norm.weight.cast(x.dtype),
+            gate,
+            self.o_norm.eps,
+            out_dtype=x.dtype,
         )
         return self.o_proj(F.reshape(normed, [total_seq_len, inner]))
 
@@ -865,9 +1006,12 @@ def tensor_parallel_kda_attention(
 ) -> KimiK3KDAAttention:
     """Shards a KDA layer by head along the ``tp`` mesh axis.
 
-    ``f_a_proj`` (the gate's rank-``head_dim`` down projection) and
-    ``o_norm`` (which normalizes within a head) stay replicated. ``o_proj``
-    is sharded on its input dim, so the caller must allreduce the output.
+    ``f_a_proj`` (the gate's rank-``head_dim`` down projection) stays
+    replicated, because every rank's ``f_b_proj`` slice needs the full
+    ``head_dim`` gate row; so do ``o_norm``, which normalizes within a head,
+    and ``a_log`` and ``dt_bias``, which the graph shards once it lays them
+    out per channel. ``o_proj`` is sharded on its input dim, so the caller
+    must allreduce the output.
     """
     tp_size = mesh.axis_size(TP)
     if tp_size == 1:
@@ -875,15 +1019,18 @@ def tensor_parallel_kda_attention(
     check_divisible("KDA head count", layer.num_heads, tp_size)
 
     row_mapping = NamedMapping(mesh, (TP, None))
-    # The adapter already interleaved the fused qkvg weight per rank, so a
-    # plain row mapping shards it; `shard_interleaved_blocks` cannot
-    # express its unequal [q_r | k_r | v_r | g_r | b_r] blocks.
-    layer.qkvg_proj.weight = layer.qkvg_proj.weight.to(row_mapping)
-    layer.f_b_proj.weight = layer.f_b_proj.weight.to(row_mapping)
-    layer.a_log = layer.a_log.to(row_mapping)
-    layer.dt_bias = layer.dt_bias.to(row_mapping)
+    for proj in (
+        layer.q_proj,
+        layer.k_proj,
+        layer.v_proj,
+        layer.g_proj,
+        layer.b_proj,
+        layer.f_b_proj,
+    ):
+        proj.weight = proj.weight.to(row_mapping)
+    conv_mapping = NamedMapping(mesh, (TP, None, None))
+    layer.q_conv1d = layer.q_conv1d.to(conv_mapping)
+    layer.k_conv1d = layer.k_conv1d.to(conv_mapping)
+    layer.v_conv1d = layer.v_conv1d.to(conv_mapping)
     layer.o_proj.weight = layer.o_proj.weight.to(NamedMapping(mesh, (None, TP)))
-    layer.conv_weight = shard_interleaved_blocks(
-        layer.conv_weight, mesh, num_blocks=3, axis=0
-    )
     return layer

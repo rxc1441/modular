@@ -235,11 +235,11 @@ def KGEN_GeneratorType : KGENType<"Generator", "generator", [
       PartiallySpecializedInputParams &specialization,
       function_ref<InFlightDiagnostic()> emitErrorFn = {});
     GeneratorType getSpecializedGenerator(
-      ArrayRef<TypedAttr> paramBindings,
+      ParamsBindingArrayAttr paramBindings,
       ParameterEvaluationContext *evaluationContext,
       function_ref<InFlightDiagnostic()> emitErrorFn = {});
     GeneratorType getSpecializedGenerator(
-      ArrayRef<TypedAttr> paramBindings,
+      ParamsBindingArrayAttr paramBindings,
       ParameterEvaluationContext *evaluationContext,
       Location location);
 
@@ -457,9 +457,6 @@ def KGEN_FuncType : KGENType<"Func", "func", [
     /// Get the origin set of the capture lifetimes.
     TypedAttr getCaptureOrigins();
 
-    /// Get whether nested lifetimes are excluded from exclusivity checking.
-    bool getIsNestedOriginsReadOnly();
-
     /// Get whether the function establishes new interior origins.
     bool getDefinesInteriorOrigins();
 
@@ -496,6 +493,7 @@ def KGEN_FuncType : KGENType<"Func", "func", [
     Type getIfVariadicListOrPack(size_t index);
 
     /// Returns the index of the pack variadic arg, or std::nullopt if none.
+    /// Keyword-only arguments and a keyword vararg can follow the pack.
     std::optional<size_t> findPackVarArgIndex();
 
     /// Returns true if the signature has keyword variadic arguments.
@@ -881,10 +879,6 @@ def KGEN_StructType : KGENType<"Struct", "struct", [
     DefaultValuedParameter<"TypedAttr",
                            "$_builder.getIndexAttr(1)">:$minAlignment,
 
-    // This is true when this corresponds to a variadic parameter pack. This is
-    // looked at by ArgConvention lowering to know when it can flatten a pack.
-    "bool":$isParamPack,
-
     // Whether the struct is a memory layout (the type domain), a value
     // representation (the value domain), or undecided.
     "StructDomain":$domain
@@ -902,22 +896,18 @@ def KGEN_StructType : KGENType<"Struct", "struct", [
     // explicit alignment) when TypedAttr{} is passed.
     TypeBuilder<(ins "TypedAttr":$variadic,
                      CArg<"TypedAttr", "{}">:$isMemoryOnly,
-                     CArg<"TypedAttr", "{}">:$minAlignment,
-                     CArg<"bool", "false">:$isParamPack), [{}]>,
+                     CArg<"TypedAttr", "{}">:$minAlignment), [{}]>,
     // Builder that takes every flag, for rebuilding an existing struct.
     TypeBuilder<(ins "TypedAttr":$variadic,
                      "TypedAttr":$isMemoryOnly,
                      "TypedAttr":$minAlignment,
-                     "bool":$isParamPack,
                      "StructDomain":$domain), [{}]>,
     // Convenience builder with bool isMemoryOnly (wraps in BoolAttr).
     TypeBuilder<(ins "TypedAttr":$variadic,
                      "bool":$isMemoryOnly,
-                     CArg<"TypedAttr", "{}">:$minAlignment,
-                     CArg<"bool", "false">:$isParamPack), [{
+                     CArg<"TypedAttr", "{}">:$minAlignment), [{
       return get($_ctxt, variadic,
-                 BoolAttr::get($_ctxt, isMemoryOnly), minAlignment,
-                 isParamPack);
+                 BoolAttr::get($_ctxt, isMemoryOnly), minAlignment);
     }]>,
     // Builder with TypedAttr variadic (infers context from variadic).
     TypeBuilderWithInferredContext<(ins "TypedAttr":$variadic,
@@ -949,6 +939,12 @@ def KGEN_StructType : KGENType<"Struct", "struct", [
     /// Get the number of struct elements. Returns std::nullopt if parametric.
     std::optional<size_t> getNumElements() const;
 
+    /// Get the byte offset of each element on `target`. Each element is at
+    /// the next offset aligned for it. Returns std::nullopt if the struct is
+    /// parametric or an element has no known size or alignment.
+    std::optional<SmallVector<int64_t>>
+    getElementOffsets(TargetInfoAttr target) const;
+
     /// True iff this struct's layout is known to use the memory-only ABI
     /// (not register-passable). Reads `isMemoryOnly`: a concrete `BoolAttr`
     /// means the answer is final; an i1 constraint proposition (conditional
@@ -961,14 +957,12 @@ def KGEN_StructType : KGENType<"Struct", "struct", [
     /// Builds a layout struct, which reduces each element to its layout half.
     static StructType getLayoutDomain(MLIRContext *context, TypedAttr variadic,
                                       TypedAttr isMemoryOnly = {},
-                                      TypedAttr minAlignment = {},
-                                      bool isParamPack = false);
+                                      TypedAttr minAlignment = {});
 
     /// Builds a value struct, which keeps each element whole.
     static StructType getValueDomain(MLIRContext *context, TypedAttr variadic,
                                      TypedAttr isMemoryOnly = {},
-                                     TypedAttr minAlignment = {},
-                                     bool isParamPack = false);
+                                     TypedAttr minAlignment = {});
 
     bool isLayoutDomain() const { return getDomain() == StructDomain::Layout; }
     bool isValueDomain() const { return getDomain() == StructDomain::Value; }
@@ -1062,6 +1056,36 @@ def KGEN_StructInstanceType : KGENType<"StructInstance", "struct_inst"> {
   let genVerifyDecl = 1;
 
   let extraClassDeclaration = [{
+    void print(AsmPrinter &p, KGENParamPrinter &printer) const;
+  }];
+}
+
+//===----------------------------------------------------------------------===//
+// UntaggedUnionType
+//===----------------------------------------------------------------------===//
+
+def KGEN_UntaggedUnionType : KGENType<"UntaggedUnion", "untagged_union", [
+    DeclareTypeInterfaceMethods<DataLayoutInterface>,
+    DeclareTypeInterfaceMethods<MemoryableTypeInterface>
+]> {
+  let summary = "Overlapping storage without a tag or lifecycle";
+  let description = [{
+    Members share offset zero. The store extent is the largest member's
+    allocation size, without rounding to the strictest member alignment.
+    This allows a following field to occupy the union's tail padding.
+    An empty union has size zero and alignment one. Values and struct fields
+    use the store extent; standalone allocations and array elements round it
+    up to the union's alignment. Enclosing storage supplies any tag and
+    lifecycle.
+  }];
+  let parameters = (ins "TypedAttr":$variadic);
+  let hasCustomAssemblyFormat = 1;
+  let skipDefaultBuilders = 1;
+  let builders = [TypeBuilder<(ins "TypedAttr":$variadic)>];
+  let genVerifyDecl = 1;
+  let extraClassDeclaration = [{
+    static UntaggedUnionType getFromBytecode(TypedAttr variadic);
+
     void print(AsmPrinter &p, KGENParamPrinter &printer) const;
   }];
 }

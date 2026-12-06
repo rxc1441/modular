@@ -38,9 +38,8 @@ from linalg.matmul.gpu.sm100_structured.structured_kernels.config import (
     MatmulConfig,
 )
 from max.gpu import block_dim, block_idx, thread_idx
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from std.utils.coord import Coord
-from std.utils.index import IndexList
 
 # Mask that keeps sign, exponent and the top 7 mantissa bits: the bf16 value
 # nearest below the fp32 input in magnitude.
@@ -91,8 +90,8 @@ def router_gate_tf32_gemm[
     cta_group: Int = 2,
 ](
     c: TileTensor[.float32, c_layout, MutAnyOrigin, Engine=c_engine],
-    a: TileTensor[.bfloat16, a_layout, ImmutAnyOrigin, Engine=a_engine],
-    b: TileTensor[.float32, b_layout, ImmutAnyOrigin, Engine=b_engine],
+    a: TileTensor[.bfloat16, a_layout, ImmAnyOrigin, Engine=a_engine],
+    b: TileTensor[.float32, b_layout, ImmAnyOrigin, Engine=b_engine],
     m: Int,
     ctx: DeviceContext,
 ) raises:
@@ -133,8 +132,10 @@ def router_gate_tf32_gemm[
         b_pairs.unsafe_ptr(),
         Int32(N * K),
         Int32(K),
-        grid_dim=ceildiv(N * K, threads),
-        block_dim=threads,
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=ceildiv(N * K, threads),
+            block_dim=threads,
+        ),
     )
     var b_pairs_tt = TileTensor(b_pairs, row_major(Idx[2 * N], Idx[K])).as_imm()
 
@@ -146,6 +147,7 @@ def router_gate_tf32_gemm[
         cta_group=cta_group,
     )
 
+    @__allow_legacy_any_origin_fields
     def sum_pairs[
         dtype: DType, width: SIMDLength, *, alignment: Int
     ](idx: Coord, val: SIMD[dtype, width]) {var c}:
@@ -164,6 +166,6 @@ def router_gate_tf32_gemm[
             )
 
     blackwell_matmul_tma_umma_warp_specialized[True, config=config](
-        IndexList[2](m, 2 * N), a, b_pairs_tt, sum_pairs, ctx
+        (m, 2 * N), a, b_pairs_tt, sum_pairs, ctx
     )
     _ = b_pairs^

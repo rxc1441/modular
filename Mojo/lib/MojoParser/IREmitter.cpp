@@ -44,6 +44,97 @@ using namespace M;
 using namespace M::KGEN;
 using namespace M::KGEN::LIT;
 
+/// Emit the control flow for a call's status result and non-returning success
+/// path.
+///
+/// The callee writes an error to its by-reference error argument and returns
+/// true when it throws. Consume the initialized value on either path so
+/// CheckLifetimes sees that it is conditionally initialized. Semantic control
+/// flow lowering turns the `lit.raise` into the terminator for the enclosing
+/// raising function or try region.
+void IREmitter::emitCallControlFlow(Operation &call, FuncType signature,
+                                    const ExprNode *callExpr) {
+  assert(builder && "runtime call emission requires a builder");
+  OpBuilder &builder = *this->builder;
+  Location loc = call.getLoc();
+
+  // If the call is not throwing or returning, then we don't need to emit any
+  // special control flow.
+  bool neverReturns = sugarIsa<NeverType>(signature.getUserResultType());
+  if (!signature.isThrows() ||
+      sugarIsa<NeverType>(signature.getUserThrownType())) {
+    if (!neverReturns)
+      return;
+
+    // Model the non-returning call as a conditionally terminated region. This
+    // leaves a well-formed parent block for code the parser emits later; the
+    // semantic control-flow pass diagnoses and removes that unreachable code.
+    Value trueValue = ParamConstantOp::create(
+        builder, loc, SIMDAttr::getScalarBool(builder.getContext(), true));
+    auto ifOp = HLCF::IfOp::create(builder, loc, TypeRange{}, trueValue);
+    builder.createBlock(&ifOp.getThenRegion());
+    HLCF::UnreachableOp::create(builder, loc,
+                                /*isAfterUnreachableCall=*/true);
+    builder.createBlock(&ifOp.getElseRegion());
+    HLCF::YieldOp::create(builder, loc);
+    builder.setInsertionPointAfter(ifOp);
+    return;
+  }
+
+  // Create the if/else block, branching on the boolean "did throw" result.
+  //    if (callee(...)) {
+  //       lit.raise  // Exit to the enclosing scope.
+  //    } else {
+  //       lit.yield
+  //    }
+  auto ifOp = HLCF::IfOp::create(builder, loc, TypeRange{}, call.getResult(0));
+  // We support both direct and indirect calls - indirect calls have an extra
+  // operand for the callee, but we index from the end.
+  ValueRange operands = call.getOperands();
+  builder.createBlock(&ifOp.getThenRegion());
+  LIT::OwnershipMarkConsumedOp::create(builder, loc, operands.back());
+  RaiseContext *raiseContext = getRaiseContext();
+  assert(raiseContext && operands.size() >= 2 &&
+         "throwing calls require an error context and result slot");
+  Value callErrorSlot = operands[operands.size() - 2];
+  MLValue contextualErrorSlot = raiseContext->getErrorSlot();
+  assert(contextualErrorSlot && callErrorSlot &&
+         "throwing calls require error slots");
+
+  // If we're emitting a call to "iter.__next__()" in a foreach block, we want
+  // the error to stop the iteration, not to actually raise.
+  if (raiseContext->shouldBreakLoopElseOnRaise()) {
+    LIT::LoopBreakElseOp::create(builder, loc);
+    builder.createBlock(&ifOp.getElseRegion());
+    HLCF::YieldOp::create(builder, loc);
+    builder.setInsertionPointAfter(ifOp);
+    return;
+  }
+
+  // If we are throwing out of the function, then move the error value into the
+  // __error__ slot, performing implicit conversions if needed.
+  if (raiseContext->isEagerlyEmitted() &&
+      callErrorSlot != contextualErrorSlot) {
+    ExprDest moveDest(contextualErrorSlot, EC_RaiseValue);
+    (void)emitResult(MRValue(callErrorSlot), callExpr, moveDest);
+  }
+  auto raiseOp = LIT::RaiseOp::create(builder, loc);
+  raiseContext->recordRaiseSite(MLValue(callErrorSlot), raiseOp, &call,
+                                callExpr ? callExpr->getLoc() : SMLoc());
+  HLCF::YieldOp::create(builder, loc);
+
+  builder.createBlock(&ifOp.getElseRegion());
+  LIT::OwnershipMarkConsumedOp::create(builder, loc,
+                                       operands[operands.size() - 2]);
+  if (neverReturns)
+    HLCF::UnreachableOp::create(builder, loc,
+                                /*isAfterUnreachableCall=*/true);
+  else
+    HLCF::YieldOp::create(builder, loc);
+
+  builder.setInsertionPointAfter(ifOp);
+}
+
 //===----------------------------------------------------------------------===//
 // Store-Time Type Refinement
 //===----------------------------------------------------------------------===//
@@ -135,16 +226,32 @@ static void maybeApplyTypeRefinement(VarDeclOp varOp, ASTDecl &declScope,
 //===----------------------------------------------------------------------===//
 
 /// Create an IREmitter for a dynamic context with a builder.
-IREmitter::IREmitter(ASTDecl &declScope, OpBuilder builder)
+IREmitter::IREmitter(ASTDecl &declScope, OpBuilder builder,
+                     RaiseContext *raiseContext)
     : SharedStateUser(declScope.getShared()), builder(builder),
-      paramContext(EC_InvalidContext), declScope(declScope) {}
+      paramContext(EC_InvalidContext), declScope(declScope),
+      raiseContext(raiseContext) {
+
+  // If the raise context is not associated with an operation, then it is not
+  // valid.  We allow this so callers can construct one from a function without
+  // having to worry about its throwability.
+  if (raiseContext && raiseContext->isInvalid())
+    this->raiseContext = nullptr;
+}
 
 /// Create an IREmitter for a parameter context.
 IREmitter::IREmitter(ASTDecl &declScope, ExprContext paramContext,
-                     DeferredTypingContext *deferredTypingContext)
+                     DeferredTypingContext *deferredTypingContext,
+                     RaiseContext *raiseContext)
     : SharedStateUser(declScope.getShared()), builder({}),
       paramContext(paramContext), declScope(declScope),
-      deferredTypingContext(deferredTypingContext) {}
+      deferredTypingContext(deferredTypingContext), raiseContext(raiseContext) {
+  // If the raise context is not associated with an operation, then it is not
+  // valid.  We allow this so callers can construct one from a function without
+  // having to worry about its throwability.
+  if (raiseContext && raiseContext->isInvalid())
+    this->raiseContext = nullptr;
+}
 
 /// Emit an error about use of a dynamic value (the expression) in a context
 /// that only allows parameter expressions.  This always returns a null
@@ -496,11 +603,25 @@ SRValue IREmitter::emitPValueToSRValue(ASTExprAnd<PValue> value,
       << valueType << " to runtime because it is not 'ImplicitlyCopyable'"
       << expr->getRange();
 
-  // Attach the fix it by wrapping materialize[]() around the expression.
   diag.attachNote(expr->getLoc())
-      << "use 'materialize' to explicitly materialize the value"
+      << "use 'materialize' to materialize into a mutable stack object"
       << FixIt::insertBeforeToken(expr->getRangeStart(), "materialize[")
       << FixIt::insertAfterToken(expr->getRangeEnd(), "]()", shared.diags);
+
+  // 'global_constant' requires trivial copy and destroy, so offer it only for
+  // those types.
+  auto isTrivially = [&](SpecialFunctionKind kind) {
+    return valueType
+        .isSpecialFunctionTrivial(expr->getLoc(), kind, shared, declScope)
+        .isTrue();
+  };
+  if (isTrivially(SpecialFunctionKind::kCopyCtor) &&
+      isTrivially(SpecialFunctionKind::kDeinit))
+    diag.attachNote(expr->getLoc())
+        << "or use 'global_constant' to materialize into global constant "
+           "memory"
+        << FixIt::insertBeforeToken(expr->getRangeStart(), "global_constant[")
+        << FixIt::insertAfterToken(expr->getRangeEnd(), "]()", shared.diags);
   return {};
 }
 
@@ -562,6 +683,49 @@ MRValue IREmitter::emitMRValue(ASTExprAnd<AnyValue> value, ExprContext context,
   }
 
   llvm_unreachable("unknown RValue");
+}
+
+/// Moves an owned memory projection into storage independent of its source.
+///
+/// Consuming patterns use this after projecting a child from an aggregate. For
+/// example:
+///
+///   if case .some(var payload) = make_optional():
+///       consume(payload^)
+///
+/// The payload projection initially refers into the temporary `Optional`:
+///
+///   %payload = lit.ref.from_pointer %payload_ptr end_uninit
+///
+/// The pattern must disarm the `Optional` so its destructor cannot also destroy
+/// the payload, but `%payload` cannot outlive the stack slot that contains the
+/// `Optional`. This helper first moves the payload elsewhere. For a
+/// register-passable payload it emits a consuming load into an SRValue. For a
+/// memory-only payload it creates a synthesized variable and invokes the move
+/// constructor:
+///
+///   %storage = lit.var.decl "anonymous*" synth
+///   lit.call @Payload::__init__(move: %payload, self: %storage)
+///   // The caller can now mark the aggregate destroyed.
+///
+/// The returned RValue therefore has an ownership lifetime independent of the
+/// aggregate storage. The caller must keep the aggregate alive through this
+/// operation and may disarm it only after every projected child is moved.
+RValue IREmitter::emitIndependentRValue(ASTExprAnd<MRValue> value,
+                                        ExprContext context) {
+  ASTType valueType = value.ir.getRValueType();
+  if (valueType.isRegisterPassable(value.expr->getLoc(), shared))
+    return emitSRValue(value, context, valueType);
+
+  Location loc = value.expr->getLocation(*this);
+  VarDeclOp storage =
+      emitVarDecl("anonymous*", valueType, loc, VarDeclKind::Synthesized);
+  if (!storage)
+    return {};
+  ExprDest dest(MLValue(storage), context);
+  if (!emitCResult(value.ir, value.expr, dest))
+    return {};
+  return MRValue(storage);
 }
 
 /// This helper emits the specified value as an MBValue which has
@@ -815,7 +979,8 @@ AnyValue IREmitter::emitResult(AnyValue value, const ExprNode *expr,
   if (ASTType requiredType =
           dest.resolveImpliedType(expr->getLoc(), rvType, *this)) {
     if (!requiredType.isEqualCanon(rvType)) {
-      if (requiredType.hasUnboundParameters()) {
+      if (auto requiredGen = StructTypeGenerator::dynCast(requiredType);
+          requiredGen && !requiredGen.isFullyBound()) {
         dest.representation =
             cast<LValueContextualType>(dest.representation).expr;
         cValue = emitConstructorCall(
@@ -824,8 +989,8 @@ AnyValue IREmitter::emitResult(AnyValue value, const ExprNode *expr,
         // The constructor call must have resolved the dest.
         assert(!dest.isSpecified());
       } else {
-        cValue =
-            emitImplicitConversionToType({cValue, expr}, requiredType, dest);
+        cValue = emitImplicitConversionToType({cValue, expr}, requiredType,
+                                              dest, shared.noAssumptions);
       }
       // If this resolved the value dest, then we're done.   This handles the
       // null result case as well.
@@ -905,8 +1070,12 @@ LogicalResult IREmitter::emitDestructuringPValue(PValue value,
 /// Emit the specified expression into the specified destination.
 AnyValue IREmitter::emitExpr(const ExprNode *expr, ExprDest &dest) {
   assert(expr && "cannot emit a null node");
-  if (auto result = expr->emitIR(dest, *this))
-    return result;
+  llvm::SaveAndRestore depth(shared.exprNestingDepth,
+                             shared.exprNestingDepth + 1);
+  if (!shared.checkExprTooDeep(expr->getLoc())) {
+    if (auto result = expr->emitIR(dest, *this))
+      return result;
+  }
   dest.resetForError(*this);
   return {};
 }
@@ -999,16 +1168,20 @@ CValue IREmitter::emitCopyOfValue(ASTExprAnd<CValue> value, ExprDest &dest) {
 
   // Otherwise, we'll need to memcpy or invoke the copy ctor method which will
   // take the destination by reference, so we're dealing with a memory case.
-  bool isNonDefaultAddressSpace = dest.isNonDefaultAddressSpace();
+  bool isDestNonDefaultAddressSpace = dest.isNonDefaultAddressSpace();
+  bool isSourceNonDefaultAddressSpace =
+      value.ir.isMValue() && !value.ir.getMValueType().isDefaultAddrSpace();
 
   // If the value's type is trivially copyable, emit a memcpy. This allows
   // us to handle values residing in the non-default address space.
   // Only use memcpy for non-register passable types, unless we're forced to by
-  // address space constraints.
+  // address space constraints: the copy constructor takes both its source and
+  // its destination in the default address space.
   if (value.ir.isMValue() &&
       valueType.isProvablyImplicitlyTriviallyCopyable(exprLoc, shared,
                                                       declScope) &&
-      (!isRegisterPassable || isNonDefaultAddressSpace)) {
+      (!isRegisterPassable || isDestNonDefaultAddressSpace ||
+       isSourceNonDefaultAddressSpace)) {
     if (!builder) {
       emitErrorForDynamicValueInParameter(value.expr);
       return {};
@@ -1024,7 +1197,7 @@ CValue IREmitter::emitCopyOfValue(ASTExprAnd<CValue> value, ExprDest &dest) {
 
   // Memory-only copy ctor will take the destination as address space zero, so
   // we need to reject ExprDest's expecting it in GPU memory.
-  if (isNonDefaultAddressSpace) {
+  if (isDestNonDefaultAddressSpace) {
     emitError(exprLoc, "value of type ")
         << valueType << " cannot be copied into a non-default address space"
         << value.expr->getRange();
@@ -1120,6 +1293,44 @@ CValue IREmitter::emitCopyOfValue(ASTExprAnd<CValue> value, ExprDest &dest) {
   operands.add(StringAttr::get(shared.getContext(), "copy"), value,
                ArgUnpackStyle::kKeyword);
   return emitConstructorCall(valueType, std::move(operands));
+}
+
+RValue IREmitter::emitCopyFromNonDefaultAddressSpace(ASTExprAnd<AnyValue> value,
+                                                     ExprContext context) {
+  assert(value.ir.isMValue() &&
+         !value.ir.getMValueType().isDefaultAddrSpace() &&
+         "expected a reference outside the default address space");
+  // Only a trivial copy can read from another address space. emitCopyOfValue
+  // makes it with a load or a memcpy.
+  ASTType valueType(value.ir.getMValueType().getElementType());
+  SMLoc loc = value.expr->getLoc();
+  if (!valueType.isProvablyImplicitlyTriviallyCopyable(loc, shared,
+                                                       declScope)) {
+    emitError(loc, "non-implicitly trivially copyable value cannot be copied "
+                   "from a non-default address space")
+        << value.expr->getRange();
+    return {};
+  }
+
+  // A transfer gives an owned value that is still in the other address space.
+  // The trivial copy moves it to the default address space, so the copy owns
+  // the value and the original ends without a destructor.
+  if (MRValue mrValue = value.ir.getIfMRValue()) {
+    if (!builder) {
+      emitErrorForDynamicValueInParameter(value.expr);
+      return {};
+    }
+    ExprDest dest(context);
+    CValue copy = emitCopyOfValue({mrValue, value.expr}, dest);
+    if (!copy) {
+      dest.resetForError(*this);
+      return {};
+    }
+    OwnershipMarkDestroyedOp::create(*builder, value.expr->getLocation(*this),
+                                     mrValue);
+    return copy.getIfRValue();
+  }
+  return emitRValue(value, context);
 }
 
 CValue IREmitter::emitStoreToLValue(ASTExprAnd<CValue> value, LValue destLV,
@@ -1338,12 +1549,11 @@ void IREmitter::emitExpressionWithoutEvaluatingIt(
 
   // Go further and add a 'try' op to it, ensuring that throwing functions are
   // allowed in this expression.
-  VarDeclOp errDecl =
-      tmpEmitter.emitVarDecl("__try_error__", UnresolvedType::get(getContext()),
-                             location, VarDeclKind::Synthesized);
-  auto tryOp = TryOp::create(*tmpEmitter.builder, location, errDecl);
+  auto tryOp = TryOp::create(*tmpEmitter.builder, location);
 
   // Parse the expression into the try block.
+  RaiseContext temporaryRaiseContext(tryOp);
+  tmpEmitter.raiseContext = &temporaryRaiseContext;
   tmpEmitter.builder->createBlock(&tryOp.getTryRegion());
 
   // Emit the expression and invoke the callback on success.
@@ -1402,7 +1612,7 @@ ASTType IREmitter::emitType(ASTExprAnd<PValue> value,
   // Check for a function type.
   if (auto sig = dyn_cast<FnTypeGeneratorType>(type)) {
     // For a fully bound type, require that the origin set is concrete.
-    if (isa<UnboundAttr>(sig.getCaptureOrigins())) {
+    if (isa<GeneratorAttr>(sig.getCaptureOrigins())) {
       emitError(value.expr->getLoc(),
                 "function type missing required origin set parameter")
           << value.expr->getRange();
@@ -1445,20 +1655,6 @@ ASTType IREmitter::emitType(ASTExprAnd<PValue> value,
     return {};
   }
 
-  if (llvm::any_of(type.getParamBindings(),
-                   [](TypedAttr attr) { return isa<UnboundAttr>(attr); })) {
-    auto diag = emitError(value.expr->getLoc())
-                << type
-                << " is not concrete, use '[]' to bind missing parameters";
-    // The type printer hides infer-only parameters, so name the missing ones.
-    // A bound signature keeps only its unbound parameters.
-    if (TypeSignatureType sig = type.getSignature())
-      for (size_t idx = 0, e = sig.getNumParams(); idx != e; ++idx)
-        diag.attachNote(value.expr->getLoc())
-            << "missing parameter '" << sig.getParamName(idx).getValue() << "'";
-    return {};
-  }
-
   // Reject generator types (e.g. comptime aliases with unbound parameters)
   // where a concrete type is required. Generators appear as ParamType whose
   // metatype (after stripping sugar) is a GeneratorType.
@@ -1493,8 +1689,8 @@ RValue IREmitter::emitScalarBool(ASTExprAnd<CValue> value,
   // paths.  Both of those call lookupAndResolveDecl → resolveBody(Bool), which
   // can trigger a circular dependency when evaluating a struct-conformance
   // ‘where’ clause that involves Scalar (e.g. SIMD’s DevicePassable where
-  // clause): resolveBody(Bool) processes Bool.__del__is_trivial (= True),
-  // which resolves ALL Bool.__init__ overloads, including
+  // clause): resolveBody(Bool) processes Bool.__unsafe_is_trivially_deinitable
+  // (= True), which resolves ALL Bool.__init__ overloads, including
   // Bool.__init__(value: Scalar[DType.bool]). That resolution needs
   // Scalar[DType.bool] → Scalar, which is already in declsCurrentlyProcessing.
   //
@@ -1797,8 +1993,9 @@ CValue IREmitter::emitBool(ASTExprAnd<PValue> value, ExprDest &dest) {
   // or `@always_inline("builtin")` comparisons): build the Bool struct
   // attribute directly rather than going through emitConstructorCall →
   // OverloadSet::lookup("__init__", Bool) → lookupAndResolveDecl →
-  // resolveBody(Bool).  resolveBody(Bool) triggers Bool.__del__is_trivial
-  // (= True), which resolves ALL Bool.__init__ overloads including
+  // resolveBody(Bool).  resolveBody(Bool) triggers
+  // Bool.__unsafe_is_trivially_deinitable (= True), which resolves ALL
+  // Bool.__init__ overloads including
   // Bool.__init__(value: Scalar[DType.bool]). That in turn needs
   // Scalar[DType.bool] → Scalar, causing a circular dependency when Scalar is
   // already in declsCurrentlyProcessing (e.g. while evaluating SIMD's
@@ -1883,11 +2080,13 @@ ASTType IREmitter::getBuiltinTupleInstantiation(llvm::SMLoc loc,
   for (ASTType elt : elements)
     bindings.add(&tmpExpr, PValue(elt));
 
-  // Check the bindings.
-  TypeSignatureType sig = cast<StructASTDecl>(typeDecl)->getOp().getSignature();
-  ParamInf inference(bindings, sig.getParamTypes(), sig.getParamListAttrs(),
+  // Check the bindings. `Tuple` is parametric, so the lookup gives a generator
+  // over its parameters.
+  GeneratorType tupleGenType = StructTypeGenerator::cast(tupleType).getType();
+  ParamInf inference(bindings, tupleGenType.getInputParamTypes(),
+                     tupleGenType.getParamListAttrs(),
                      /*allowImplicitConversions=*/true, typeDecl,
-                     /*discardError=*/false,
+                     /*discardError=*/false, shared.noAssumptions,
                      /*deferredTypingContext=*/deferredTypingContext);
   VerifiedParamBindings verifiedBindings = inference.inferForStruct();
   if (!verifiedBindings)
@@ -1900,23 +2099,128 @@ ASTType IREmitter::getBuiltinTupleInstantiation(llvm::SMLoc loc,
 //===----------------------------------------------------------------------===//
 // Error handling helpers.
 
-MLValue IREmitter::findNearestErrorSlot() {
-  assert(builder && "cannot raise in a context without a builder");
-  Operation *opForRaise = findOpProcessingRaise(builder->getInsertionBlock());
-  // Return null to indicate that the current context cannot raise.
-  if (!opForRaise)
-    return {};
+RaiseContext::RaiseContext(FnOp fn) : opForRaise(fn) {
+  // We accept non-throwing functions as a convenience, but make their context
+  // invalid so callers cannot emit a raise through it.
+  if (!fn || !fn.isThrows()) {
+    opForRaise = nullptr;
+    return;
+  }
 
-  // In a raising function, the error slot is always the second last argument.
-  if (auto func = dyn_cast<FnOp>(opForRaise))
-    return func.getArgument(func.getNumArguments() - 2);
+  // Notice the prepopulated function error slot.
+  size_t errorArgIndex = fn.getNumArguments() - 2;
+  assert(fn.getFuncTypeGenerator().getArgConvention(errorArgIndex) ==
+         ArgConvention::ByRefError);
+  MLValue errorSlot(fn.getArgument(errorArgIndex));
+  assert(!isa<UnresolvedType>(errorSlot.getRValueType()) &&
+         "function error slots must have a resolved type");
+  errorSlots.push_back(errorSlot);
+  eagerlyEmitted = true;
+}
 
-  // Otherwise, the error slot is carried by the surrounding try op.
-  return cast<LIT::TryOp>(opForRaise).getErr();
+RaiseContext::RaiseContext(TryOp tryOp, VarDeclOp errorDecl)
+    : opForRaise(tryOp) {
+
+  // If there is a prescribed error slot to use, the raises will be eagerly
+  // resolved.
+  if (errorDecl) {
+    eagerlyEmitted = true;
+    assert(!isa<UnresolvedType>(errorDecl.getType().getElementType()) &&
+           "fixed error slots must have a resolved type");
+    errorSlots.push_back(MLValue(errorDecl.getResult()));
+  }
+}
+
+RaiseContext RaiseContext::getForLoopIteratorContext() {
+  auto result = RaiseContext(TryOp());
+  result.breakLoopElseOnRaise = true;
+  return result;
+}
+
+/// Gets the primary error slot of a raising function or try.
+MLValue RaiseContext::getErrorSlot() const {
+  return errorSlots.empty() ? MLValue() : errorSlots.front();
+}
+
+/// Returns a slot for an error type, creating it before a try when needed.
+MLValue RaiseContext::getOrCreateErrorSlot(IREmitter &emitter,
+                                           ASTType errorType, Location loc) {
+  // Eager contexts always have a fixed error slot with a concrete type.
+  if (isEagerlyEmitted()) {
+    MLValue errorSlot = getErrorSlot();
+    assert(errorSlot && !isa<UnresolvedType>(errorSlot.getRValueType()) &&
+           "fixed error slots must have a resolved type");
+    return errorSlot;
+  }
+
+  // An unresolved slot is inferred independently by the expression stored
+  // into it. Concrete types reuse storage for previous raises of that type.
+  if (!isa<UnresolvedType>(errorType)) {
+    for (MLValue errorSlot : errorSlots) {
+      if (!isa<UnresolvedType>(errorSlot.getRValueType()) &&
+          errorType.isEqualCanon(errorSlot.getRValueType()))
+        return errorSlot;
+    }
+  }
+
+  // Emit error slots ahead of their owner so they dominate the owner and every
+  // region that can use them. A for-loop iterator error is local to the loop
+  // body, so it can use the current insertion point directly.
+  OpBuilder errorDeclBuilder = *emitter.builder;
+  if (opForRaise)
+    errorDeclBuilder.setInsertionPoint(opForRaise);
+  OpBuilder savedBuilder = *emitter.builder;
+  emitter.builder = errorDeclBuilder;
+  auto errDecl = emitter.emitVarDecl(errorSlots.empty() ? "__try_error__"
+                                                        : "__try_error_tmp__",
+                                     errorType, loc, VarDeclKind::Synthesized);
+  errorSlots.push_back(MLValue(errDecl.getResult()));
+  emitter.builder = savedBuilder;
+  return MLValue(errDecl.getResult());
+}
+
+/// Coalesces an inferred slot with earlier storage of the same concrete type.
+MLValue RaiseContext::coalesceErrorSlot(IREmitter &emitter, MLValue errorSlot,
+                                        const ExprNode *sourceExpr) {
+  if (isEagerlyEmitted() || isa<UnresolvedType>(errorSlot.getRValueType()))
+    return errorSlot;
+
+  auto slotIter = llvm::find(errorSlots, errorSlot);
+  assert(slotIter != errorSlots.end() && "unknown error slot");
+  for (auto iter = errorSlots.begin(); iter != slotIter; ++iter) {
+    if (!isa<UnresolvedType>(iter->getRValueType()) &&
+        errorSlot.getRValueType().isEqualCanon(iter->getRValueType())) {
+      ExprDest destination(*iter, EC_RaiseValue);
+      (void)emitter.emitResult(MRValue(errorSlot), sourceExpr, destination);
+      errorSlots.erase(slotIter);
+      return *iter;
+    }
+  }
+  return errorSlot;
+}
+
+/// Records where a typed error leaves a source-level try body.
+void RaiseContext::recordRaiseSite(MLValue errorSlot, LIT::RaiseOp terminator,
+                                   Operation *sourceOperation,
+                                   SMLoc sourceLoc) {
+  if (isEagerlyEmitted())
+    return;
+  assert(errorSlot && terminator && "raise site must be fully specified");
+  raiseSites.push_back({errorSlot, terminator, sourceOperation, sourceLoc});
+}
+
+/// Stores `handlerIndex` on each raise site routed to that handler.
+void RaiseContext::selectHandler(ArrayRef<RaiseSite> sites,
+                                 size_t handlerIndex) {
+  for (const RaiseSite &site : sites) {
+    LIT::RaiseOp terminator = site.terminator;
+    terminator.setHandlerIndexAttr(IntegerAttr::get(
+        IntegerType::get(terminator.getContext(), 64), handlerIndex));
+  }
 }
 
 /// The declaration `origin` is ultimately rooted at, null when it is rooted at
-/// no declaration at all.  A field, interior or subtree origin refines a base
+/// no declaration at all. A field, interior or subtree origin refines a base
 /// whose invalidation governs it, so the base is what has to outlive a use of
 /// the refinement.
 static ParamDeclRefAttr getRootOrigin(TypedAttr origin) {
@@ -1932,41 +2236,39 @@ static ParamDeclRefAttr getRootOrigin(TypedAttr origin) {
   return root;
 }
 
-/// When a try block gets its error type inferred, this function makes sure the
-/// inferred type doesn't capture an origin from within a try body.  Such a
-/// thing would be an out of scope reference, e.g.:
-///
-///    try:
-///      var x = 42
-///      raise Pointer(to=x)
-///    except e: # x is not in scope here.
-void IREmitter::checkInferredErrorType(ASTType rvalueType, SMLoc loc) {
-  SmallVector<TypedAttr> origins =
-      shared.cachedOriginFinder.findOriginsIn({rvalueType});
-  // Typically we have something like Error or TypeCheckError which will have no
-  // origins, so we can avoid doing work.
-  if (origins.empty())
+/// Diagnoses an except type that captures an origin declared in a try body.
+void RaiseContext::verifyExceptTypeLifetimeValidity(
+    IREmitter &emitter, MLValue exceptErrorSlot) const {
+  auto tryOp = dyn_cast<LIT::TryOp>(opForRaise);
+  if (!tryOp)
     return;
 
-  // Ok, find the try block that we're inferring for.  We must be in a 'try'
-  // because that is the only thing that can infer an error type.
-  assert(builder && "cannot raise in a context without a builder");
-  auto tryOp =
-      dyn_cast<LIT::TryOp>(findOpProcessingRaise(builder->getInsertionBlock()));
-  if (!tryOp)
-    return; // Functions don't infer their error type.
+  SharedState &shared = emitter.getDeclScope().getShared();
+  ASTType exceptType = exceptErrorSlot.getRValueType();
+  SmallVector<ParamDeclRefAttr> roots;
+  for (TypedAttr origin :
+       shared.cachedOriginFinder.findOriginsIn({exceptType})) {
+    if (ParamDeclRefAttr root = getRootOrigin(origin))
+      roots.push_back(root);
+  }
+  if (roots.empty())
+    return;
 
-  // Unfortunately, we don't have a good way to do a lookup given an origin
-  // attribute, so we scan the body of the try block for any vardecls. Is this
-  // the only thing that can declare an origin?
-  SmallPtrSet<Attribute, 8> roots;
-  for (auto o : origins)
-    if (ParamDeclRefAttr root = getRootOrigin(o))
-      roots.insert(root);
+  // Error slots are declared before the try to dominate all its regions. Walk
+  // the try once to check whether the final except type names local storage.
   tryOp.getTryRegion().walk([&](VarDeclOp varDecl) {
-    if (roots.contains(varDecl.getType().getOrigin())) {
-      auto diag = emitError(loc);
-      diag << "inferred error type " << rvalueType << " captures origin ";
+    for (ParamDeclRefAttr root : roots) {
+      if (root != varDecl.getType().getOrigin())
+        continue;
+
+      auto site = llvm::find_if(raiseSites, [&](const RaiseSite &site) {
+        return site.errorSlot == exceptErrorSlot;
+      });
+      if (site == raiseSites.end())
+        continue;
+
+      auto diag = emitter.emitError(site->sourceLoc);
+      diag << "inferred error type " << exceptType << " captures origin ";
       if (varDecl.isSynthetic()) {
         diag << "of temporary";
       } else {
@@ -1979,6 +2281,225 @@ void IREmitter::checkInferredErrorType(ASTType rvalueType, SMLoc loc) {
       diag.attachNote(varDecl.getLoc()) << "origin declared here";
     }
   });
+}
+
+/// When a 'try' block is emitted, we collect error slots for each raised type.
+/// This method then finds a common type and converts them all to that type.
+///
+/// Some clients will know which type they need, and some clients will require
+/// a slot (defaulting to Error if there is no raise).
+MLValue RaiseContext::finalizeErrorSlots(IREmitter &emitter,
+                                         ASTType requiredErrorType,
+                                         bool isSlotRequired) {
+  // Eager contexts have a fixed error slot with a concrete type and all users
+  // of it will have already emitted into it.
+  if (isEagerlyEmitted())
+    return getErrorSlot();
+
+  // If nothing raised in the try block, then we won't have any error slots.
+  if (errorSlots.empty()) {
+    if (!isSlotRequired)
+      return {};
+
+    // An error-taking `with` exit needs storage even if its body did not
+    // raise. A generic exit defaults that storage to Error.
+    if (!requiredErrorType)
+      requiredErrorType = emitter.getDeclScope().getShared().lookupBuiltinType(
+          "Error", emitter.getDeclScope(), {});
+    assert(requiredErrorType && "expected builtin Error type");
+    return getOrCreateErrorSlot(emitter, requiredErrorType,
+                                opForRaise->getLoc());
+  }
+
+  // Otherwise we have one or more raises, and they may have different types.
+  // A context with a required error type (for example, a with block whose exit
+  // handler prescribes a type) takes precedence over inferred merging. If we
+  // don't have one, then take a look at all the raised errors and try to find
+  // a common type.
+  if (!requiredErrorType) {
+    ASTType mergedErrorType = errorSlots.front().getRValueType();
+    CValue mergedErrorValue(errorSlots.front());
+    for (MLValue errorSlot : llvm::drop_begin(errorSlots)) {
+      mergedErrorType =
+          emitter.getCommonType(mergedErrorValue, CValue(errorSlot));
+      if (!mergedErrorType)
+        break;
+
+      if (mergedErrorType.isEqualCanon(errorSlot.getRValueType()))
+        mergedErrorValue = CValue(errorSlot);
+      else if (!mergedErrorType.isEqualCanon(mergedErrorValue.getRValueType()))
+        mergedErrorValue = CValue(PValue(mergedErrorType));
+    }
+    requiredErrorType = mergedErrorType;
+  }
+
+  // When the raised types do not merge directly, they must all be convertible
+  // to Error to use it as the unified exception type.
+  if (!requiredErrorType) {
+    requiredErrorType = emitter.getDeclScope().getShared().lookupBuiltinType(
+        "Error", emitter.getDeclScope(), {});
+    assert(requiredErrorType && "expected builtin Error type");
+    SyntheticNode source(
+        emitter.getDeclScope().getShared().diags.convertLocToSMLoc(
+            opForRaise->getLoc()));
+    for (MLValue errorSlot : errorSlots) {
+      if (IREmitter::canImplicitlyConvertToType(
+              {CValue(errorSlot), &source}, requiredErrorType,
+              emitter.getDeclScope(), emitter.shared.noAssumptions))
+        continue;
+
+      std::string errorTypes;
+      llvm::raw_string_ostream os(errorTypes);
+      llvm::interleaveComma(errorSlots, os, [&](MLValue errorSlot) {
+        os << errorSlot.getRValueType();
+      });
+      emitter.emitError(opForRaise->getLoc())
+          << "cannot find a unified error type for the try body: " << os.str();
+      return errorSlots.front();
+    }
+  }
+
+  // Reuse a slot of the selected type when one was raised. Otherwise, create
+  // the slot after verifying that every raised error can convert to its type.
+  auto primaryIter = llvm::find_if(errorSlots, [&](MLValue errorSlot) {
+    return requiredErrorType.isEqualCanon(errorSlot.getRValueType());
+  });
+  MLValue primaryErrorSlot;
+  if (primaryIter != errorSlots.end()) {
+    primaryErrorSlot = *primaryIter;
+  } else {
+    primaryErrorSlot =
+        getOrCreateErrorSlot(emitter, requiredErrorType, opForRaise->getLoc());
+  }
+
+  // Move all the other error slots into the primary slot, performing implicit
+  // conversions as needed to get to that unified type.
+  for (const RaiseSite &site : raiseSites) {
+    if (site.errorSlot == primaryErrorSlot)
+      continue;
+
+    OpBuilder savedBuilder = *emitter.builder;
+    LIT::RaiseOp terminator = site.terminator;
+    emitter.builder->setInsertionPoint(terminator.getOperation());
+    ExprDest destination(primaryErrorSlot, EC_RaiseValue);
+    SyntheticNode source(site.sourceLoc);
+    (void)emitter.emitResult(MRValue(site.errorSlot), &source, destination);
+    emitter.builder = savedBuilder;
+  }
+
+  verifyExceptTypeLifetimeValidity(emitter, primaryErrorSlot);
+  primaryIter = llvm::find(errorSlots, primaryErrorSlot);
+  assert(primaryIter != errorSlots.end() && "unknown primary error slot");
+  std::swap(errorSlots.front(), *primaryIter);
+  return primaryErrorSlot;
+}
+
+/// Routes errors convertible to `requiredErrorType` to one handler. The
+/// handler owns its slot, so remove the selected sites before resolving later
+/// handlers or a catch-all.
+std::pair<MLValue, bool> RaiseContext::finalizeErrorSlotsForHandler(
+    IREmitter &emitter, ASTType requiredErrorType, size_t handlerIndex) {
+  assert(!isEagerlyEmitted() && requiredErrorType);
+
+  // Return true if the error value can be converted to the required type.
+  auto isConvertible = [&](MLValue errorSlot) {
+    SyntheticNode source(
+        emitter.shared.diags.convertLocToSMLoc(opForRaise->getLoc()));
+    return IREmitter::canImplicitlyConvertToType(
+        {CValue(errorSlot), &source}, requiredErrorType, emitter.getDeclScope(),
+        emitter.shared.noAssumptions);
+  };
+
+  // Decide which of the raise sites will go to this handler, splitting them
+  // into two sets based on whether their type implicit converts.
+  SmallVector<RaiseSite, 4> matchedSites;
+  SmallVector<RaiseSite, 4> pendingSites;
+  for (const RaiseSite &site : raiseSites)
+    (isConvertible(site.errorSlot) ? matchedSites : pendingSites)
+        .push_back(site);
+
+  // If one of the error slots (a vardecl) is exactly this type then we reuse
+  // it, otherwise we create a new one to convert into.
+  MLValue handlerSlot;
+  auto exactSlot = llvm::find_if(errorSlots, [&](MLValue errorSlot) {
+    return requiredErrorType.isEqualCanon(errorSlot.getRValueType());
+  });
+  if (exactSlot != errorSlots.end())
+    handlerSlot = *exactSlot;
+  else
+    handlerSlot =
+        getOrCreateErrorSlot(emitter, requiredErrorType, opForRaise->getLoc());
+
+  // Process all of the sites that can be converted to the required type,
+  // routing them and converting their slot if needed.
+  for (const RaiseSite &site : matchedSites) {
+    OpBuilder savedBuilder = *emitter.builder;
+    LIT::RaiseOp terminator = site.terminator;
+    emitter.builder->setInsertionPoint(terminator.getOperation());
+    if (site.errorSlot != handlerSlot) {
+      ExprDest destination(handlerSlot, EC_RaiseValue);
+      SyntheticNode source(site.sourceLoc);
+      (void)emitter.emitResult(MRValue(site.errorSlot), &source, destination);
+    }
+    emitter.builder = savedBuilder;
+  }
+  selectHandler(matchedSites, handlerIndex);
+
+  if (!matchedSites.empty())
+    verifyExceptTypeLifetimeValidity(emitter, handlerSlot);
+
+  // Now that we've processed some of the raise sites, remove them from the
+  // list we need to still process.
+  raiseSites = std::move(pendingSites);
+  // Keep only slots used by pending sites so later handlers find a common type
+  // only for errors that can reach them.
+  llvm::erase_if(errorSlots, [&](MLValue errorSlot) {
+    return llvm::none_of(raiseSites, [&](const RaiseSite &site) {
+      return site.errorSlot == errorSlot;
+    });
+  });
+  return {handlerSlot, !matchedSites.empty()};
+}
+
+/// Routes every error still pending after typed handlers to the catch-all.
+void RaiseContext::selectCatchAllHandler(size_t handlerIndex) {
+  selectHandler(raiseSites, handlerIndex);
+  raiseSites.clear();
+  errorSlots.clear();
+}
+
+void RaiseContext::forgetRaiseSitesIn(Region &region) {
+  SmallVector<MLValue> erasedSlots;
+  llvm::erase_if(raiseSites, [&](const RaiseSite &site) {
+    if (!region.isAncestor(site.terminator->getParentRegion()))
+      return false;
+    // Potential error slot to be cleaned up
+    erasedSlots.push_back(site.errorSlot);
+    return true;
+  });
+
+  // Drop only the slots that erased raises wrote and no live raise writes.
+  // Other slots can have no raise site: an eager context records none, and a
+  // `raise` statement creates its slot before it records its site.
+  llvm::erase_if(errorSlots, [&](MLValue errorSlot) {
+    return llvm::is_contained(erasedSlots, errorSlot) &&
+           llvm::none_of(raiseSites, [&](const RaiseSite &site) {
+             return site.errorSlot == errorSlot;
+           });
+  });
+}
+
+/// Returns the distinct types that have not been routed to a handler.
+SmallVector<ASTType> RaiseContext::getPendingErrorTypes() const {
+  SmallVector<ASTType> result;
+  for (const RaiseSite &site : raiseSites) {
+    ASTType errorType = site.errorSlot.getRValueType();
+    if (llvm::none_of(result, [&](ASTType existing) {
+          return existing.isEqualCanon(errorType);
+        }))
+      result.push_back(errorType);
+  }
+  return result;
 }
 
 /// Check that the declarations `origin` is rooted at outlive `block`, emitting
@@ -2196,22 +2717,11 @@ PValue IREmitter::getStdlibOriginOf(TypedAttr litOrigin, SMLoc loc) {
 //===--------------------------------------------------------------------===//
 
 ASTDecl *IREmitter::createParametricClosureTrait(SharedState &shared) {
-  OpBuilder b(shared.getTopLevelDecl().getOp());
-  b.setInsertionPointToStart(
-      &shared.getTopLevelDecl().getOp().getBodyRegion().front());
-  MLIRContext *ctx = b.getContext();
-
+  auto &topLevelDecl = shared.getTopLevelDecl();
+  MLIRContext *ctx = shared.getContext();
   // A illegal name to avoid collisions.
   StringRef name = UNI_CLOSURE_TRAIT_NAME;
-  auto closureTrait =
-      TraitDeclOp::create(b, mlir::UnknownLoc::get(ctx), // synthetic trait
-                          StringAttr::get(ctx, name));
-  auto &traitDecl =
-      cast<TraitASTDecl>(shared.declResolver->addFullyResolvedDecl(
-          &*closureTrait, StringAttr::get(ctx, name), SMLoc(),
-          &shared.getTopLevelDecl()));
 
-  // Populate the trait with parent and self methods.
   SmallVector<TraitSymbolAttr> parents;
   DenseSet<TraitSymbolAttr> immediateParents;
   for (auto traitName : {"AnyType", "Movable", "Deinitable"}) {
@@ -2222,6 +2732,22 @@ ASTDecl *IREmitter::createParametricClosureTrait(SharedState &shared) {
       parents.push_back(traitDecl->getOp().bindReference({}));
     }
   }
+
+  // Looking up the parents can import a precompiled stdlib, which creates the
+  // trait through a re-entrant call.
+  if (ArrayRef<ASTDecl *> existing =
+          topLevelDecl.lookupInCurrentScope(StringAttr::get(ctx, name));
+      !existing.empty())
+    return existing.front();
+
+  OpBuilder b(topLevelDecl.getOp());
+  b.setInsertionPointToStart(&topLevelDecl.getOp().getBodyRegion().front());
+  auto closureTrait =
+      TraitDeclOp::create(b, mlir::UnknownLoc::get(ctx), // synthetic trait
+                          StringAttr::get(ctx, name));
+  auto &traitDecl =
+      cast<TraitASTDecl>(shared.declResolver->addFullyResolvedDecl(
+          &*closureTrait, StringAttr::get(ctx, name), SMLoc(), &topLevelDecl));
 
   SmallVector<ParamDeclAttr> decls = {
       // The parameter decl list, passed in as a param_list of param decls.
@@ -2374,11 +2900,14 @@ IREmitter::bindParamsToClosureTraitFromSig(FnTypeGeneratorType sig) {
   // convention and one implicit origin decl); we can only do it here since we
   // cannot build a parameter expression on the metadata when constructing the
   // alias decl op in the closure trait.
-  auto originData = FnMetaOriginDataAttr::get(
-      ctx, sig.getFnMetaOriginData().getNumImplicitOriginDecls() + 1,
-      sig.getFnMetaOriginData().getCaptureOrigins(),
-      sig.getFnMetaOriginData().getIsNestedOriginsReadOnly(),
-      sig.getFnMetaOriginData().getDefinesInteriorOrigins());
+  SmallVector<OriginAccessSetAttr> accessSets;
+  for (OriginAccessSetAttr set : sig.getFnOriginMetadata().getAccessSets())
+    accessSets.push_back(cast<OriginAccessSetAttr>(shifter.replace(set)));
+  auto originData = FnOriginMetadataAttr::get(
+      ctx, sig.getFnOriginMetadata().getNumImplicitOriginDecls() + 1,
+      sig.getFnOriginMetadata().getCaptureOrigins(),
+      sig.getFnOriginMetadata().getDefinesInteriorOrigins(),
+      sig.getFnOriginMetadata().getNestedOriginAccess(), accessSets);
   SmallVector<ArgConvention> argConventions;
   // FIXME:(MOCO-4812): this should not be an ImmMem unconditionally.
   argConventions.push_back(ArgConvention::ImmMem);
@@ -2424,21 +2953,24 @@ IREmitter::stripSelfFromClosureSig(FnTypeGeneratorType sigWithSelf) {
 
   MLIRContext *ctx = sigWithSelf.getContext();
   FuncType body = sigWithSelf.getBody();
-  FnMetaOriginDataAttr originData = sigWithSelf.getFnMetaOriginData();
+  FnOriginMetadataAttr originData = sigWithSelf.getFnOriginMetadata();
   assert(!sigWithSelf.getInputParamTypes().empty() &&
          originData.getNumImplicitOriginDecls() != 0 &&
          "expected a signature carrying the closure trait's `Self`");
 
   SelfSlotShifter shifter(/*prepend=*/false);
+  SmallVector<OriginAccessSetAttr> accessSets;
+  for (OriginAccessSetAttr set : originData.getAccessSets())
+    accessSets.push_back(cast<OriginAccessSetAttr>(shifter.replace(set)));
   return FnTypeGeneratorType::get(
       shifter.replace(sigWithSelf.getInputParamTypes().drop_front()),
       FunctionType::get(ctx, shifter.replace(body.getArguments().drop_front()),
                         shifter.replace(body.getResults())),
       sigWithSelf.getArgConventions().drop_front(), sigWithSelf.getFnEffects(),
-      FnMetaOriginDataAttr::get(ctx, originData.getNumImplicitOriginDecls() - 1,
+      FnOriginMetadataAttr::get(ctx, originData.getNumImplicitOriginDecls() - 1,
                                 originData.getCaptureOrigins(),
-                                originData.getIsNestedOriginsReadOnly(),
-                                originData.getDefinesInteriorOrigins()),
+                                originData.getDefinesInteriorOrigins(),
+                                originData.getNestedOriginAccess(), accessSets),
       dropFrontPog(sigWithSelf.getParamListAttrs()),
       dropFrontPog(sigWithSelf.getArgListAttrs()));
 }

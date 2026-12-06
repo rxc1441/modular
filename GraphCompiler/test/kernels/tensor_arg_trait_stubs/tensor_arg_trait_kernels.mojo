@@ -18,21 +18,18 @@
 # have no-op bodies, so they must not be mixed into the general kernel package.
 #
 from std.collections.string import StaticString
+from std.utils.coord import Coord
 from max.gpu.host import DeviceContext
-from std.utils import IndexList
 
-from layout import coord_to_index_list
 
 import extensibility
 from extensibility import (
     Fused,
     Input,
-    InputTensor,
     LoadAccess,
     Loadable,
     MutableInput,
     Output,
-    OutputTensor,
     Stable,
     StoreAccess,
     Storable,
@@ -40,7 +37,6 @@ from extensibility import (
     TensorTuple,
     TileTensorable,
     _LegacyComputeOutput,
-    _MutableInputTensor as MutableInputTensor,
 )
 
 
@@ -92,24 +88,6 @@ struct TraitBadConvention:
     def execute[
         Z: Output & TileTensorable,
     ](mut z: Z, ctx: DeviceContext) raises:
-        pass
-
-
-# Negative fixture (off-by-one guard for the trait exclusion in the legacy
-# borrow-check): a signature with a trait arg at position 0 (borrowed, fine) AND
-# a legacy `ManagedTensorSlice` (`OutputTensor`) at position 1 passed with a
-# non-borrowed (`mut`) convention. The legacy borrow-check must STILL fire for
-# the legacy arg at position 1; the `!getTensorArgTraitType(...)` exclusion must
-# skip ONLY the trait arg at position 0. An off-by-one there would silently
-# suppress the legacy diagnostic.
-@extensibility.register("trait_legacy_bad_convention")
-struct TraitLegacyBadConvention:
-    @staticmethod
-    def execute(
-        x: Some[Input & TileTensorable],
-        mut z: OutputTensor,
-        ctx: DeviceContext,
-    ) raises:
         pass
 
 
@@ -174,36 +152,6 @@ struct TraitTensorTupleFused:
     ](
         z: Some[Output & TileTensorable],
         inputs: TensorTuple[*Ins],
-        ctx: DeviceContext,
-    ) raises:
-        pass
-
-
-# Mixed lane: a trait-bound dense output alongside legacy `ManagedTensorSlice`
-# (`InputTensor`) inputs. The trait output and the legacy inputs must classify
-# independently and coexist -- the legacy lane is unchanged.
-@extensibility.register("trait_mixed_legacy")
-struct TraitMixedLegacy:
-    @staticmethod
-    def execute(
-        z: Some[Output & TileTensorable],
-        x: InputTensor,
-        y: InputTensor,
-        ctx: DeviceContext,
-    ) raises:
-        pass
-
-
-# Mirror of `trait_mixed_legacy` with a legacy `OutputTensor` and trait inputs:
-# the legacy output classifies as the DPS output, the trait inputs as borrowed
-# inputs.
-@extensibility.register("trait_mixed_legacy_out")
-struct TraitMixedLegacyOut:
-    @staticmethod
-    def execute(
-        z: OutputTensor,
-        x: Some[Input & TileTensorable],
-        y: Some[Input & TileTensorable],
         ctx: DeviceContext,
     ) raises:
         pass
@@ -287,48 +235,6 @@ struct TraitNonLeadingOutput:
         pass
 
 
-# Mixed lane with a legacy MUTABLE arg: a legacy `MutableInputTensor`
-# (`mut=true`, non-DPS-output input) coexists with a trait output. The legacy
-# mutable arg must still render `[in] mut=true` and the trait output `[out]`.
-@extensibility.register("trait_mixed_legacy_mut")
-struct TraitMixedLegacyMut:
-    @staticmethod
-    def execute(
-        z: Some[Output & TileTensorable],
-        x: MutableInputTensor,
-        ctx: DeviceContext,
-    ) raises:
-        pass
-
-
-# Mixed lane with a FUSED trait arg: a legacy `InputTensor` coexists with a
-# trait `Input & Fused & Loadable`. Confirms the two lanes coexist when a fused
-# trait arg (not just a dense one) is present.
-@extensibility.register("trait_mixed_legacy_fused")
-struct TraitMixedLegacyFused:
-    @staticmethod
-    def execute(
-        z: Some[Output & TileTensorable],
-        x: InputTensor,
-        y: Some[Input & Fused & Loadable],
-        ctx: DeviceContext,
-    ) raises:
-        pass
-
-
-# A trait-bound fused output with a legacy input. This combination exercises
-# contract conflicts when epilogue fusion captures the input.
-@extensibility.register("trait_fused_store_legacy_input")
-struct TraitFusedStoreLegacyInput:
-    @staticmethod
-    def execute(
-        z: Some[Output & Fused & StoreAccess],
-        x: InputTensor,
-        ctx: DeviceContext,
-    ) raises:
-        pass
-
-
 @extensibility.register("trait_dense_and_fused_inputs")
 struct TraitDenseAndFusedInputs:
     @staticmethod
@@ -341,29 +247,14 @@ struct TraitDenseAndFusedInputs:
         pass
 
 
-# Pure-legacy control: no trait args at all. A regression guard that this change
-# leaves the legacy `[out]`/`[in]`/`mut` split byte-for-byte unchanged. The
-# `MutableInputTensor` here pins `mut=true` on the legacy lane too.
-@extensibility.register("legacy_only_control")
-struct LegacyOnlyControl:
-    @staticmethod
-    def execute(
-        z: OutputTensor,
-        x: InputTensor,
-        w: MutableInputTensor,
-        ctx: DeviceContext,
-    ) raises:
-        pass
-
-
 # ===----------------------------------------------------------------------=== #
 # Distillation matrix (IMPORT-only): one kernel per remaining valid
 # `{role, fused, access, capabilities}` contract the distiller produces. These
 # back the `IMPORT-DAG` baked-contract assertions in infra-lower-tensor-arg-traits.mlir
-# and replace the deleted gtest distill cases. The fused-store / fused-transform
-# / mutable-input-fused kernels import (distill) cleanly even though dense-only
-# lowering does not yet handle them, so they appear ONLY on the IMPORT run line,
-# never as graph cases.
+# and replace the deleted gtest distill cases. The fused-store / fused legacy
+# compute / mutable-input-fused kernels import (distill) cleanly even though
+# dense-only lowering does not yet handle them, so they appear ONLY on the
+# IMPORT run line, never as graph cases.
 # ===----------------------------------------------------------------------=== #
 
 
@@ -407,10 +298,10 @@ struct TraitFusedStoreCapability:
         pass
 
 
-# Fused transform via the `_LegacyComputeOutput` slot on an Output:
-# output/transform/fused, capabilities = 0.
-@extensibility.register("trait_fused_transform_marker")
-struct TraitFusedTransformMarker:
+# Fused legacy compute via the `_LegacyComputeOutput` slot on an Output:
+# output/legacy_compute/fused, capabilities = 0.
+@extensibility.register("trait_fused_legacy_compute_marker")
+struct TraitFusedLegacyComputeMarker:
     @staticmethod
     def execute(
         z: Some[Output & Fused & _LegacyComputeOutput], ctx: DeviceContext
@@ -470,13 +361,28 @@ struct TraitNonFusedLoadStoreCapability:
         pass
 
 
+# `Tensor`, `Loadable`, and `Storable` each refine the private parent `_Typed`,
+# so the composition sees one `dtype`: the body type-checks `load`, `store`, and
+# `rank` together. Distills like `trait_nonfused_load_store_capability`.
+@extensibility.register("trait_tensor_load_store")
+struct TraitTensorLoadStore:
+    @staticmethod
+    def execute(
+        x: Some[MutableInput & Tensor & Loadable & Storable],
+        ctx: DeviceContext,
+    ) raises:
+        comptime assert type_of(x).rank > 0
+        var value: SIMD[type_of(x).dtype, 1] = x.load[1](Coord(0))
+        x.store[1](Coord(0), value)
+
+
 # The bare-`Tensor` bound: shape only, no layout/alignment. Distills to the
 # no-role contract `{role: none, fused: false, access: none, bound: tensor}`.
 # This is the positive counterpart to the shape-fn disallows in
 # tensor_arg_trait_invalid_stubs (io-role / Fused / Loadable).
 @extensibility.register_shape_function("trait_tensor_shape_fn")
-def trait_tensor_shape_fn[T: Tensor](x: T) -> IndexList[T.rank]:
-    return rebind[IndexList[T.rank]](coord_to_index_list(x.shape()))
+def trait_tensor_shape_fn[T: Tensor](x: T) -> type_of(x.shape()):
+    return x.shape()
 
 
 # The `TileTensorable` bound: a shape function may read data as well as
@@ -485,9 +391,9 @@ def trait_tensor_shape_fn[T: Tensor](x: T) -> IndexList[T.rank]:
 @extensibility.register_shape_function("trait_tile_tensorable_shape_fn")
 def trait_tile_tensorable_shape_fn[
     T: TileTensorable
-](x: T) -> IndexList[T.rank]:
+](x: T) -> type_of(x.shape()):
     _ = x.to_tile_tensor()
-    return rebind[IndexList[T.rank]](coord_to_index_list(x.shape()))
+    return x.shape()
 
 
 # `Input & TileTensorable & Stable`: a slot-backed read-only input. Distills to

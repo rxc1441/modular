@@ -12,7 +12,7 @@
 //===----------------------------------------------------------------------===//
 //
 // Mojo source emitted once per module for the advanced-fusion MOGG-ABI lane:
-// the buffer capture and the input-load / output-store / transform fusion
+// the buffer capture and the input-load / output-store / legacy compute fusion
 // argument definitions.
 //
 //===----------------------------------------------------------------------===//
@@ -26,7 +26,7 @@ namespace M::MOGG {
 
 // Buffer identity (pointer + layout) at the region->stub boundary. The stub
 // body builds the dense/fused wrappers from it and the contract metadata.
-static constexpr llvm::StringLiteral kTensorBufferCaptureDefs = R"mojo(
+static constexpr llvm::StringLiteral kTensorBufferCaptureDefinitions = R"mojo(
 from layout import TensorLayout
 
 
@@ -65,10 +65,11 @@ struct _MoggTensorBufferCapture[
 // functor captures bare `Pointer`s, which translate to device addresses; a
 // `TileTensor` field would be bit-copied, so the tile is rebuilt in `__call__`.
 //
-// NOTE: this and `kOutputStoreFusionDefs` / `kTransformFusionDefs` are
-// near-identical. If a fourth fused form appears, generate them from a
-// builder instead of adding another verbatim block.
-static constexpr llvm::StringLiteral kInputLoadFusionDefs = R"mojo(
+// NOTE: this and `kOutputStoreFusionDefinitions` /
+// `kLegacyComputeFusionDefinitions` are near-identical. If a fourth fused form
+// appears, generate them from a builder instead of adding another verbatim
+// block.
+static constexpr llvm::StringLiteral kInputLoadFusionDefinitions = R"mojo(
 from layout import Coord, TensorLayout, TileTensor
 from extensibility import Fused, Input, LoadAccess, Loadable, Tensor, UnsafeFusedView
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
@@ -189,14 +190,15 @@ struct _MoggInputLoadFusionTensor[
 )mojo";
 
 // The fused output-store argument (`Output & Fused & StoreAccess`), the
-// epilogue counterpart of `kInputLoadFusionDefs`. `OutputStoreFusion.__call__`
-// runs the fused consumer epilogue and writes. `Storable` is gated by
+// epilogue counterpart of `kInputLoadFusionDefinitions`.
+// `OutputStoreFusion.__call__` runs the fused consumer epilogue and writes.
+// `Storable` is gated by
 // `_access_enabled` as for fused load. The same wrapper fills a
 // `_LegacyComputeOutput` slot whose epilogue can't be a compute lambda (a cast,
 // reshape, or multi-store epilogue); `_compute_output_slot` adds that
 // conformance there and only there, so a plain fused store never claims to be
 // a compute-output slot.
-static constexpr llvm::StringLiteral kOutputStoreFusionDefs = R"mojo(
+static constexpr llvm::StringLiteral kOutputStoreFusionDefinitions = R"mojo(
 from layout import Coord, TensorLayout, TileTensor
 from extensibility import Fused, Output, StoreAccess, Storable, Tensor, UnsafeFusedView, _LegacyComputeOutput
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
@@ -322,20 +324,20 @@ struct _MoggOutputStoreFusionTensor[
         ](idx, value)
 )mojo";
 
-// The fused output-transform (compute-output) argument. The kernel both
-// transforms and writes one output edge, so a single operand composes
+// The fused legacy compute-output argument. The kernel both computes and
+// writes one output edge, so a single operand composes
 // `_LegacyComputable` (pure value->value) and `TileTensorable` (projects the
 // output buffer for the parent's final store). The callable surfaces are gated
 // by `_access_enabled`; the device kernel refines via `downcast[...,
 // _LegacyComputable & TileTensorable]`. The buffer is a bare `Pointer` so it
 // translates to a device address.
-static constexpr llvm::StringLiteral kTransformFusionDefs = R"mojo(
+static constexpr llvm::StringLiteral kLegacyComputeFusionDefinitions = R"mojo(
 from layout import Coord, TensorLayout, TileTensor
 from extensibility import Fused, Output, TileTensorable, UnsafeFusedView, _LegacyComputable, _LegacyComputeOutput
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
 
 
-trait TransformFusion(TrivialRegisterPassable):
+trait LegacyComputeFusion(TrivialRegisterPassable):
     def __call__[
         dtype: DType,
         rank: Int,
@@ -350,15 +352,15 @@ trait TransformFusion(TrivialRegisterPassable):
 # The access gate is a `comptime assert Self._access_enabled` in each callable
 # body: `_access_enabled` is False on the device-passable HOST proxy and True on
 # the projected `device_type` (device_type flips it), so a direct host-side
-# transform/store is a compile error while access on the projected device value --
+# compute/store is a compile error while access on the projected device value --
 # what the closure captures after projection -- is allowed. Same context gate as
 # the store proxy.
-struct _MoggTransformFusionTensor[
+struct _MoggLegacyComputeTensor[
     _dtype: DType,
     _LayoutType: TensorLayout,
     _alignment: Int,
     _mut: Bool,
-    _TransformFusion: TransformFusion,
+    _LegacyComputeFusion: LegacyComputeFusion,
     _device_passable: Bool,
     _access_enabled: Bool,
 ](
@@ -382,16 +384,16 @@ struct _MoggTransformFusionTensor[
     comptime access_enabled = Self._access_enabled
     comptime _shape_types = Self.LayoutType._shape_types
     comptime __shape_types = Self.LayoutType.__shape_types
-    var transform_fusion: Self._TransformFusion
+    var compute_fusion: Self._LegacyComputeFusion
     var _layout: Self.LayoutType
     var handle: Pointer[Scalar[Self.dtype], UntrackedOrigin[mut = Self.mut]]
 
-    comptime device_type: AnyType = _MoggTransformFusionTensor[
+    comptime device_type: AnyType = _MoggLegacyComputeTensor[
         Self._dtype,
         Self._LayoutType,
         Self._alignment,
         Self._mut,
-        Self._TransformFusion,
+        Self._LegacyComputeFusion,
         False,
         True,
     ]
@@ -401,11 +403,11 @@ struct _MoggTransformFusionTensor[
     @inline(.always)
     def __init__(
         out self,
-        transform_fusion: Self._TransformFusion,
+        compute_fusion: Self._LegacyComputeFusion,
         layout: Self.LayoutType,
         ptr: Pointer[Scalar[Self.dtype], UntrackedOrigin[mut = Self.mut]],
     ):
-        self.transform_fusion = transform_fusion
+        self.compute_fusion = compute_fusion
         self._layout = layout
         self.handle = ptr
 
@@ -416,8 +418,8 @@ struct _MoggTransformFusionTensor[
         comptime fusion_offset = reflect[Self.device_type].field_offset[
             index=0, target=encoder.target()
         ]()
-        encoder.encode_fields[Self._TransformFusion](
-            self.transform_fusion,
+        encoder.encode_fields[Self._LegacyComputeFusion](
+            self.compute_fusion,
             target.unsafe_bitcast[UInt8]()
             .unsafe_offset(fusion_offset)
             .unsafe_bitcast[NoneType](),
@@ -443,7 +445,7 @@ struct _MoggTransformFusionTensor[
 
     @staticmethod
     def get_type_name() -> String where Self._device_passable:
-        return String("_MoggTransformFusionTensor")
+        return String("_MoggLegacyComputeTensor")
 
     @inline(.always)
     def shape(self) -> Coord[*Self._shape_types]:
@@ -464,9 +466,9 @@ struct _MoggTransformFusionTensor[
         origin = UntrackedOrigin[mut = Self.mut],
     ]:
         comptime assert Self._access_enabled, (
-            "fused transform output projection is only valid on an access-enabled"
-            " tensor (the projected device value); the device-passable host proxy"
-            " cannot be projected to a tile directly"
+            "fused legacy compute output projection is only valid on an"
+            " access-enabled tensor (the projected device value); the"
+            " device-passable host proxy cannot be projected to a tile directly"
         )
         return TileTensor[
             dtype = Self.dtype,
@@ -482,24 +484,24 @@ struct _MoggTransformFusionTensor[
         Self.dtype, width
     ]:
         comptime assert Self._access_enabled, (
-            "fused transform is only valid on an access-enabled tensor (the"
-            " projected device value); the device-passable host proxy cannot be"
-            " transformed directly"
+            "fused legacy compute is only valid on an access-enabled tensor"
+            " (the projected device value); the device-passable host proxy"
+            " cannot compute directly"
         )
-        return self.transform_fusion.__call__[
+        return self.compute_fusion.__call__[
             Self.dtype, Self.rank, width, element_alignment
         ](idx, value)
 )mojo";
 
 // Inline Mojo definitions for the trait tensor-argument struct, emitted once
-// per module (guarded by `EmitMojoState::emittedTensorArgDefs`). One struct
+// per module (via `EmitMojoState::declare`). One struct
 // serves every execute lane. `_Engine` names how the storage is referenced: a
 // raw pointer under `DefaultEngine`, a stable address slot under
 // `StableAddrEngine`. `_is_device_passable` selects whether it crosses to the
 // device (as the projected `TileTensor`, itself `DevicePassable`). The
 // `_MoggDenseTensorArg` and `_MoggStableTensorArg`
 // aliases bind the engine, so a stub names the lane rather than the engine.
-static constexpr llvm::StringLiteral kTensorArgDefs = R"mojo(
+static constexpr llvm::StringLiteral kTensorArgumentDefinitions = R"mojo(
 from layout import Coord, DefaultEngine, TensorEngine, TensorLayout, TileTensor
 from extensibility import (
     Input,
@@ -515,6 +517,7 @@ from std.memory import AddressSpace
 
 
 @fieldwise_init("implicit")
+@__transparent_wrapper
 struct _MoggTensorIO(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     var value: Int
 
@@ -578,16 +581,15 @@ struct _MoggTensorArg[
         Engine = Self.Engine,
     ]
     var _storage: Self.Engine.StorageType[
-        Self.dtype, Self.Origin, AddressSpace.GENERIC
+        Self.dtype, Self.Origin, AddressSpace.generic
     ]
     var _layout: Self.LayoutType
 
     # `ptr` is whatever the stub received as the buffer's data pointer, and the
     # engine decides what that is: the data itself under `DefaultEngine`, the
-    # slot's address under `StableAddrEngine` (the same reinterpretation
-    # `mogg_stable_tensor_init` performs for the legacy lane). The storage
-    # field's type is opaque behind the `TensorEngine` bound, hence the
-    # `rebind` once the engine is pinned.
+    # slot's address under `StableAddrEngine`. The storage field's type is
+    # opaque behind the `TensorEngine` bound, hence the `rebind` once the
+    # engine is pinned.
     @inline(.always)
     def __init__(
         out self,
@@ -608,7 +610,7 @@ struct _MoggTensorArg[
         layout: Self.LayoutType,
     ) where Self.Engine == StableAddrEngine[element_width=1]:
         self._storage = rebind[type_of(self._storage)](
-            StableStorage[Self.dtype, Self.Origin, AddressSpace.GENERIC](ptr)
+            StableStorage[Self.dtype, Self.Origin, AddressSpace.generic](ptr)
         )
         self._layout = layout
 
@@ -667,10 +669,72 @@ comptime _MoggStableTensorArg = _MoggTensorArg[
 ]
 )mojo";
 
+// The `Workspace` argument of a kernel, defined once per module. It crosses to
+// the device as a `TileTensor` over its bytes, as a dense tensor argument does.
+static constexpr llvm::StringLiteral kWorkspaceDefinitions = R"mojo(
+from layout import DefaultEngine, TensorLayout, TileTensor
+from extensibility import Workspace
+from std.builtin.device_passable import DeviceTypeEncoder
+from std.memory import AddressSpace
+
+
+struct _MoggWorkspace[_LayoutType: TensorLayout](Copyable, Movable, Workspace):
+    comptime Engine = DefaultEngine[element_width=1]
+    comptime TileTensorType = TileTensor[
+        dtype = DType.uint8,
+        LayoutType = Self._LayoutType,
+        origin = MutUntrackedOrigin,
+        Engine = Self.Engine,
+    ]
+    var _storage: Self.Engine.StorageType[
+        DType.uint8, MutUntrackedOrigin, AddressSpace.generic
+    ]
+    var _layout: Self._LayoutType
+
+    @inline(.always)
+    def __init__(
+        out self,
+        ptr: Pointer[NoneType, MutAnyOrigin],
+        layout: Self._LayoutType,
+    ):
+        self._storage = rebind[type_of(self._storage)](
+            ptr.unsafe_bitcast[Scalar[DType.uint8]]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        self._layout = layout
+
+    # A declarative launch passes the argument to the device as its projection,
+    # and the device rebuilds it here.
+    @inline(.always)
+    def __init__(out self, tile: Self.TileTensorType):
+        self._storage = tile._storage
+        self._layout = tile.layout
+
+    comptime device_type: AnyType = Self.TileTensorType
+
+    @inline(.always)
+    def _to_device_type(
+        self, mut encoder: Some[DeviceTypeEncoder], target: MutOpaquePointer[_]
+    ):
+        encoder.encode(Self.TileTensorType(self._storage, self._layout), target)
+
+    @staticmethod
+    def get_type_name() -> String:
+        return "_MoggWorkspace"
+
+    @inline(.always)
+    def storage(self) -> type_of(self._storage):
+        return self._storage
+
+    @inline(.always)
+    def size(self) -> Int:
+        return self._layout.size()
+)mojo";
+
 // The host-only `_MoggShapeTensorArg`, which backs every shape-function
 // trait tensor argument (see `kShapeTensorArgStructName` in
 // MOGGOpsEmitters.cpp).
-static constexpr llvm::StringLiteral kShapeTensorArgDefs = R"mojo(
+static constexpr llvm::StringLiteral kShapeTensorArgumentDefinitions = R"mojo(
 from layout import Coord, CurrentTensorEngine, TensorLayout, TileTensor
 from extensibility import Tensor, TileTensorable
 

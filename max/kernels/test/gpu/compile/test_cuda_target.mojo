@@ -61,13 +61,14 @@ def _verify_parameterized_on_cuda(asm: StringSpan) raises -> None:
     #     st.param.b64 	[func_retval0], 42;
     # PTX ISA 8.3+ spells the function-param state space explicitly, so newer
     # targets emit `st.param::func.b64` for the same store.
-    var instruction_start_loc = asm.find("st.param.b64")
-    if instruction_start_loc < 0:
-        instruction_start_loc = asm.find("st.param::func.b64")
-    assert_true(instruction_start_loc >= 0)  # Assert it's present
-    var instruction_end_loc = asm.find(";", instruction_start_loc)
-    assert_true(instruction_end_loc >= 0)
-    var instruction_str = asm[byte=instruction_start_loc:instruction_end_loc]
+    var store = asm.find("st.param.b64")
+    if not store:
+        store = asm.find("st.param::func.b64")
+    guard case .some(start) = store else:
+        raise Error("expected a `st.param` store in the assembly")
+    guard case .some(end) = asm.find(";", start) else:
+        raise Error("expected a `;` after the `st.param` store")
+    var instruction_str = asm[byte=start:end]
     # Make sure 42 appears somewhere in the instruction
     assert_true("42" in instruction_str)
 
@@ -200,9 +201,9 @@ def test_erf_kernel_sm90() raises:
 
 
 def test_shared_stack_allocation() -> (
-    MutPointer[Int8, MutUntrackedOrigin, address_space=.SHARED]
+    MutPointer[Int8, MutUntrackedOrigin, address_space=.shared]
 ):
-    return unsafe_stack_allocation[999, DType.int8, 8, address_space=.SHARED]()
+    return unsafe_stack_allocation[999, DType.int8, 8, address_space=.shared]()
 
 
 @inline(.always)
@@ -299,7 +300,7 @@ def gemm[
     var b_shared = unsafe_stack_allocation[
         TILE_SZ_RATIO * TILE_SZ_B,
         DType.float32,
-        address_space=.SHARED,
+        address_space=.shared,
     ]()
 
     # Thread indexing offsets.
@@ -307,7 +308,8 @@ def gemm[
     var col = block_idx.y * TILE_SZ_B
 
     # Privatization of the C matrix.
-    var c_reg = unsafe_stack_allocation[TILE_SZ_B, DType.float32]()
+    var c_reg_storage = Array[Float32, TILE_SZ_B](uninitialized=True)
+    var c_reg = c_reg_storage.unsafe_ptr()
 
     unsafe_memset_zero(c_reg, TILE_SZ_B)
 
@@ -472,9 +474,9 @@ def test_warp_sum_reduce_sm90() raises:
 
 
 def block_reduce(val: Float32) -> Float32:
-    var shared = unsafe_stack_allocation[
-        WARP_SIZE, DType.float32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var shared_storage = Array[Float32, WARP_SIZE](uninitialized=True)
+    var shared = shared_storage.unsafe_ptr()
 
     comptime warp_shift = log2_floor(WARP_SIZE)
 

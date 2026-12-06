@@ -1926,7 +1926,7 @@ kgen.generator @gen_structs(%arg0: !kgen.struct<(index)>) {
 // CHECK-MAIN: kgen.func @"get_array_type,T=index"
 // CHECK-MAIN-NEXT: kgen.param.constant: type = <array<[[SIZEOF:.+]], index>>
 kgen.generator @get_array_type<T: type>() -> !kgen.type {
-  %0 = kgen.param.constant: type = <array<get_sizeof(T, current_target()), index>>
+  %0 = kgen.param.constant: type = <array<to_builtin(:scalar<index> get_sizeof(T, current_target())), index>>
   hlcf.return %0 : !kgen.type
 }
 
@@ -2446,7 +2446,7 @@ kgen.generator @comptime_if_elif_else_arm() -> index {
 
 // CHECK-LABEL: kgen.func @downcast_in_trait_list_layout
 // CHECK-NOT: kgen.rebind
-kgen.generator @downcast_in_trait_list_layout(%arg0: !kgen.struct<:!kgen.param_list<!lit.trait<@BaseTrait>> [#kgen.type<array<1, i1>> : !BaseTrait] isParamPack layout>) {
-  %0 = kgen.rebind %arg0 : !kgen.struct<:!kgen.param_list<!lit.trait<@BaseTrait>> [#kgen.type<array<1, i1>> : !BaseTrait] isParamPack layout> to !kgen.struct<:!kgen.param_list<!lit.trait<@BaseTrait>> [#kgen.downcast<#kgen.type<array<1, i1>> : !kgen.type> : !BaseTrait] isParamPack layout>
+kgen.generator @downcast_in_trait_list_layout(%arg0: !kgen.struct<:!kgen.param_list<!lit.trait<@BaseTrait>> [#kgen.type<array<1, i1>> : !BaseTrait] layout>) {
+  %0 = kgen.rebind %arg0 : !kgen.struct<:!kgen.param_list<!lit.trait<@BaseTrait>> [#kgen.type<array<1, i1>> : !BaseTrait] layout> to !kgen.struct<:!kgen.param_list<!lit.trait<@BaseTrait>> [#kgen.downcast<#kgen.type<array<1, i1>> : !kgen.type> : !BaseTrait] layout>
   hlcf.return
 }

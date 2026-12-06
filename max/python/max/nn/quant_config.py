@@ -11,6 +11,8 @@
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
 
+# Touched to bust a stale CI cache entry; safe to remove.
+
 """Scaled quantization configuration data structures for models."""
 
 from __future__ import annotations
@@ -18,16 +20,33 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
+from typing import Protocol, TypeVar, overload
 
 from max.driver import accelerator_api
 from max.dtype import DType
-from max.graph import DeviceRef, Dim, DimLike, Shape, TensorType
+from max.graph import DeviceRef, Dim, DimLike, Shape, TensorType, TensorValue
+from typing_extensions import Self
+
+
+class _Invertible(Protocol):
+    """A tensor that ``1.0 / tensor`` inverts, such as a ModuleV3 tensor."""
+
+    def __rtruediv__(self, lhs: float, /) -> Self: ...
+
+
+_InvertibleT = TypeVar("_InvertibleT", bound=_Invertible)
 
 NVFP4_BLOCK_SIZE = 16
 """Inputs covered by one NVFP4 weight block scale."""
 
 MXFP4_BLOCK_SIZE = 32
 """Inputs covered by one MXFP4 weight block scale."""
+
+DISABLE_FUSED_SWIGLU_NVFP4_ENV = "MAX_DISABLE_FUSED_SWIGLU_NVFP4"
+"""Environment variable that, set to ``1``, leaves
+:attr:`QuantConfig.can_use_fused_swiglu` false wherever a config is built, so
+the routed experts keep the unfused gate/up, SwiGLU and requantize chain."""
 
 _MXFP8_BLOCK_SIZE = 32
 """Inputs covered by one MXFP8 weight block scale."""
@@ -228,6 +247,19 @@ class InputScaleSpec:
         return self.granularity == ScaleGranularity.BLOCK
 
 
+#: The dtype of a weight stored in each format, as its checkpoint holds it.
+#: Formats missing here are not stored by a ModuleV3 container, and report
+#: bfloat16. :class:`~max.nn.common_layers.quant_tensor.MXFP8Tensor` and its
+#: siblings state the same dtype as ``storage_dtype``; a test keeps the two
+#: in step.
+_STORAGE_DTYPES: dict[QuantFormat, DType] = {
+    QuantFormat.BLOCKSCALED_FP8: DType.float8_e4m3fn,
+    QuantFormat.NVFP4: DType.uint8,
+    QuantFormat.MXFP8: DType.float8_e4m3fn,
+    QuantFormat.MXFP4: DType.uint8,
+}
+
+
 @dataclass
 class QuantConfig:
     """Configures scaled quantization settings for a layer or model section.
@@ -325,6 +357,15 @@ class QuantConfig:
     Note that scales in the 5D TCGEN-interleaved layout are typically flattened
     to 2D ``[M, K//16]`` in the checkpoint."""
 
+    compressed_tensors_global_scales: bool = False
+    """Whether the checkpoint stores the NVFP4 per-tensor scales as
+    compressed-tensors does (NVFP4 only).
+
+    compressed-tensors stores ``weight_global_scale`` and
+    ``input_global_scale``, the reciprocals of modelopt's ``weight_scale_2``
+    and ``input_scale``. Layers declare the stored tensors and invert them in
+    the graph, so the matmuls see modelopt's scales either way."""
+
     _mxfp6_element_format: str = "e2m3"
 
     source: WeightSource = WeightSource.CHECKPOINT
@@ -339,6 +380,42 @@ class QuantConfig:
     :attr:`WeightSource.QUANTIZE`. The graph then also dequantizes each
     quantized weight and prints its error against the native-precision
     source, named after the weight.
+    """
+
+    mse_sweep_scales: bool = False
+    """Whether an on-the-fly NVFP4 quantizer searches a per-block scale.
+
+    Only :class:`~max.nn.common_layers.quant_tensor.NVFP4TensorQuantizer`
+    reads it. When set, each block's scale is the multiplier of its abs-max,
+    from 0.25 to 4.0 in steps of 0.1 and always including 1.0, with the
+    smallest quantization MSE. When unset (the default), the scale is the
+    block's own abs-max. Other formats ignore it.
+    """
+
+    targets: tuple[str, ...] = ()
+    """Regexes searched for in module paths to pick the linears to quantize.
+
+    Used when ``source`` is :attr:`WeightSource.QUANTIZE` and layers are
+    selected by name rather than by :attr:`mlp_quantized_layers` /
+    :attr:`attn_quantized_layers` indices. Empty means no name-based wrap.
+    """
+
+    error_report_dir: Path | None = None
+    """Directory for per-weight quantization error dumps.
+
+    When set with :attr:`report_error`, the compiling session prepares this
+    directory for the graph's error prints. A later process that runs the
+    graph writes dumps here only if it enables the same debug-print option.
+    """
+
+    verbose: bool = False
+    """Whether to print the patched module before the on-the-fly quantizer count."""
+
+    source_format: str | None = None
+    """Optional asserted storage format of targeted on-the-fly weights.
+
+    ``bf16`` or ``fp8``. When set, a targeted weight stored as anything else
+    raises. When unset, each weight's own format decides.
     """
 
     @classmethod
@@ -493,8 +570,9 @@ class QuantConfig:
         bias_dtype: DType | None = None,
         shared_experts_weight_dtype: DType | None = None,
         can_use_fused_mlp: bool = False,
+        compressed_tensors_global_scales: bool = False,
     ) -> QuantConfig:
-        """Builds a modelopt NVFP4 config.
+        """Builds an NVFP4 config.
 
         Weights are packed E2M1 codes with one E4M3 scale per 16 inputs and a
         float32 per-tensor scale. The activation's per-tensor scale is static,
@@ -510,6 +588,9 @@ class QuantConfig:
             shared_experts_weight_dtype: The weight dtype of the MoE shared
                 experts, when it differs from the routed experts'.
             can_use_fused_mlp: Whether the fused MLP path may be used.
+            compressed_tensors_global_scales: Whether the checkpoint stores
+                the per-tensor scales as compressed-tensors' global scales
+                rather than as modelopt's.
 
         Returns:
             The config.
@@ -533,6 +614,7 @@ class QuantConfig:
             shared_experts_weight_dtype=shared_experts_weight_dtype,
             format=QuantFormat.NVFP4,
             can_use_fused_mlp=can_use_fused_mlp,
+            compressed_tensors_global_scales=compressed_tensors_global_scales,
         )
 
     @property
@@ -594,6 +676,48 @@ class QuantConfig:
         checkpoint already holds them that way.
         """
         return self.source is WeightSource.QUANTIZE
+
+    @property
+    def storage_dtype(self) -> DType:
+        """The dtype of a weight as the checkpoint holds it.
+
+        A pre-quantized checkpoint holds the format's own dtype (packed
+        ``uint8`` for FP4, ``float8_e4m3fn`` for FP8 and MXFP8). A weight
+        quantized on load is bfloat16 on disk, whatever it becomes.
+        """
+        if self.quantizes_on_load:
+            return DType.bfloat16
+        return _STORAGE_DTYPES.get(self.format, DType.bfloat16)
+
+    @overload
+    def per_tensor_scale(self, stored: None) -> None: ...
+
+    @overload
+    def per_tensor_scale(self, stored: TensorValue) -> TensorValue: ...
+
+    @overload
+    def per_tensor_scale(self, stored: _InvertibleT) -> _InvertibleT: ...
+
+    def per_tensor_scale(
+        self, stored: TensorValue | _Invertible | None
+    ) -> TensorValue | _Invertible | None:
+        """Returns an NVFP4 per-tensor scale as the quantized ops take it.
+
+        That is modelopt's ``input_scale`` or ``weight_scale_2``. A
+        checkpoint with :attr:`compressed_tensors_global_scales` stores the
+        reciprocal, which this inverts in the graph. Pass a stack of scales
+        rather than each scale, so the graph divides once per stack.
+
+        Args:
+            stored: The scale or stack of scales as the checkpoint stores
+                them, or ``None``.
+
+        Returns:
+            The scales the quantized ops take, or ``None``.
+        """
+        if stored is None or not self.compressed_tensors_global_scales:
+            return stored
+        return 1.0 / stored
 
     @property
     def is_nvfp4(self) -> bool:

@@ -28,7 +28,6 @@ from std.sys import size_of
 from comm import Signal
 from max.gpu.host import DeviceBuffer, DeviceContext, GridBlockLaunchConfig
 from max.gpu.host.nvidia import GridBlockAttributeLaunchConfig
-from max.gpu.host import DeviceAttribute
 from max.gpu.host.nvidia.tma import TensorMapSwizzle
 from max.gpu.primitives.grid_controls import pdl_launch_attributes, PDLLevel
 from layout import (
@@ -45,7 +44,6 @@ from layout import (
 from structured_kernels.tile_types import create_tma_tile
 from structured_kernels.kernel_common import _to_batched_3d
 
-from std.utils.index import Index, IndexList
 from std.utils.coord import Coord, DynamicCoord
 from std.collections import OptionalReg
 from std.utils.static_tuple import StaticTuple
@@ -84,6 +82,7 @@ def _blackwell_matmul_tma_umma_warp_specialized[
     max_profiled_tiles_per_SM: Optional[UInt32] = None,
     EpilogueLayoutType: TensorLayout = RowMajorLayout[Int64],
     EpilogueEngine: TensorEngine = DefaultEngine[element_width=1],
+    epilogue_origin: ImmOrigin = ImmUntrackedOrigin,
 ](
     c_device: TileTensor,
     a_device: TileTensor,
@@ -93,10 +92,10 @@ def _blackwell_matmul_tma_umma_warp_specialized[
         TileTensor[
             config.c_type,
             EpilogueLayoutType,
-            ImmutAnyOrigin,
+            epilogue_origin,
             Engine=EpilogueEngine,
         ]
-    ] = None,
+    ] = {},
 ) raises:
     """Internal matmul launch for SM100 without a compute epilogue. Always
     takes rank-3 TileTensors.
@@ -147,6 +146,7 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
     max_profiled_tiles_per_SM: Optional[UInt32] = None,
     EpilogueLayoutType: TensorLayout = RowMajorLayout[Int64],
     EpilogueEngine: TensorEngine = DefaultEngine[element_width=1],
+    epilogue_origin: ImmOrigin = ImmUntrackedOrigin,
     has_epilogue_fn: Bool,
     has_compute_fn: Bool,
     compute_fn_reads_c: Bool,
@@ -161,10 +161,10 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
         TileTensor[
             config.c_type,
             EpilogueLayoutType,
-            ImmutAnyOrigin,
+            epilogue_origin,
             Engine=EpilogueEngine,
         ]
-    ] = None,
+    ] = {},
 ) raises:
     """Internal matmul launch for SM100. Always takes rank-3 TileTensors.
 
@@ -345,7 +345,7 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
     comptime fin_1 = (
         c_m
         if not config.AB_swapped
-        else c_tma_tile_shape.element_types[1].static_value
+        else c_tma_tile_shape.Ts[1].static_value
     )
     comptime fin_2 = (
         c_n if not config.AB_swapped else c_tma_tile_shape_1
@@ -377,7 +377,7 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
     comptime epi_load_tma_tile_shape = coord[
         epi_load_tma_tile_rows, epi_load_tma_tile_cols
     ]
-    comptime MutPtr = MutPointer[Scalar[c_type], MutAnyOrigin]
+    comptime MutPtr = MutPointer[Scalar[c_type], MutUntrackedOrigin]
     var epi_load_tma_ptr: MutPtr
     var epi_load_tma_rows: Int
     var epi_load_tma_cols: Int
@@ -404,7 +404,7 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
 
     # 1D bias: pass raw TileTensor to kernel (cp.async.bulk, no TMA descriptor).
     # For non-1D, a placeholder dangling pointer is used (never accessed).
-    comptime ImmutPtr = ImmPointer[Scalar[c_type], ImmutAnyOrigin]
+    comptime ImmutPtr = ImmPointer[Scalar[c_type], ImmUntrackedOrigin]
     var bias_1d_ptr: ImmutPtr
     comptime if epilogue_is_1d:
         bias_1d_ptr = rebind[ImmutPtr](epilogue_tensor.value().ptr)
@@ -429,7 +429,7 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
 
     var mnk = StaticTuple[UInt32, 3](UInt32(M), UInt32(N), UInt32(K))
 
-    var workspace: Span[UInt64, MutAnyOrigin]
+    var workspace: Span[UInt64, MutUntrackedOrigin]
 
     comptime if enable_profiling:
         workspace = MatmulWarpSpecializationWorkSpaceManager[
@@ -449,12 +449,6 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
     comptime if has_epilogue_fn:
         comptime kernel = matmul_kernel.run_with_epilogue_fn[EpilogueFnType]
         ctx.enqueue_function[kernel](
-            GridBlockAttributeLaunchConfig(
-                grid_dim=grid_dim,
-                block_dim=KernelType.NUM_THREADS,
-                shared_mem_bytes=smem_size,
-                attributes=pdl_launch_attributes(pdl_level),
-            ),
             a_tma_op,
             b_tma_op,
             c_tma_ops,
@@ -463,6 +457,12 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
             cluster_dim,
             mnk,
             workspace,
+            execution_config=GridBlockAttributeLaunchConfig(
+                grid_dim=grid_dim,
+                block_dim=KernelType.NUM_THREADS,
+                shared_mem_bytes=smem_size,
+                attributes=pdl_launch_attributes(pdl_level),
+            ),
             host_args=(epilogue_fn,),
         )
     elif has_compute_fn:
@@ -491,12 +491,6 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
             type_of(compute_with_c)
         ]
         ctx.enqueue_function[kernel](
-            GridBlockAttributeLaunchConfig(
-                grid_dim=grid_dim,
-                block_dim=KernelType.NUM_THREADS,
-                shared_mem_bytes=smem_size,
-                attributes=pdl_launch_attributes(pdl_level),
-            ),
             a_tma_op,
             b_tma_op,
             c_tma_ops,
@@ -507,17 +501,17 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
             workspace,
             rank_sigs,
             Int32(0),
+            execution_config=GridBlockAttributeLaunchConfig(
+                grid_dim=grid_dim,
+                block_dim=KernelType.NUM_THREADS,
+                shared_mem_bytes=smem_size,
+                attributes=pdl_launch_attributes(pdl_level),
+            ),
             host_args=(compute_with_c,),
         )
     else:
         comptime kernel = matmul_kernel.run
         ctx.enqueue_function[kernel](
-            GridBlockAttributeLaunchConfig(
-                grid_dim=grid_dim,
-                block_dim=KernelType.NUM_THREADS,
-                shared_mem_bytes=smem_size,
-                attributes=pdl_launch_attributes(pdl_level),
-            ),
             a_tma_op,
             b_tma_op,
             c_tma_ops,
@@ -528,6 +522,12 @@ def _blackwell_matmul_tma_umma_warp_specialized_impl[
             workspace,
             rank_sigs,
             Int32(0),
+            execution_config=GridBlockAttributeLaunchConfig(
+                grid_dim=grid_dim,
+                block_dim=KernelType.NUM_THREADS,
+                shared_mem_bytes=smem_size,
+                attributes=pdl_launch_attributes(pdl_level),
+            ),
         )
 
     comptime if enable_profiling:
@@ -545,6 +545,7 @@ def blackwell_matmul_tma_umma_warp_specialized[
     max_profiled_tiles_per_SM: Optional[UInt32] = None,
     EpilogueLayoutType: TensorLayout = RowMajorLayout[Int64, Int64],
     EpilogueEngine: TensorEngine = DefaultEngine[element_width=1],
+    epilogue_origin: ImmOrigin = ImmUntrackedOrigin,
 ](
     c_device: TileTensor,
     a_device: TileTensor,
@@ -554,10 +555,10 @@ def blackwell_matmul_tma_umma_warp_specialized[
         TileTensor[
             config.c_type,
             EpilogueLayoutType,
-            ImmutAnyOrigin,
+            epilogue_origin,
             Engine=EpilogueEngine,
         ]
-    ] = None,
+    ] = {},
 ) raises:
     """Public entry point for SM100 matmul (non-batched, rank-2 inputs).
 
@@ -577,6 +578,8 @@ def blackwell_matmul_tma_umma_warp_specialized[
             RowMajorLayout[Int64, Int64]).
         EpilogueEngine: Engine of the epilogue tensor (defaults to
             DefaultEngine[element_width=1]).
+        epilogue_origin: Origin of the epilogue tensor (inferred from
+            `epilogue_tensor`).
     Args:
         c_device: Output TileTensor of shape (M, N).
         a_device: LHS TileTensor of shape (M, K).
@@ -641,6 +644,7 @@ def blackwell_matmul_tma_umma_warp_specialized[
     max_profiled_tiles_per_SM: Optional[UInt32] = None,
     EpilogueLayoutType: TensorLayout = RowMajorLayout[Int64, Int64],
     EpilogueEngine: TensorEngine = DefaultEngine[element_width=1],
+    epilogue_origin: ImmOrigin = ImmUntrackedOrigin,
     has_compute_fn: Bool = True,
 ](
     c_device: TileTensor,
@@ -652,10 +656,10 @@ def blackwell_matmul_tma_umma_warp_specialized[
         TileTensor[
             config.c_type,
             EpilogueLayoutType,
-            ImmutAnyOrigin,
+            epilogue_origin,
             Engine=EpilogueEngine,
         ]
-    ] = None,
+    ] = {},
 ) raises:
     """SM100 matmul (non-batched, rank-2 inputs) with a compute epilogue
     closure.
@@ -679,6 +683,8 @@ def blackwell_matmul_tma_umma_warp_specialized[
             RowMajorLayout[Int64, Int64]).
         EpilogueEngine: Engine of the epilogue tensor (defaults to
             DefaultEngine[element_width=1]).
+        epilogue_origin: Origin of the epilogue tensor (inferred from
+            `epilogue_tensor`).
         has_compute_fn: Whether to apply `compute_fn`. When False,
             `compute_fn` is ignored and this is the overload without it
             (defaults to True).
@@ -729,7 +735,7 @@ def blackwell_matmul_tma_umma_warp_specialized[
                 TileTensor[
                     new_config.c_type,
                     EpilogueLayoutType,
-                    ImmutAnyOrigin,
+                    epilogue_origin,
                     Engine=EpilogueEngine,
                 ]
             ]
@@ -911,7 +917,7 @@ def blackwell_matmul_tma_umma_warp_specialized[
         pdl_level=pdl_level,
         max_profiled_tiles_per_SM=max_profiled_tiles_per_SM,
     ](
-        IndexList[2](Int(c_device.dim[0]()), Int(c_device.dim[1]())),
+        (Int(c_device.dim[0]()), Int(c_device.dim[1]())),
         a_device,
         b_device,
         epilogue_fn,
@@ -928,7 +934,7 @@ def blackwell_matmul_tma_umma_warp_specialized[
     pdl_level: PDLLevel = PDLLevel(),
     max_profiled_tiles_per_SM: Optional[UInt32] = None,
 ](
-    c_shape: IndexList[2],
+    c_shape: Tuple[Int, Int],
     a_device: TileTensor,
     b_device: TileTensor,
     epilogue_fn: EpilogueFnType,
@@ -974,7 +980,7 @@ def blackwell_matmul_tma_umma_warp_specialized[
     ] = None
     var c_shape_only = TileTensor(
         c_ptr._unsafe_nullable(),
-        tt_row_major(Coord(IndexList[3](1, c_shape[0], c_shape[1]))),
+        tt_row_major(Coord(1, c_shape[0], c_shape[1])),
     )
 
     def no_c_compute_fn[
@@ -1032,7 +1038,7 @@ def splitk_grid(
     cluster_m: Int,
     cluster_n: Int,
     num_split_k: Int,
-) -> IndexList[3]:
+) -> Tuple[Int, Int, Int]:
     """Returns the split-K launcher's grid: one CTA per output tile and split.
 
     Args:
@@ -1048,7 +1054,7 @@ def splitk_grid(
     Returns:
         The grid as (A tiles, B tiles, splits).
     """
-    return Index(
+    return (
         align_up(ceildiv(a_rows, block_m), cluster_m),
         align_up(ceildiv(b_rows, mma_n), cluster_n),
         num_split_k,
@@ -1106,7 +1112,7 @@ def _splitk_context(ctx: DeviceContext) raises -> _SplitKContext:
         Int(ctx._handle_ptr().value()),
     )
     var cached = _get_global_or_null(key)
-    if case .Some(ptr) = cached:
+    if case .some(ptr) = cached:
         return ptr.unsafe_bitcast[_SplitKContext]()[]
     var slot = -1
     var device = ctx.device().id
@@ -1291,9 +1297,7 @@ def _blackwell_matmul_tma_umma_warp_specialized_split_k[
     # on the contiguous dim.
     comptime c_tma_tile_shape_1 = config.c_swizzle.bytes() // size_of[c_type]()
     comptime sk_fin_m = (
-        sk_m if not config.AB_swapped else c_tma_tile_shape.element_types[
-            0
-        ].static_value
+        sk_m if not config.AB_swapped else c_tma_tile_shape.Ts[0].static_value
     )
     comptime sk_fin_n = (sk_n if not config.AB_swapped else c_tma_tile_shape_1)
     var c_tma_op = create_tma_tile[
@@ -1311,7 +1315,7 @@ def _blackwell_matmul_tma_umma_warp_specialized_split_k[
         ReductionTTLayout, type_of(reduction_tensor).Engine
     ]
 
-    var grid = splitk_grid(
+    var grid_dim = splitk_grid(
         M_maybe_swapped,
         N_maybe_swapped,
         BM,
@@ -1320,7 +1324,6 @@ def _blackwell_matmul_tma_umma_warp_specialized_split_k[
         cluster_shape[1],
         config.num_split_k,
     )
-    var grid_dim = (grid[0], grid[1], grid[2])
 
     var cluster_dim = StaticTuple[Int32, 3](
         Int32(ceildiv(grid_dim[0], cluster_shape[0])),
@@ -1336,7 +1339,7 @@ def _blackwell_matmul_tma_umma_warp_specialized_split_k[
 
     var mnk = StaticTuple[UInt32, 3](UInt32(M), UInt32(N), UInt32(K))
 
-    var workspace: Span[UInt64, MutAnyOrigin]
+    var workspace: Span[UInt64, MutUntrackedOrigin]
 
     # The kernel indexes the workspace and locks over the launch grid, which
     # is built from the swapped dims when AB_swapped; size them the same way.
@@ -1374,7 +1377,7 @@ def _blackwell_matmul_tma_umma_warp_specialized_split_k[
     # store addressing in one register.
     var c_row_stride = Int(c_device.dynamic_stride(0))
     comptime if parallel:
-        if c_row_stride > Int(UInt32.MAX):
+        if c_row_stride > Int(UInt32.max):
             raise Error(
                 (
                     "split-K parallel reduction needs a row stride of C below"
@@ -1383,9 +1386,7 @@ def _blackwell_matmul_tma_umma_warp_specialized_split_k[
                 c_row_stride,
             )
         var ctas = grid_dim[0] * grid_dim[1] * grid_dim[2]
-        var resident = ctx.device().get_attribute(
-            DeviceAttribute.MULTIPROCESSOR_COUNT
-        )
+        var resident = ctx.device().multiprocessor_count()
         if ctas > resident:
             raise Error(
                 "split-K parallel reduction needs every CTA resident: grid of ",
@@ -1452,18 +1453,9 @@ def _blackwell_matmul_tma_umma_warp_specialized_split_k[
             max_profiled_tiles
         ].get_workspace(ctx)
     else:
-        workspace = Span[UInt64, MutAnyOrigin]()
+        workspace = Span[UInt64, MutUntrackedOrigin]()
 
     ctx.enqueue_function[kernel](
-        GridBlockAttributeLaunchConfig(
-            grid_dim=grid_dim,
-            # 1 TMA, 1 MMA, 1 Scheduler, 4 EPILOGUE warps
-            block_dim=(
-                32 * (load_warps + mma_warps + scheduler_warps + epilogue_warps)
-            ),
-            shared_mem_bytes=smem_size,
-            attributes=pdl_launch_attributes(pdl_level),
-        ),
         a_tma_op,
         b_tma_op,
         c_tma_op,
@@ -1475,6 +1467,15 @@ def _blackwell_matmul_tma_umma_warp_specialized_split_k[
         cluster_dim,
         mnk,
         workspace,
+        execution_config=GridBlockAttributeLaunchConfig(
+            grid_dim=grid_dim,
+            # 1 TMA, 1 MMA, 1 Scheduler, 4 EPILOGUE warps
+            block_dim=(
+                32 * (load_warps + mma_warps + scheduler_warps + epilogue_warps)
+            ),
+            shared_mem_bytes=smem_size,
+            attributes=pdl_launch_attributes(pdl_level),
+        ),
     )
 
     _ = reduction_workspace^
@@ -1500,6 +1501,7 @@ def blackwell_batched_matmul_tma_umma_warp_specialized[
     max_profiled_tiles_per_SM: Optional[UInt32] = None,
     EpilogueLayoutType: TensorLayout = RowMajorLayout[Int64, Int64],
     EpilogueEngine: TensorEngine = DefaultEngine[element_width=1],
+    epilogue_origin: ImmOrigin = ImmUntrackedOrigin,
 ](
     c_device: TileTensor,
     a_device: TileTensor,
@@ -1509,10 +1511,10 @@ def blackwell_batched_matmul_tma_umma_warp_specialized[
         TileTensor[
             config.c_type,
             EpilogueLayoutType,
-            ImmutAnyOrigin,
+            epilogue_origin,
             Engine=EpilogueEngine,
         ]
-    ] = None,
+    ] = {},
 ) raises:
     """Public entry point for batched SM100 BF16 matmul.
 
@@ -1532,6 +1534,8 @@ def blackwell_batched_matmul_tma_umma_warp_specialized[
             RowMajorLayout[Int64, Int64]).
         EpilogueEngine: Engine of the epilogue tensor (defaults to
             DefaultEngine[element_width=1]).
+        epilogue_origin: Origin of the epilogue tensor (inferred from
+            `epilogue_tensor`).
     Args:
         c_device: Output TileTensor of shape (M, N) or (B, M, N).
         a_device: LHS TileTensor of shape (M, K) or (B, M, K).
@@ -1548,7 +1552,7 @@ def blackwell_batched_matmul_tma_umma_warp_specialized[
                 TileTensor[
                     new_config.c_type,
                     EpilogueLayoutType,
-                    ImmutAnyOrigin,
+                    epilogue_origin,
                     Engine=EpilogueEngine,
                 ]
             ]
@@ -1584,7 +1588,7 @@ def blackwell_batched_matmul_tma_umma_warp_specialized[
                 TileTensor[
                     new_config.c_type,
                     EpilogueLayoutType,
-                    ImmutAnyOrigin,
+                    epilogue_origin,
                     Engine=EpilogueEngine,
                 ]
             ]
@@ -1648,11 +1652,9 @@ def matmul_sm100_fallback[
             `bfloat16` or `float8_e4m3fn`.
         b_type: Input element dtype of the RHS matrix; must equal `a_type`.
         transpose_b: Whether B is stored transposed as (N, K). Must be True.
-        umma_shape: Tensor core MMA instruction shape as a 3-element
-            `IndexList` of (M, N, K).
-        block_tile_shape: CTA block tile shape as a 3-element
-            `IndexList` of (BM, BN, BK) giving the tile dimensions
-            along M, N, and K.
+        umma_shape: Tensor core MMA instruction shape as (M, N, K).
+        block_tile_shape: CTA block tile shape as (BM, BN, BK) giving the
+            tile dimensions along M, N, and K.
         a_swizzle: TMA swizzle mode for A tensor loads (defaults to
             `SWIZZLE_128B`).
         b_swizzle: TMA swizzle mode for B tensor loads (defaults to
@@ -1726,27 +1728,27 @@ def matmul_sm100_fallback[
     comptime if has_compute_fn:
         comptime kernel = fallback_kernel.run_with_compute_fn[ComputeFnType]
         ctx.enqueue_function[kernel](
-            GridBlockLaunchConfig(
-                grid_dim=(ceildiv(N, BN), ceildiv(M, BM)),
-                block_dim=(block_dim),
-                shared_mem_bytes=smem_use,
-            ),
             a_tma_op,
             b_tma_op,
             c,
             Int32(ceildiv(K, BK)),
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(ceildiv(N, BN), ceildiv(M, BM)),
+                block_dim=(block_dim),
+                shared_mem_bytes=smem_use,
+            ),
             host_args=(compute_fn,),
         )
     else:
         comptime kernel = fallback_kernel.run
         ctx.enqueue_function[kernel](
-            GridBlockLaunchConfig(
-                grid_dim=(ceildiv(N, BN), ceildiv(M, BM)),
-                block_dim=(block_dim),
-                shared_mem_bytes=smem_use,
-            ),
             a_tma_op,
             b_tma_op,
             c,
             Int32(ceildiv(K, BK)),
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(ceildiv(N, BN), ceildiv(M, BM)),
+                block_dim=(block_dim),
+                shared_mem_bytes=smem_use,
+            ),
         )

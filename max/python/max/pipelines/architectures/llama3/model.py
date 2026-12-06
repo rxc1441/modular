@@ -46,7 +46,7 @@ from max.pipelines.lib.log_probabilities import LogProbabilitiesMixin
 from max.pipelines.lib.memory_plan import MemoryPlan
 from max.profiler import traced
 
-from .batch_processor import Llama3BatchProcessor
+from .batch_processor import Llama3BatchProcessor, Llama3BatchProcessorBase
 from .data_parallel_llama import create_model as create_data_parallel_model
 from .distributed_llama import DistributedLlama3
 from .llama3 import Llama3
@@ -135,7 +135,9 @@ class LlamaModelBase(
     """Base Llama pipeline model implementation."""
 
     model_config_cls: ClassVar[type[Any]] = Llama3Config
-    batch_processor_cls: ClassVar[type[Llama3BatchProcessor]] = (
+    # Typed on the generic base so a model whose inputs are a sibling of
+    # :class:`Llama3Inputs` (Qwen3) can bind its own batch processor.
+    batch_processor_cls: ClassVar[type[Llama3BatchProcessorBase[Any]]] = (
         Llama3BatchProcessor
     )
 
@@ -282,10 +284,11 @@ class LlamaModelBase(
         with CompilationTimer("model") as timer:
             specs = self.graph_specs(model_config)
             timer.mark_build_complete()
-            self.compiled_modules = compile_and_init_graphs(session, specs)
+            compiled = compile_and_init_graphs(session, specs)
+        # Keeps the ep_init graph that _init_distributed_runtime compiled.
+        self.compiled_modules = {**self.compiled_modules, **compiled}
         models = {
-            role: compiled.engine_model
-            for role, compiled in self.compiled_modules.items()
+            role: module.engine_model for role, module in compiled.items()
         }
         self._maybe_release_host_weights(*models.values())
         self._wire_batch_processor(models[GraphRole.DECODER], model_config)

@@ -18,14 +18,23 @@
 #include "GraphCompiler/MODialect/MOTypes.h"
 #include "GraphCompiler/MOGGDialect/MOGGEnums.h"
 #include "GraphCompiler/MOGGDialect/MOGGTypes.h"
-#include "GraphCompiler/MOGGDialect/Support/MojoBuilder.h"
+#include "GraphCompiler/MOGGDialect/Support/EmitMojoRegion.h"
+#include "GraphCompiler/MOGGDialect/Support/MojoFile.h"
 #include "GraphCompiler/MOGGDialect/Support/MojoIdentifiers.h"
 
 #include "Mojo/KGENDialect/KGENParameters.h"
 #include "Mojo/KGENDialect/KGENTypes.h"
 #include "Support/AssertStream.h"
 
+#include "mlir/IR/SymbolTable.h"
+
 #include "llvm/ADT/ScopedHashTable.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/TypeName.h"
+
+#include <memory>
+#include <utility>
 
 namespace M::MOGG {
 // Forward-declared to break MOGGOps.h -> EmitsMojoInterface.h ->
@@ -35,7 +44,6 @@ struct KernelDeclFunctionAdaptor;
 struct KernelDeclAdaptor;
 class PrimitiveDeclOp;
 class ShapeFunctionDeclOp;
-struct GraphBlobEmission;
 
 /// A fused load/store receiver's `ManagedTensorSlice` decomposed into a bare
 /// pointer, runtime shape/strides, and comptime `StaticTensorSpec`, all
@@ -51,38 +59,36 @@ struct FusedTensorArg {
 
 /// State for lowering MOGG operations to Mojo text.
 struct EmitMojoState {
-  EmitMojoState(MojoRegistry &registry, bool enableOpTraceComments = false,
+  EmitMojoState(MojoRegistry &registry, mlir::SymbolTable &moduleSymbolTable,
+                bool enableOpTraceComments = false,
                 bool enableComputeLambdas = false,
                 bool enableDebugDumpFusedTensorSpecs = false)
-      : registry(registry), enableComputeLambdas(enableComputeLambdas),
+      : registry(registry), moduleSymbolTable(moduleSymbolTable),
+        enableComputeLambdas(enableComputeLambdas),
         enableOpTraceComments(enableOpTraceComments),
         enableDebugDumpFusedTensorSpecs(enableDebugDumpFusedTensorSpecs) {}
 
-  MojoBuilder builder;
-  /// Module-scope struct definitions (fusion structs), which are discovered
-  /// mid-function (e.g. from BindLambdaOp). Appended after the main output;
-  /// Mojo allows file-scope declarations in any order.
-  MojoBuilder structDefsBuilder;
+  /// The Mojo source file being emitted: the function bodies in order, then
+  /// the module-scope declarations they need. Emitters write through
+  /// `file.output()`, which is the declarations section while a declaration
+  /// is being emitted.
+  MojoFile file;
 
-  /// One-per-module guard for `_MoggTensorIO` + `_MoggTensorArg` and its
-  /// `_MoggDenseTensorArg` / `_MoggStableTensorArg` engine-binding aliases,
-  /// which `TraitCreateOp::emitMojo` emits on first use (no library type yet).
-  bool emittedTensorArgDefs = false;
-  /// One-per-module guard for `_MoggShapeTensorArg`, which backs every
-  /// shape-function trait tensor argument. Shape functions run on the host,
-  /// so it needs none of `_MoggTensorArg`'s device-passable machinery.
-  bool emittedShapeTensorArgDefs = false;
-  /// One-per-module guard for `_MoggTensorBufferCapture` (region→stub
-  /// boundary).
-  bool emittedTensorBufferCaptureDefs = false;
-  /// One-per-module guard for `kInputLoadFusionDefs`, emitted by
-  /// `emitInputLoadFusionFunctor`.
-  bool emittedInputLoadFusionArgDefs = false;
-  /// One-per-module guard for `kOutputStoreFusionDefs`.
-  bool emittedOutputStoreFusionArgDefs = false;
-  /// One-per-module guard for `kTransformFusionDefs`, emitted by
-  /// `emitTransformFusionFunctor`.
-  bool emittedTransformFusionArgDefs = false;
+  /// Emits `definition` into the declarations section unless this file already
+  /// has it. `definition` is the text of the declaration itself, which is what
+  /// identifies it: there is no separate id to keep in sync.
+  void declare(llvm::StringRef definition) {
+    // Inside a declaration, this text would be written at the declaration's
+    // indentation and then never at file scope, since the set below records it
+    // as written first.
+    ASSERT_STREAM(!file.inDeclarations(),
+                  << "a declaration cannot be written from inside another; "
+                     "leave the declaration scope first");
+    if (!emittedDeclarations.insert(definition).second)
+      return; // already in this file.
+    file.declarations().verbatim(definition);
+  }
+
   /// The `mogg.routine.async` return values, set by ops feeding
   /// `mogg.output` (e.g. AsyncReadyOp or AsyncPack*).
   SmallVector<MojoValue> mojoReturnValues;
@@ -91,10 +97,9 @@ struct EmitMojoState {
 
   MojoRegistry &registry;
 
-  /// The `mogg.graph_blob` being emitted, if any. Its
-  /// `mogg.call.execute_device`s emit only their host part and leave the
-  /// launch to the blob.
-  GraphBlobEmission *graphBlob = nullptr;
+  /// Looks up the functions backing call-like operations, so a walk over a
+  /// whole body shares one table.
+  mlir::SymbolTable &moduleSymbolTable;
 
   /// Values kept alive with `_ = someVar` at function end, where the Mojo
   /// compiler misjudges lifetimes (mostly lambdas, until the new closures).
@@ -110,67 +115,35 @@ struct EmitMojoState {
   };
   llvm::DenseMap<Value, TaskHandleInfo> taskHandleInfos;
 
-  /// Context for an op lowered inside a fused-tensor load/store callback: the
-  /// builder its statements go to, and the width/alignment comptime parameters
-  /// those loads and stores read.
-  struct MojoLambdaInfos {
-    MojoBuilder *lambdaBuilder = nullptr;
-    MojoValue widthParameter;
-    MojoValue alignmentParameter;
-  };
-  MojoLambdaInfos currentLambdaInfo;
+  /// Pushes a region built from `args` for the ops lowered while the scope
+  /// lives, and pops it when the scope ends.
+  template <typename Region, typename... Args>
+  [[nodiscard]] EmitMojoRegionScope enterRegion(Args &&...args) {
+    // The size before this region, so the scope can check on exit that nothing
+    // pushed after it is still alive.
+    size_t regionCount = regions.size();
+    regions.push_back(std::make_unique<Region>(std::forward<Args>(args)...));
+    return EmitMojoRegionScope(regions, regionCount);
+  }
 
-  /// Restores `currentLambdaInfo` on scope exit.
-  class LambdaInfosGuard {
-  public:
-    LambdaInfosGuard(EmitMojoState &state, MojoLambdaInfos newInfo)
-        : state(state), savedLambdaInfo(std::move(state.currentLambdaInfo)) {
-      state.currentLambdaInfo = std::move(newInfo);
-    }
-    LambdaInfosGuard(const LambdaInfosGuard &) = delete;
-    LambdaInfosGuard &operator=(const LambdaInfosGuard &) = delete;
-    ~LambdaInfosGuard() {
-      state.currentLambdaInfo = std::move(savedLambdaInfo);
-    }
+  /// The innermost region of this type; asserts if none was pushed.
+  template <typename Region>
+  Region &currentRegion() {
+    if (Region *region = findRegion<Region>())
+      return *region;
+    ASSERT_STREAM(false, << "no " << llvm::getTypeName<Region>()
+                         << " in scope");
+    llvm_unreachable("no region of this type in scope");
+  }
 
-  private:
-    EmitMojoState &state;
-    MojoLambdaInfos savedLambdaInfo;
-  };
-
-  /// What the ops of a `mogg.call.rowwise` body print against: names in the
-  /// Row API body the kernel prints, and its element types.
-  struct RowwiseBodyInfo {
-    Block *body = nullptr;
-    MojoValue params;
-    MojoValue rank;
-    MojoValue rowCoord;
-    MojoValue axisSize;
-    MojoValue dtype;
-    MojoValue accum;
-    /// Set by the body's `mogg.rowwise.cache`, which prints them.
-    MojoValue load;
-    MojoValue row;
-    /// The cached tile the phase printing now reads.
-    MojoValue tile;
-  };
-  RowwiseBodyInfo *rowwiseBody = nullptr;
-
-  /// Sets `rowwiseBody` while it lives.
-  class RowwiseBodyGuard {
-  public:
-    RowwiseBodyGuard(EmitMojoState &state, RowwiseBodyInfo &info)
-        : state(state), saved(state.rowwiseBody) {
-      state.rowwiseBody = &info;
-    }
-    RowwiseBodyGuard(const RowwiseBodyGuard &) = delete;
-    RowwiseBodyGuard &operator=(const RowwiseBodyGuard &) = delete;
-    ~RowwiseBodyGuard() { state.rowwiseBody = saved; }
-
-  private:
-    EmitMojoState &state;
-    RowwiseBodyInfo *saved;
-  };
+  /// The innermost region of this type, if one was pushed.
+  template <typename Region>
+  Region *findRegion() {
+    for (auto frame = regions.rbegin(); frame != regions.rend(); ++frame)
+      if ((*frame)->kind() == Region::kKind)
+        return static_cast<Region *>(frame->get());
+    return nullptr;
+  }
 
   /// Drops the bindings made while it lives, and restores the outer ones they
   /// shadowed. A value lowered inside a Mojo lambda is local to it (a constant
@@ -188,10 +161,13 @@ struct EmitMojoState {
   /// If true, generate compute lambdas when possible.
   bool enableComputeLambdas;
 
-  /// Emit `kOutputStoreFusionDefs` into `structDefsBuilder` once per module.
-  void emitOutputStoreFusionDefsOnce();
-
 private:
+  /// The declarations already written into `file`.
+  llvm::StringSet<> emittedDeclarations;
+
+  /// The regions of the constructs currently being emitted, innermost last.
+  EmitMojoRegionStack regions;
+
   llvm::ScopedHashTable<Value, MojoValue> mlirValueToMojoValue;
   // Holds the bindings made outside any `ValueScope`.
   llvm::ScopedHashTableScope<Value, MojoValue> outermostValueScope{
@@ -245,15 +221,14 @@ public:
 
   void genAllKeepAliveStatements() {
     for (const MojoValue &val : keepAliveValues)
-      builder.keepAlive(val);
+      file->keepAlive(val);
     keepAliveValues.clear();
   }
 
   /// Lower `op` to Mojo using the EmitMojoInterface.
   LogicalResult lowerOpToMojo(Operation *op);
 
-  /// Convert an mlir::Type to Mojo text. Parameterized opaque types become
-  /// LegacyOpaquePointer; see mlirOpaqueTypeToMojoType.
+  /// Convert an mlir::Type to Mojo text.
   static MojoValue mlirTypeToMojoType(Type mlirType) {
     if (isa<MGP::DeviceBufferType>(mlirType)) {
       // Every `!mgp.buffer` value lowers to the storage-carrying composite;
@@ -267,18 +242,20 @@ public:
       auto bufferRank =
           int64_t(tensorSpec.getRank() == 0 ? 1 : tensorSpec.getRank());
       SmallVector<MojoValue> params = {
-          mlirDTypeToMojoType(tensorSpec.getOptDType().value()),
-          MojoValue(bufferRank)};
-      if (deviceTensorType.getMut())
-        params.push_back(MojoValue(kParameterKind)
-                             .equal(MojoValue(kStructDeviceGraphInputKind)
-                                        .get(kInputKindMutable)));
+          mlirDTypeToMojoType(tensorSpec.getOptDType().value()), bufferRank};
+      // A shape-only value supersedes mutability/stability since the storage is
+      // never accessed.
+      if (deviceTensorType.getShapeOnly())
+        params.push_back(kParameterKind.equal(
+            kStructDeviceGraphInputKind.get(kInputKindShapeOnly)));
+      else if (deviceTensorType.getMut())
+        params.push_back(kParameterKind.equal(
+            kStructDeviceGraphInputKind.get(kInputKindMutable)));
       else if (M::isHostPlaced(deviceTensorType.getDevice()))
-        params.push_back(MojoValue(kParameterKind)
-                             .equal(MojoValue(kStructDeviceGraphInputKind)
-                                        .get(kInputKindHost)));
-      return MojoValue(kStructOwnedTensor)[params];
-    } else if (isa<MEF::ChainType>(mlirType)) {
+        params.push_back(kParameterKind.equal(
+            kStructDeviceGraphInputKind.get(kInputKindHost)));
+      return kStructOwnedTensor[params];
+    } else if (isa<MLRT::MEF::ChainType>(mlirType)) {
       return kComptimeOpaquePointer;
     } else if (isa<MGP::DeviceContextType, ContextType>(mlirType)) {
       return kStructDeviceContext;
@@ -303,7 +280,7 @@ public:
     } else if (auto tensorType = dyn_cast<MO::TensorType>(mlirType)) {
       return mlirTensorTypeToMojoType(tensorType);
     } else if (auto tensorSpecType = dyn_cast<MGP::TensorSpecType>(mlirType)) {
-      return MojoValue(kStructIndexList)[int64_t(tensorSpecType.getRank())];
+      return kStructIndexList[int64_t(tensorSpecType.getRank())];
     } else if (isa<MGP::ContextType>(mlirType)) {
       return kStructStateContext;
     } else if (isa<IndexType>(mlirType)) {
@@ -324,9 +301,10 @@ public:
         return kStructBool;
       return kStructInt;
     } else if (auto shapeResultType = dyn_cast<ShapeFuncResultType>(mlirType)) {
-      MOGG::MojoValue rankParam = MOGG::MojoValue(shapeResultType.getRank());
-      return MOGG::MojoValue(MOGG::kStructIndexList)[rankParam];
-    } else if (isa<MGP::OpaqueType, MO::OpaqueType>(mlirType)) {
+      MOGG::MojoValue rankParam = shapeResultType.getRank();
+      return MOGG::kAliasDynamicCoord[{
+          MOGG::kStructDType.get(MOGG::kEnumDTypeInt), rankParam}];
+    } else if (isa<MGP::OpaqueType>(mlirType)) {
       return kComptimeOpaquePointer;
     } else {
       ASSERT_STREAM(false, << "Unsupported mlir type " << mlirType);
@@ -334,18 +312,9 @@ public:
     }
   }
 
-  /// Convert an MO::OpaqueType to its qualified Mojo name without parameters,
-  /// e.g. !mo.opaque<"root::SIMDPair", ...> to "root.SIMDPair". Apply
-  /// getOpaqueTypeParameters() with MojoValue::operator[].
-  static MojoValue mlirOpaqueTypeToMojoType(MO::OpaqueType opaqueType);
-
-  /// E.g. !mo.opaque<"SIMDPair", {S0 = 4, S1 = 8}> returns [4, 8].
-  static SmallVector<MojoValue>
-  getOpaqueTypeParameters(MO::OpaqueType opaqueType);
-
   static MojoValue mlirDTypeToMojoType(DType dtype) {
     KGEN::KGENDType kgenDtype(dtype);
-    return MojoValue(kStructDType).get(kgenDtype.getAsString(/*libForm*/ true));
+    return kStructDType.get(kgenDtype.getAsString(/*libForm*/ true));
   }
 
   static MojoValue mlirTensorTypeToMojoType(MO::TensorType tensorType) {
@@ -362,25 +331,16 @@ public:
     bool mutableInput = ioKind && ioKind.getValue() == MO::IOKind::Input &&
                         isMutable && isMutable.getValue();
 
-    // A stable tensor is a `StableTensor`; its aliases mirror the
-    // `ManagedTensorSlice` ones, minus an output form, since the kernel
-    // verifier rejects stable outputs.
-    bool stable = tensorType.isStable();
     auto tensorTypeName = [&]() {
       if (!ioKind)
-        return stable ? kStructStableTensor : kStructManagedTensorSlice;
-      if (ioKind.getValue() == MO::IOKind::Input) {
-        if (stable)
-          return mutableInput ? kComptimeStableMutableInputTensor
-                              : kComptimeStableInputTensor;
+        return kStructManagedTensorSlice;
+      if (ioKind.getValue() == MO::IOKind::Input)
         return mutableInput ? kComptimeMutableInputTensor
                             : kComptimeInputTensor;
-      }
-      if (ioKind.getValue() == MO::IOKind::Output && !stable)
+      if (ioKind.getValue() == MO::IOKind::Output)
         return kComptimeOutputTensor;
-      ASSERT_STREAM(false, << "Unsupported ioKind " << ioKind
-                           << (stable ? " on a stable tensor" : ""));
-      return stable ? kStructStableTensor : kStructManagedTensorSlice;
+      ASSERT_STREAM(false, << "Unsupported ioKind " << ioKind);
+      return kStructManagedTensorSlice;
     }();
     return llvm::formatv("{}[dtype = {}, rank = {}, ...]", tensorTypeName,
                          dtype, rank)
@@ -394,17 +354,14 @@ public:
     SmallVector<MojoValue> dimsAsMojoValues;
     for (auto dim : dims) {
       if (dim == mlir::ShapedType::kDynamic)
-        dimsAsMojoValues.push_back(MojoValue(kStructInt)({}, {MojoValue(-1)}));
+        dimsAsMojoValues.push_back(kStructInt({-1}));
       else
         dimsAsMojoValues.push_back(getComptimeIdx(dim));
     }
     if (dimsAsMojoValues.empty())
       dimsAsMojoValues.push_back(getComptimeIdx(1));
-    return MojoValue(kStructCoord)({}, dimsAsMojoValues);
+    return kStructCoord(dimsAsMojoValues);
   }
-
-  MojoValue getShapeAsIndexListMojoValue(MOSH::ShapeAttr shapeAttr,
-                                         ValueRange dynamicDims = {});
 
   /// Emit the shape as a `Coord`, encoding static dims as compile-time `Idx[N]`
   /// components and dynamic dims as runtime `Int(<dim>)` components.
@@ -431,12 +388,10 @@ public:
   }
 
   /// A compile-time index, `Idx[value]`.
-  static MojoValue getComptimeIdx(int64_t value) {
-    return MojoValue(kAliasIdx)[MojoValue(value)];
-  }
+  static MojoValue getComptimeIdx(int64_t value) { return kAliasIdx[value]; }
 
   static MojoValue getSIMDType(DType dtype, MojoValue width) {
-    return MojoValue(kStructSIMD)[{mlirDTypeToMojoType(dtype), width}];
+    return kStructSIMD[{mlirDTypeToMojoType(dtype), width}];
   }
 
   /// Looks up a parameter name in a function adaptor's result-parameter

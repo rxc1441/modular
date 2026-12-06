@@ -32,6 +32,7 @@
 #include "Mojo/KGENDialect/KGENUtils.h"
 #include "Mojo/LITDialect/LITAttrs.h"
 #include "Mojo/LITDialect/LITOps.h"
+#include "Mojo/LITDialect/OriginTrackable.h"
 #include "Mojo/LITDialect/SpecialFunctions.h"
 #include "Mojo/POPDialect/POPOps.h"
 #include "Mojo/POPDialect/POPTypes.h"
@@ -113,11 +114,14 @@ static bool isStatementThatMightHaveDecorators(Token::Kind tokenKind) {
   case Token::kw_with:
   case Token::kw_match:
   case Token::kw___match:
+  case Token::kw_guard:
+  case Token::kw___guard:
   case Token::kw___async:
   case Token::kw_def:
   case Token::kw_fn:
   case Token::kw_struct:
   case Token::kw___enum:
+  case Token::kw___union:
   case Token::kw_class:
   case Token::kw_from:
   case Token::kw_import:
@@ -251,17 +255,31 @@ static OpBuilder getScopeEndBuilder(ASTDecl &decl) {
   return cast<OpASTDecl>(decl).getDeclEndBuilder();
 }
 
+/// A condition that is either a Boolean expression or a pattern tested against
+/// a subject expression.
+///
+/// A semicolon-separated conditional list consists of these clauses.
+struct ConditionalClause {
+  ExprNode *conditionExpr = nullptr;
+  ExprNode *patternExpr = nullptr;
+
+  bool isPatternMatch() const { return patternExpr; }
+};
+
 struct StmtParser : public ParserBase {
-  StmtParser(Lexer &lexer, ASTDecl &curDeclScope)
+  StmtParser(Lexer &lexer, ASTDecl &curDeclScope,
+             RaiseContext *raiseContext = nullptr)
       : ParserBase(curDeclScope.getShared(), lexer), parentDecl(curDeclScope),
-        curDeclScope(&curDeclScope), builder(getScopeEndBuilder(curDeclScope)) {
+        curDeclScope(&curDeclScope), builder(getScopeEndBuilder(curDeclScope)),
+        curRaiseContext(raiseContext) {
     initializeBuilderForFunctions(curDeclScope, builder);
   }
   StmtParser(Lexer &lexer, IREmitter &emitter)
       : ParserBase(emitter.shared, lexer), parentDecl(emitter.getDeclScope()),
         curDeclScope(&emitter.getDeclScope()),
         builder(emitter.builder ? emitter.builder.value()
-                                : getScopeEndBuilder(*curDeclScope)) {
+                                : getScopeEndBuilder(*curDeclScope)),
+        curRaiseContext(emitter.getRaiseContext()) {
     if (!emitter.builder)
       initializeBuilderForFunctions(emitter.getDeclScope(), builder);
   }
@@ -276,11 +294,15 @@ struct StmtParser : public ParserBase {
 
   // Expression emission.
 
-  IREmitter getEmitter() { return IREmitter(*curDeclScope, builder); }
+  RaiseContext *getRaiseContext() { return curRaiseContext; }
+
+  IREmitter getEmitter() {
+    return IREmitter(*curDeclScope, builder, getRaiseContext());
+  }
 
   /// Get an expression emitter for a parameter expression.
   IREmitter getParamEmitter(ExprContext context) {
-    return IREmitter(*curDeclScope, context);
+    return IREmitter(*curDeclScope, context, nullptr, getRaiseContext());
   }
 
   ParseResult parseSuite(ssize_t curIndent);
@@ -296,8 +318,28 @@ struct StmtParser : public ParserBase {
   ParseResult parseIfStmt(LexerCursor startCursor, size_t curIndent);
   ParseResult parseIf(Location ifLoc, LexerCursor startCursor, size_t curIndent,
                       bool isComptime);
+  ParseResult parseConditionalClause(ConditionalClause &clause,
+                                     size_t curIndent);
+  /// Parse a semicolon-separated list of conditional clauses. Their
+  /// expressions are emitted later, after earlier pattern bindings enter
+  /// scope, so later clauses can refer to those bindings.
+  ParseResult
+  parseConditionalClauseList(SmallVectorImpl<ConditionalClause> &clauses,
+                             size_t curIndent);
+  /// Emit a compile-time condition from conditional clauses after
+  /// materializing the bindings from preceding pattern clauses.
+  FailureOr<TypedAttr>
+  emitComptimeConditionalClauses(ArrayRef<ConditionalClause> clauses,
+                                 SmallVectorImpl<PatternBoundName> &bindings,
+                                 Location location, StringRef statementName);
+  ParseResult parseGuardStmt(size_t curIndent, bool isComptime = false);
   ParseResult parseWhileStmt(size_t curIndent);
   ParseResult parseMatchStmt(size_t curIndent, bool isComptime);
+
+  /// `comptime guard` parses its continuation into the successful branch. This
+  /// stack records guards opened by the current and nested suites so each suite
+  /// can terminate its own continuation when it reaches its closing dedent.
+  SmallVector<HLCF::ComptimeIfOp> openComptimeGuards;
 
   /// Emit a non-empty list of match case entries as one `hlcf.match`. Each
   /// entry's command list is tested in its own case region; the match else is
@@ -307,6 +349,32 @@ struct StmtParser : public ParserBase {
   void emitCases(ArrayRef<MatchCaseEntry> caseEntries,
                  PatternMatchBuilder &matchBuilder,
                  PatternEmitState &emissionState, bool inMatchCase);
+
+  enum class PatternBindingMode {
+    Borrow,
+    Consume,
+  };
+
+  /// Stabilize a pattern subject without discarding ownership or reference
+  /// mutability. Lazy lvalues become borrowed values so their getter runs once,
+  /// while register rvalues get owned storage for field projections.
+  CValue preparePatternSubject(CValue subject, ExprNode *subjectExpr);
+
+  /// Compute the values used to initialize a pattern's bindings. Consuming
+  /// patterns transfer children out of owned aggregate subjects; borrowing
+  /// patterns preserve the subject so a failed guard can try a later case.
+  LogicalResult preparePatternBindingValues(IREmitter &emitter,
+                                            PatternEmitState &emissionState,
+                                            ArrayRef<PatternBoundName> bindings,
+                                            PatternBindingMode mode,
+                                            SmallVectorImpl<CValue> &values);
+
+  /// Prepare and install a pattern's bindings in the current declaration
+  /// scope. Guard statements use `preparePatternBindingValues` directly
+  /// because their bindings initialize slots outside the match region.
+  LogicalResult materializePatternBindings(PatternEmitState &emissionState,
+                                           ArrayRef<PatternBoundName> bindings,
+                                           PatternBindingMode mode);
 
   /// Materialize a pattern binding, reusing an existing declaration for
   /// Or-patterns and otherwise leaving a name binding unresolved for
@@ -427,6 +495,14 @@ private:
 
   /// This is the builder that we are constructing IR into.
   OpBuilder builder;
+
+  /// The innermost source-level construct accepting raised errors, or null if
+  /// in a non-raising context.
+  RaiseContext *curRaiseContext = nullptr;
+
+  /// The error bound by the enclosing except clause, when parsing one. This is
+  /// used by "raise;" to reraise the current error.
+  VarDeclOp caughtErrorVarDecl;
 };
 } // namespace
 
@@ -449,6 +525,70 @@ bool StmtParser::isInModuleScope() const {
 void StmtParser::emitControlFlowNotInFunctionError(SMLoc loc,
                                                    StringRef stmtName) {
   emitError(loc) << "'" << stmtName << "' must be contained in a function";
+}
+
+/// Stabilize a pattern subject without discarding ownership or reference
+/// mutability. Lazy lvalues become borrowed values so their getter runs once,
+/// while register rvalues get owned storage for field projections.
+CValue StmtParser::preparePatternSubject(CValue subject,
+                                         ExprNode *subjectExpr) {
+  if (subject.getIfDLValue()) {
+    subject = getEmitter().emitBValue({subject, subjectExpr}, EC_MatchSubject);
+    if (!subject)
+      return {};
+  }
+
+  if (subject.getIfSRValue())
+    subject = getEmitter().emitMRValue({subject, subjectExpr}, EC_MatchSubject);
+  return subject;
+}
+
+/// Compute the values used to initialize a pattern's bindings. Consuming
+/// patterns transfer children out of owned aggregate subjects; borrowing
+/// patterns preserve the subject so a failed guard can try a later case.
+LogicalResult StmtParser::preparePatternBindingValues(
+    IREmitter &emitter, PatternEmitState &emissionState,
+    ArrayRef<PatternBoundName> bindings, PatternBindingMode mode,
+    SmallVectorImpl<CValue> &values) {
+  if (mode == PatternBindingMode::Consume) {
+    if (failed(
+            emissionState.getConsumedBindingValues(emitter, bindings, values)))
+      return failure();
+  } else {
+    values.clear();
+    for (const PatternBoundName &binding : bindings)
+      values.push_back(binding.value);
+  }
+
+  if (mode == PatternBindingMode::Borrow) {
+    for (auto [binding, value] : llvm::zip(bindings, values)) {
+      if (binding.bindingKind != PatternDeclKind::kVar || !value.getIfRValue())
+        continue;
+      DeclRefNode nameNode(binding.name);
+      BValue borrowed =
+          emitter.emitBValue({value, &nameNode}, EC_VarInitMatchBinding);
+      if (!borrowed)
+        return failure();
+      value = borrowed;
+    }
+  }
+  return success();
+}
+
+/// Prepare and install a pattern's bindings in the current declaration scope.
+LogicalResult
+StmtParser::materializePatternBindings(PatternEmitState &emissionState,
+                                       ArrayRef<PatternBoundName> bindings,
+                                       PatternBindingMode mode) {
+  IREmitter emitter = getEmitter();
+  SmallVector<CValue, 4> values;
+  if (failed(preparePatternBindingValues(emitter, emissionState, bindings, mode,
+                                         values)))
+    return failure();
+  for (auto [binding, value] : llvm::zip(bindings, values))
+    if (failed(emitPatternBinding(emitter, binding, value)))
+      return failure();
+  return success();
 }
 
 LogicalResult StmtParser::emitPatternBinding(IREmitter &emitter,
@@ -480,6 +620,16 @@ LogicalResult StmtParser::emitPatternBinding(IREmitter &emitter,
 /// statement ::=  stmt_list NEWLINE | compound_stmt
 /// stmt_list ::=  simple_stmt (";" simple_stmt)* [";"]
 ParseResult StmtParser::parseSuite(ssize_t curIndent) {
+  size_t openGuardDepth = openComptimeGuards.size();
+  auto closeComptimeGuards = llvm::scope_exit([&] {
+    while (openComptimeGuards.size() > openGuardDepth) {
+      HLCF::ComptimeIfOp guard = openComptimeGuards.pop_back_val();
+      if (!builder.getInsertionBlock()->mightHaveTerminator())
+        HLCF::ComptimeYieldOp::create(builder, guard.getLoc());
+      builder.setInsertionPointAfter(guard);
+    }
+  });
+
   // Ignore empty body at end of file: a `pass` is not required.
   if (getToken().is(Token::eof))
     return success();
@@ -914,6 +1064,13 @@ ParseResult StmtParser::parseStmt(bool onlySimpleStmt, bool &parsedCompound,
     if (rejectInNonFunctionScope())
       return success();
     return parseMatchStmt(stmtIndent, /*isComptime=*/false);
+  case Token::kw_guard:
+  case Token::kw___guard:
+    rejectDecorator();  // Decorators not allowed.
+    rejectSimpleStmt(); // Not a simple_stmt.
+    if (rejectInNonFunctionScope())
+      return success();
+    return parseGuardStmt(stmtIndent);
   case Token::kw_try:
     rejectDecorator(); // Decorators not allowed.
     rejectSimpleStmt();
@@ -933,6 +1090,7 @@ ParseResult StmtParser::parseStmt(bool onlySimpleStmt, bool &parsedCompound,
     return parseDefFnStmt(startCursor, stmtIndent);
   case Token::kw_struct:
   case Token::kw___enum:
+  case Token::kw___union:
     rejectSimpleStmt(); // Not a simple_stmt.
     return parseStructStmt(startCursor, stmtIndent);
   case Token::kw_trait:
@@ -959,7 +1117,7 @@ ParseResult StmtParser::parseStmt(bool onlySimpleStmt, bool &parsedCompound,
     return parseImportStmt();
   case Token::kw_case:
     if (auto *structDecl = dyn_cast<StructASTDecl>(&getParentDecl());
-        !structDecl || !structDecl->getOp().isEnum())
+        !structDecl || !structDecl->getOp().isEnumOrUnion())
       break;
     rejectDecorator(); // Decorators not allowed.
     return parseEnumCaseStmt(stmtIndent);
@@ -1129,6 +1287,12 @@ ParseResult StmtParser::parseComptimeCompoundStmt(LexerCursor startCursor,
     if (rejectInNonFunctionScope("match"))
       return success();
     return parseMatchStmt(curIndent, /*isComptime=*/true);
+  case Token::kw_guard:
+  case Token::kw___guard:
+    rejectDecorator();
+    if (rejectInNonFunctionScope("guard"))
+      return success();
+    return parseGuardStmt(curIndent, /*isComptime=*/true);
   default:
     break;
   }
@@ -1368,7 +1532,10 @@ ParseResult StmtParser::parseReturnStmt(size_t returnIndent) {
     // space.
     // TODO: Move this to general implicit conversion diagnostics.
     if (!userResultType.isEqualCanon(argType)) {
-      if (!emitter.canZeroCostConvert(argType, userResultType).isTrue()) {
+      if (!emitter
+               .canZeroCostConvert(argType, userResultType,
+                                   emitter.shared.noAssumptions)
+               .isTrue()) {
         auto expectedRefType = sugarCast<RefType>(userResultType);
         auto diag = emitter.emitError(operandExpr->getLoc())
                     << "cannot return reference with incompatible ";
@@ -1449,38 +1616,6 @@ ParseResult StmtParser::parseReturnStmt(size_t returnIndent) {
   return success();
 }
 
-/// Given an insertion point in a block, scan up the parent hierarchy to see if
-/// this block is nested under a try.  If so, return that operation and whether
-/// this block is nested within the 'except' part of the operation.  If
-/// we are currently in the 'else' part of a try, we keep scanning since the try
-/// isn't relevant.
-static std::pair<TryOp, bool> findParentTry(Block *currentBlock) {
-  while (Operation *parentOp = currentBlock->getParentOp()) {
-    // If we hit the top of the function we aren't nested.
-    if (isa<FnOp>(parentOp))
-      break;
-
-    // If this is a try, determine which region we're in.
-
-    TryOp tryOp = dyn_cast<TryOp>(parentOp);
-    if (tryOp) {
-      if (&tryOp.getTryRegion().front() == currentBlock)
-        return {tryOp, false};
-      if (&tryOp.getExceptRegion().front() == currentBlock)
-        return {tryOp, true};
-
-      // Must be in the else, which doesn't stop propagation.
-      assert(&tryOp.getElseRegion().front() == currentBlock);
-    }
-
-    // If this is not a try op, keep scanning.
-    currentBlock = parentOp->getBlock();
-  }
-
-  // Didn't find a try.
-  return {TryOp(), false};
-}
-
 /// Inject a call to a special method that the debugger stops at when
 /// supporting exception/error breakpoints.
 static LogicalResult injectDebuggerRaiseHookCall(SharedState &shared,
@@ -1525,10 +1660,12 @@ ParseResult StmtParser::parseRaiseStmt(size_t raiseIndent) {
   // TODO: Support "from" exception chaining.
 
   // Ok, we are syntactically sound.  Check to see if we're in a try block, and
-  // (if so) whether we are in.  Python's notion of a current exception is fully
-  // dynamic, which we don't support yet.  For now, we only support 'raise' with
-  // no expression in the 'except' block of a 'try'.
+  // (if so) whether we are in the 'except' portion to allow "raise;" to
+  // re-raise the current exception.  Python's notion of a current exception is
+  // fully dynamic, but Mojo only supports 'raise' with no expression in
+  // the 'except' block of a 'try'.
   //
+  //    # This is valid Python but not Mojo.
   //    def foo(): raise   # Rethrow any currently-being-handled exception
   //    try:
   //      print(1/0)
@@ -1539,13 +1676,16 @@ ParseResult StmtParser::parseRaiseStmt(size_t raiseIndent) {
 
   // Find the nearest error slot if the parser is in a context that can raise.
   auto emitter = getEmitter();
-  MLValue errSlot = emitter.findNearestErrorSlot();
-  if (!errSlot) {
+  auto *raiseContext = emitter.getRaiseContext();
+  if (!raiseContext) {
     emitError(loc.Start, "'raise' requires a surrounding 'try' block or the "
                          "enclosing function to declare 'raises'")
         << loc;
     return success();
   }
+
+  MLValue errSlot = raiseContext->getOrCreateErrorSlot(
+      emitter, UnresolvedType::get(getContext()), translateLocation(loc.Start));
 
   ExprDest dest(errSlot, EC_RaiseValue);
   // If the contextual caught type is unresolved, then we're the first raise
@@ -1556,17 +1696,15 @@ ParseResult StmtParser::parseRaiseStmt(size_t raiseIndent) {
     dest = ExprDest(errorVar, EC_RaiseValue);
   }
 
+  SyntheticNode synthNode(loc.Start);
+  const ExprNode *sourceExpr = errorExpr ? errorExpr : &synthNode;
   if (errorExpr) {
     // If we had an error, emit it.
     emitter.emitExpr(errorExpr, dest);
   } else {
-    // Figure it if we're in a try, and if so, which subregion.
-    auto [tryOp, inExceptRegion] = findParentTry(builder.getInsertionBlock());
-
-    // Otherwise, we must be in the 'except' part of the try block and are
-    // rethrowing the current error.  This isn't correct Python semantics, see
-    // the caveat above.
-    if (!inExceptRegion) {
+    // A bare raise uses the error caught by the enclosing except clause. This
+    // isn't correct Python semantics; see the caveat above.
+    if (!caughtErrorVarDecl) {
       emitError(loc.Start, "'raise' must live within an 'except' block or a "
                            "function marked 'raises'")
           << loc;
@@ -1575,23 +1713,23 @@ ParseResult StmtParser::parseRaiseStmt(size_t raiseIndent) {
     }
 
     // Re-raise the contextual exception.
-    SyntheticNode synthNode(loc.Start);
-    emitter.emitResult(MRValue(tryOp.getErr()), &synthNode, dest);
+    emitter.emitResult(MRValue(caughtErrorVarDecl), &synthNode, dest);
   }
+
+  errSlot = raiseContext->coalesceErrorSlot(emitter, errSlot, sourceExpr);
 
   // If we are in a debug build, we inject a call to a stop hook for the
   // debugger right before a RaiseOp.
   if (shared.options.debugLevel !=
       CompilationOptions::DebugInfoLevel::kNoDebug) {
     if (failed(injectDebuggerRaiseHookCall(shared, emitter, getParentDecl(),
-                                           loc.Start, errorExpr)))
+                                           loc.Start, sourceExpr)))
       return failure();
   }
 
-  if (inferringErrorType)
-    emitter.checkInferredErrorType(errSlot.getRValueType(), loc.Start);
-
-  LIT::RaiseOp::create(builder, translateLocation(loc.Start));
+  auto raiseOp = LIT::RaiseOp::create(builder, translateLocation(loc.Start));
+  raiseContext->recordRaiseSite(errSlot, raiseOp, /*sourceOperation=*/nullptr,
+                                loc.Start);
   return success();
 }
 
@@ -1671,6 +1809,441 @@ ParseResult StmtParser::parseBreakOrContinueStmt(Token::Kind kind,
 // Compound statements.
 //===----------------------------------------------------------------------===//
 
+/// conditional_clause ::= "case" pattern "=" assignment_expression |
+///                        assignment_expression
+ParseResult StmtParser::parseConditionalClause(ConditionalClause &clause,
+                                               size_t curIndent) {
+  if (consumeIf(Token::kw_case)) {
+    if (parseExpressionList(clause.patternExpr, curIndent,
+                            /*terminators=*/{Token::equal},
+                            Precedence::kAsPat) ||
+        parseToken(Token::equal, "expected '=' after conditional pattern") ||
+        parseExpression(clause.conditionExpr, curIndent,
+                        Precedence::kAssignExpr))
+      return failure();
+    return success();
+  }
+
+  return parseExpression(clause.conditionExpr, curIndent,
+                         Precedence::kAssignExpr);
+}
+
+/// conditional_clause_list ::= conditional_clause
+///                             (";" conditional_clause)*
+///
+/// Parsing only constructs expression trees. Emission is deferred because a
+/// later clause can refer to bindings introduced by an earlier pattern clause.
+ParseResult StmtParser::parseConditionalClauseList(
+    SmallVectorImpl<ConditionalClause> &clauses, size_t curIndent) {
+  SMLoc semicolonLoc;
+  do {
+    ConditionalClause clause;
+    if (failed(parseConditionalClause(clause, curIndent)))
+      return failure();
+    clauses.push_back(clause);
+  } while (consumeIf(Token::semi, &semicolonLoc));
+  if (semicolonLoc.isValid()) {
+    emitWarning(semicolonLoc)
+        << "semicolon-separated clauses in 'if' and 'guard' statements are "
+           "deprecated";
+  }
+  return success();
+}
+
+/// Emit a compile-time condition from conditional clauses. Each clause is
+/// emitted after bindings from preceding pattern clauses enter scope, then the
+/// results are combined with compile-time logical-and.
+FailureOr<TypedAttr> StmtParser::emitComptimeConditionalClauses(
+    ArrayRef<ConditionalClause> clauses,
+    SmallVectorImpl<PatternBoundName> &bindings, Location location,
+    StringRef statementName) {
+  DebugInfo::DIBuilder::ScopeGuard scopeGuard;
+  llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
+  pushChildScope(scopeGuard, keepDecl);
+
+  TypedAttr combined =
+      SIMDAttr::getScalarBool(builder.getContext(), /*value=*/true);
+  IREmitter bindingEmitter = getParamEmitter(EC_ComptimeIfCondition);
+  for (const ConditionalClause &clause : clauses) {
+    FailureOr<TypedAttr> condition = [&]() -> FailureOr<TypedAttr> {
+      if (!clause.isPatternMatch()) {
+        RValue conditionValue = bindingEmitter.emitExprScalarBool(
+            clause.conditionExpr, EC_ComptimeIfCondition);
+        if (!conditionValue)
+          return failure();
+        if (PValue pvalue = conditionValue.getIfPValue())
+          return pvalue.get();
+
+        emitError(clause.conditionExpr->getLoc())
+            << "'" << statementName
+            << "' condition must be evaluable at compile-time"
+            << clause.conditionExpr->getRange();
+        return failure();
+      }
+
+      PValue subject =
+          bindingEmitter.emitExprPValue(clause.conditionExpr, EC_MatchSubject);
+      if (!subject)
+        return failure();
+      PatternMatchBuilder matchBuilder(*curDeclScope, EC_Type);
+      const PatternPath *rootPath =
+          matchBuilder.getRootPath(subject.getRValueType());
+      if (failed(checkEnumCaseNamesReadable(matchBuilder, rootPath,
+                                            clause.conditionExpr->getLoc())))
+        return failure();
+      SmallVector<const PatternCommand *, 8> commands;
+      if (failed(clause.patternExpr->buildCheckList(matchBuilder, subject,
+                                                    rootPath, commands)))
+        return failure();
+      PatternEmitState emissionState{
+          *curDeclScope, getRaiseContext(),
+          subject,       rootPath,
+          location,      DenseMap<const PatternPath *, CValue>()};
+      size_t bindingStart = bindings.size();
+      FailureOr<TypedAttr> result =
+          emissionState.emitComptimeCondition(commands, bindings);
+      if (failed(result))
+        return failure();
+      for (const PatternBoundName &binding :
+           llvm::drop_begin(bindings, bindingStart)) {
+        PValue value = binding.value.getIfPValue();
+        if (!value) {
+          emitError(binding.expr ? binding.expr->getLoc()
+                                 : clause.conditionExpr->getLoc())
+              << "binding '" << binding.name << "' in '" << statementName
+              << "' must be a compile-time value";
+          return failure();
+        }
+        DeclRefNode nameNode(binding.name);
+        if (failed(bindingEmitter.emitDestructuringPValue(value, &nameNode)))
+          return failure();
+      }
+      return *result;
+    }();
+    if (failed(condition))
+      return failure();
+    combined = ParamOperatorAttr::getLogicalAnd(combined, *condition);
+  }
+  return combined;
+}
+
+/// guard_stmt ::= "guard" conditional_clause (";" conditional_clause)*
+///                "else" ":" suite
+///
+/// Pattern declarations are emitted before the match so successful bindings
+/// remain visible in the continuation. The failure path ends in a fallthrough
+/// assertion because a guard's `else` suite must exit its enclosing scope.
+ParseResult StmtParser::parseGuardStmt(size_t curIndent, bool isComptime) {
+  Token guardToken = consumeToken();
+  assert((guardToken.is(Token::kw_guard) || guardToken.is(Token::kw___guard)) &&
+         "expected guard keyword");
+  SMLoc guardLoc = guardToken.getLoc();
+  if (guardToken.is(Token::kw___guard)) {
+    shared.emitWarning(guardLoc, "'__guard' is deprecated; use 'guard'")
+        << FixIt::replaceToken(guardLoc, "guard");
+  }
+
+  SmallVector<ConditionalClause, 2> clauses;
+  if (failed(parseConditionalClauseList(clauses, curIndent)))
+    return failure();
+  if (parseToken(Token::kw_else, "expected 'else' after guard condition") ||
+      parseToken(Token::colon, "expected ':' after guard else"))
+    return failure();
+
+  LexerCursor elseCursor = getLexer().getCursor();
+  skipUntilIndentation(curIndent);
+  LexerCursor afterCursor = getLexer().getCursor();
+
+  if (isComptime) {
+    Location guardLocation = translateLocation(guardLoc);
+    SmallVector<PatternBoundName, 4> bindings;
+    FailureOr<TypedAttr> condition = emitComptimeConditionalClauses(
+        clauses, bindings, guardLocation, "comptime guard");
+    if (failed(condition))
+      return failure();
+
+    auto comptimeIfOp = HLCF::ComptimeIfOp::create(builder, guardLocation,
+                                                   TypeRange{}, *condition);
+    Block *thenBlock = builder.createBlock(&comptimeIfOp.getThenRegion());
+    Block *elseBlock = builder.createBlock(&comptimeIfOp.getElseRegion());
+    builder.setInsertionPointToStart(elseBlock);
+    elseCursor.restore(getLexer());
+    {
+      DebugInfo::DIBuilder::ScopeGuard scopeGuard;
+      llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
+      pushChildScope(scopeGuard, keepDecl);
+      ConstraintAttr elseAssumption = LIT::buildBranchAssumption(
+          *condition, /*invertCondition=*/true, guardLocation);
+      curDeclScope->insertKnownAssumptions(elseAssumption);
+      shadowRefinedTypeParams(elseAssumption, *curDeclScope);
+      if (failed(parseSuite(curIndent)))
+        return failure();
+    }
+    if (!builder.getInsertionBlock()->mightHaveTerminator()) {
+      auto unreachable = HLCF::UnreachableOp::create(builder, guardLocation);
+      unreachable.setFallthroughErrorAttr(
+          builder.getStringAttr("guard 'else' block must not fall through"));
+    }
+
+    builder.setInsertionPointToStart(thenBlock);
+    curDeclScope = &getDeclResolver().addFullyResolvedDecl(
+        nullptr, StringAttr(), guardLoc, curDeclScope);
+    IREmitter bindingEmitter = getParamEmitter(EC_MatchSubject);
+    for (const PatternBoundName &binding : bindings) {
+      PValue value = binding.value.getIfPValue();
+      if (!value) {
+        emitError(binding.expr ? binding.expr->getLoc() : guardLoc)
+            << "binding '" << binding.name
+            << "' in 'comptime guard' must be a compile-time value";
+        return failure();
+      }
+      DeclRefNode nameNode(binding.name);
+      if (failed(bindingEmitter.emitDestructuringPValue(value, &nameNode)))
+        return failure();
+    }
+    ConstraintAttr thenAssumption = LIT::buildBranchAssumption(
+        *condition, /*invertCondition=*/false, guardLocation);
+    curDeclScope->insertKnownAssumptions(thenAssumption);
+    shadowRefinedTypeParams(thenAssumption, *curDeclScope);
+    openComptimeGuards.push_back(comptimeIfOp);
+    afterCursor.restore(getLexer());
+    return success();
+  }
+
+  SmallVector<PatternBoundName, 4> continuationBindings;
+  Location guardLocation = translateLocation(guardLoc);
+  // Route every failed clause to one shared else region. Duplicating the suite
+  // into each failure path would make one copy appear dead when, for example,
+  // a Boolean clause precedes an irrefutable pattern.
+  auto guardMatch = HLCF::MatchOp::create(builder, guardLocation, TypeRange(),
+                                          /*caseRegionsCount=*/1);
+  Operation *bindingInsertionAnchor = guardMatch;
+  Block &guardCaseBlock = guardMatch.getCaseRegions().front().emplaceBlock();
+  Block &guardElseBlock = guardMatch.getElseRegion().emplaceBlock();
+  builder.setInsertionPointToStart(&guardCaseBlock);
+
+  auto installBindings = [&](ArrayRef<PatternBoundName> bindings) {
+    for (const PatternBoundName &binding : bindings) {
+      CValue resultBinding;
+      if (MLValue value = binding.value.getIfMLValue()) {
+        resultBinding = value;
+      } else {
+        Value reference = RefLoadOp::create(builder, guardLocation,
+                                            binding.value.getIfRLValue());
+        resultBinding = CValue::getMValueForRef(reference);
+      }
+      StringAttr name = StringAttr::get(builder.getContext(), binding.name);
+      SMLoc bindingLoc = binding.expr ? binding.expr->getLoc() : guardLoc;
+      ASTDecl &declaration = shared.getDeclResolver().addFullyResolvedDecl(
+          resultBinding, name, bindingLoc, curDeclScope);
+      shared.notifyListenerOnVariableDecl(declaration, bindingLoc);
+    }
+  };
+
+  auto emitClauseChain = [&](auto &self, size_t clauseIndex) -> ParseResult {
+    if (clauseIndex == clauses.size())
+      return success();
+
+    const ConditionalClause &currentClause = clauses[clauseIndex];
+    if (!currentClause.isPatternMatch()) {
+      RValue condition = getEmitter().emitExprScalarBool(
+          currentClause.conditionExpr, EC_BoolCondition);
+      if (!condition)
+        return failure();
+      SRValue conditionValue = getEmitter().emitSRValue(
+          {condition, currentClause.conditionExpr}, EC_BoolCondition);
+      if (!conditionValue)
+        return failure();
+
+      auto ifOp = HLCF::IfOp::create(builder, guardLocation, TypeRange{},
+                                     Value(conditionValue));
+      if (!bindingInsertionAnchor)
+        bindingInsertionAnchor = ifOp;
+      Block &thenBlock = ifOp.getThenRegion().emplaceBlock();
+      Block &elseBlock = ifOp.getElseRegion().emplaceBlock();
+      builder.setInsertionPointToStart(&thenBlock);
+      if (failed(self(self, clauseIndex + 1)))
+        return failure();
+      HLCF::YieldOp::create(builder, guardLocation);
+      builder.setInsertionPointToStart(&elseBlock);
+      HLCF::MatchNextOp::create(builder, guardLocation);
+      builder.setInsertionPointAfter(ifOp);
+      return success();
+    }
+
+    CValue subject = getEmitter().emitExprCValue(currentClause.conditionExpr,
+                                                 EC_MatchSubject);
+    if (!subject)
+      return failure();
+    subject = preparePatternSubject(subject, currentClause.conditionExpr);
+    if (!subject)
+      return failure();
+    // Keep existing memory value categories intact: `ref` bindings need the
+    // mutability of an MLValue, while `var` bindings may consume an MRValue.
+    // Register subjects need stable storage when a binding can escape from the
+    // clause into the guard continuation.
+    if (bindingInsertionAnchor && !subject.isMValue()) {
+      IREmitter subjectEmitter = getEmitter();
+      MRValue subjectMRValue = subjectEmitter.emitMRValue(
+          {subject, currentClause.conditionExpr}, EC_MatchSubject);
+      if (!subjectMRValue)
+        return failure();
+      subject = subjectMRValue;
+      if (subjectEmitter.builder)
+        builder = *subjectEmitter.builder;
+    }
+
+    PatternMatchBuilder matchBuilder(*curDeclScope, EC_Type);
+    const PatternPath *rootPath =
+        matchBuilder.getRootPath(subject.getRValueType());
+    if (failed(checkEnumCaseNamesReadable(
+            matchBuilder, rootPath, currentClause.conditionExpr->getLoc())))
+      return failure();
+    SmallVector<const PatternCommand *, 8> commands;
+    if (failed(currentClause.patternExpr->buildCheckList(matchBuilder, subject,
+                                                         rootPath, commands)))
+      return failure();
+
+    PatternEmitState emissionState{
+        *curDeclScope, getRaiseContext(),
+        subject,       rootPath,
+        guardLocation, DenseMap<const PatternPath *, CValue>()};
+    auto matchOp = HLCF::MatchOp::create(builder, guardLocation, TypeRange(),
+                                         /*caseRegionsCount=*/1);
+    if (!bindingInsertionAnchor)
+      bindingInsertionAnchor = matchOp;
+
+    // A later clause is emitted in the preceding clause's match region, but
+    // its temporary subject can back a binding that survives the whole guard.
+    // Hoist its storage with the binding declarations so lifetime cleanup and
+    // the continuation both remain in a region it dominates.
+    if (Value subjectReference = subject.getMValueReference())
+      if (Value underlying =
+              OriginTrackable::findUnderlyingValueFromField(subjectReference))
+        if (auto varDecl = underlying.getDefiningOp<VarDeclOp>();
+            varDecl && varDecl.isSynthetic() &&
+            varDecl->getBlock() != bindingInsertionAnchor->getBlock())
+          varDecl->moveBefore(bindingInsertionAnchor);
+
+    Block &caseBlock = matchOp.getCaseRegions().front().emplaceBlock();
+    Block &elseBlock = matchOp.getElseRegion().emplaceBlock();
+
+    builder.setInsertionPointToStart(&caseBlock);
+    SmallVector<PatternBoundName> bindings;
+    if (failed(emissionState.emitCommands(builder, commands, bindings)))
+      return failure();
+
+    IREmitter caseEmitter = getEmitter();
+    SmallVector<CValue, 4> bindingValues;
+    if (failed(preparePatternBindingValues(caseEmitter, emissionState, bindings,
+                                           PatternBindingMode::Consume,
+                                           bindingValues)))
+      return failure();
+    if (caseEmitter.builder)
+      builder = *caseEmitter.builder;
+
+    IREmitter declarationEmitter = getEmitter();
+    declarationEmitter.builder->setInsertionPoint(bindingInsertionAnchor);
+    SmallVector<PatternBoundName, 4> declaredBindings;
+    for (const PatternBoundName &binding : bindings) {
+      ASTType declarationType = binding.value.getRValueType();
+      declarationType = ASTType(
+          maybeRefineTypeWithAssumptions(declarationType, *curDeclScope));
+      bool isRefOrBind = binding.bindingKind == PatternDeclKind::kRef ||
+                         binding.bindingKind == PatternDeclKind::kBind;
+      VarDeclKind declarationKind;
+      switch (binding.bindingKind) {
+      case PatternDeclKind::kRef:
+        declarationKind = VarDeclKind::Ref;
+        break;
+      case PatternDeclKind::kVar:
+        declarationKind = VarDeclKind::Var;
+        break;
+      case PatternDeclKind::kBind:
+        declarationKind = VarDeclKind::Bind;
+        break;
+      case PatternDeclKind::kNone:
+        llvm_unreachable("pattern binding must have a declaration kind");
+      }
+      if (isRefOrBind) {
+        declarationType =
+            binding.value.isMValue()
+                ? binding.value.getMValueType().getWithElement(declarationType)
+                : RefType::getAnyOrigin(declarationType,
+                                        /*isMut=*/true);
+      }
+      VarDeclOp declaration = declarationEmitter.emitVarDecl(
+          binding.name, declarationType, guardLocation, declarationKind);
+      if (!declaration)
+        return failure();
+      CValue slot = isRefOrBind ? CValue(RLValue(declaration))
+                                : CValue(MLValue(declaration));
+      declaredBindings.push_back({binding.name, slot, binding.bindingKind,
+                                  binding.path, binding.expr, declaration});
+    }
+    continuationBindings.append(declaredBindings);
+
+    builder.setInsertionPointToEnd(&caseBlock);
+    IREmitter bindingInitEmitter = getEmitter();
+    for (auto [bindingIndex, binding] : llvm::enumerate(bindings)) {
+      SMLoc bindingLoc = binding.expr ? binding.expr->getLoc() : guardLoc;
+      SyntheticNode bindingExpr(bindingLoc);
+      CValue bindingValue = bindingValues[bindingIndex];
+      const PatternBoundName &declaredBinding = declaredBindings[bindingIndex];
+      LValue destination = declaredBinding.value.getIfMLValue()
+                               ? LValue(declaredBinding.value.getIfMLValue())
+                               : LValue(declaredBinding.value.getIfRLValue());
+      ExprDest destinationExpr(destination, EC_VarInitMatchBinding);
+      if (bindingValue.isMValue() &&
+          sugarIsa<RefType>(declaredBinding.value.getRValueType())) {
+        Value reference = bindingInitEmitter.emitRebindOpIfNeeded(
+            bindingValue.getMValueReference(),
+            declaredBinding.value.getRValueType(), bindingLoc);
+        bindingValue = CValue::getMValueForRef(reference);
+      }
+      if (!bindingInitEmitter.emitCResult(bindingValue, &bindingExpr,
+                                          destinationExpr))
+        return failure();
+    }
+    if (bindingInitEmitter.builder)
+      builder = *bindingInitEmitter.builder;
+
+    {
+      DebugInfo::DIBuilder::ScopeGuard scopeGuard;
+      llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
+      pushChildScope(scopeGuard, keepDecl);
+      installBindings(declaredBindings);
+      if (failed(self(self, clauseIndex + 1)))
+        return failure();
+    }
+    HLCF::MatchCompleteOp::create(builder, guardLocation);
+
+    builder.setInsertionPointToStart(&elseBlock);
+    HLCF::MatchNextOp::create(builder, guardLocation);
+    builder.setInsertionPointAfter(matchOp);
+    return success();
+  };
+
+  if (failed(emitClauseChain(emitClauseChain, 0)))
+    return failure();
+  HLCF::MatchCompleteOp::create(builder, guardLocation);
+
+  builder.setInsertionPointToStart(&guardElseBlock);
+  elseCursor.restore(getLexer());
+  if (failed(parseLocalScopeSuite(curIndent)))
+    return failure();
+  if (!builder.getInsertionBlock()->mightHaveTerminator()) {
+    auto unreachable = HLCF::UnreachableOp::create(builder, guardLocation);
+    unreachable.setFallthroughErrorAttr(
+        builder.getStringAttr("guard 'else' block must not fall through"));
+  }
+
+  builder.setInsertionPointAfter(guardMatch);
+  installBindings(continuationBindings);
+  afterCursor.restore(getLexer());
+  return success();
+}
+
 /// while_stmt ::=  "while" ("case" pattern "=" assignment_expression |
 ///                           assignment_expression) ":" suite
 ///                 ["else" ":" suite]
@@ -1709,24 +2282,25 @@ ParseResult StmtParser::parseWhileStmt(size_t curIndent) {
     CValue subject = getEmitter().emitExprCValue(condExp, EC_MatchSubject);
     if (!subject)
       return success();
-    if (subject.getIfRValue() || subject.getIfDLValue()) {
-      BValue subjectBValue =
-          getEmitter().emitBValue({subject, condExp}, EC_MatchSubject);
-      if (!subjectBValue)
-        return success();
-      subject = subjectBValue;
-    }
+    subject = preparePatternSubject(subject, condExp);
+    if (!subject)
+      return success();
 
     PatternMatchBuilder matchBuilder(*curDeclScope, EC_Type);
     const PatternPath *rootPath =
         matchBuilder.getRootPath(subject.getRValueType());
+    if (failed(checkEnumCaseNamesReadable(matchBuilder, rootPath,
+                                          condExp->getLoc())))
+      return failure();
     SmallVector<const PatternCommand *, 8> commands;
     if (failed(patternExpr->buildCheckList(matchBuilder, subject, rootPath,
                                            commands)))
       return failure();
 
-    PatternEmitState emissionState{*curDeclScope, subject, rootPath, whileLoc,
-                                   DenseMap<const PatternPath *, CValue>()};
+    PatternEmitState emissionState{
+        *curDeclScope, getRaiseContext(),
+        subject,       rootPath,
+        whileLoc,      DenseMap<const PatternPath *, CValue>()};
     auto matchOp = HLCF::MatchOp::create(builder, whileLoc, TypeRange(),
                                          /*caseRegionsCount=*/1);
     Block &caseBlock = matchOp.getCaseRegions().front().emplaceBlock();
@@ -1742,11 +2316,9 @@ ParseResult StmtParser::parseWhileStmt(size_t curIndent) {
       llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
       pushChildScope(scopeGuard, keepDecl);
 
-      IREmitter emitter = getEmitter();
-      for (const PatternBoundName &binding : bindings) {
-        if (failed(emitPatternBinding(emitter, binding, binding.value)))
-          return success();
-      }
+      if (failed(materializePatternBindings(emissionState, bindings,
+                                            PatternBindingMode::Consume)))
+        return success();
 
       if (failed(parseSuite(curIndent)))
         return failure();
@@ -1879,27 +2451,18 @@ ParseResult StmtParser::parseMatchStmt(size_t curIndent, bool isComptime) {
     return success();
   }
 
-  // Resolve lazy subjects once before branching into cases. We don't want to
-  // call the getter multiple times for each subpattern.
-  if (subject.getIfDLValue()) {
-    subject = getEmitter().emitBValue({subject, subjectExpr}, EC_MatchSubject);
-    if (!subject)
-      return failure();
-  }
-
-  // If the subject is an SRValue, dump it into an MRValue so projections for
-  // borrowed references don't move it away from the original value.
-  if (subject.getIfSRValue()) {
-    subject = getEmitter().emitMRValue({subject, subjectExpr}, EC_MatchSubject);
-    if (!subject)
-      return failure();
-  }
+  subject = preparePatternSubject(subject, subjectExpr);
+  if (!subject)
+    return failure();
 
   // Shared path uniquing across all cases. Command lists are built while
   // parsing each case so a later step can optimize/emit them as a group.
   PatternMatchBuilder checkListBuilder(*curDeclScope, EC_Type);
   const PatternPath *rootPath =
       checkListBuilder.getRootPath(subject.getRValueType());
+  if (failed(checkEnumCaseNamesReadable(checkListBuilder, rootPath,
+                                        subjectExpr->getLoc())))
+    return failure();
 
   // Parse one or more case blocks. Cases may share the match indent (Mojo
   // style) or be indented beneath it (Python style).  We parse each of the
@@ -1995,9 +2558,10 @@ ParseResult StmtParser::parseMatchStmt(size_t curIndent, bool isComptime) {
   // Given we have the pile of patterns collected together as command lists, we
   // can add emission optimizations to improve the order various sub-patterns
   // are emitted.  For now, we simply emit each linearly.
-  PatternEmitState emissionState{*curDeclScope, subject, rootPath,
-                                 matchLocation,
-                                 DenseMap<const PatternPath *, CValue>()};
+  PatternEmitState emissionState{
+      *curDeclScope, getRaiseContext(),
+      subject,       rootPath,
+      matchLocation, DenseMap<const PatternPath *, CValue>()};
   if (isComptime)
     emitComptimeCases(caseEntries, emissionState, curIndent);
   else
@@ -2400,7 +2964,7 @@ void StmtParser::emitCaseCluster(ArrayRef<MatchCaseEntry> caseEntries,
   // This is either an enum tag test or a literal equality test.  Either way,
   // materialize the subject expression, and if this is an enum test,
   // materialize the tag value.
-  IREmitter testEmitter(*curDeclScope, builder);
+  IREmitter testEmitter(*curDeclScope, builder, getRaiseContext());
   const PatternCommand *command = testedEntries.front().commandList.front();
   auto value = emissionState.emitTestableValue(testEmitter, command);
   if (!value)
@@ -2411,15 +2975,15 @@ void StmtParser::emitCaseCluster(ArrayRef<MatchCaseEntry> caseEntries,
   // We have some collection of cases that share a leading test.  We may have
   // multiple entries for the same cluster, and they may not be next to each
   // other, for example:
-  //   case .None, 4: body1
-  //   case .Some(x), 9: body2
-  //   case .None, 5: body3
+  //   case .none, 4: body1
+  //   case .some(x), 9: body2
+  //   case .none, 5: body3
   //
   // If we have exclusive entries, it is safe to reorder to test the tag once:
-  //   case .None, _:
+  //   case .none, _:
   //     case _, 4: body1
   //     case _, 5: body3
-  //   case .Some(x), 9: body2
+  //   case .some(x), 9: body2
   SmallVector<std::pair<SpellingOrEnumCase, MatchCaseEntry>, 8> orderedCases;
   orderedCases.reserve(testedEntries.size());
   for (const MatchCaseEntry &entry : testedEntries)
@@ -2438,7 +3002,7 @@ void StmtParser::emitCaseCluster(ArrayRef<MatchCaseEntry> caseEntries,
   // `__eq__` of the shared subject or discriminant against this case's expected
   // value, as an i1 for `hlcf.if`.
   auto emitEqCond = [&](const PatternCommand *command) -> SRValue {
-    IREmitter emitter(*curDeclScope, builder);
+    IREmitter emitter(*curDeclScope, builder, getRaiseContext());
     RValue matchesR = emissionState.emitTestForValue(emitter, command, value);
     SRValue matches = emitter.emitSRValue({AnyValue(matchesR), command->expr},
                                           EC_BoolCondition);
@@ -2646,51 +3210,10 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
 
     // Prior cases cover every subject value: drop the IR we just built (kept
     // only long enough to diagnose the body) and terminate with unreachable.
-    if (caseEntry.isUnreachable) {
-      auto caseLoc = translateLocation(caseEntry.patternExpr->getLoc());
-      Block &block = caseRegion->front();
-      block.clear();
-      builder.setInsertionPointToStart(&block);
-      HLCF::UnreachableOp::create(builder, caseLoc);
-    }
-  };
-
-  // Materialize bindings for a case into VarDecls. If `borrowVarBindings` is
-  // true, borrow the value of "var" bindings before copying them.
-  auto materializeBindings = [&](PatternEmitState &emissionState,
-                                 ArrayRef<PatternBoundName> bindings,
-                                 bool borrowVarBindings) -> LogicalResult {
-    IREmitter emitter = getEmitter();
-    SmallVector<CValue, 4> bindingValues;
-    if (!borrowVarBindings && failed(emissionState.getConsumedBindingValues(
-                                  emitter, bindings, bindingValues)))
-      return failure();
-    for (auto [bindingIndex, binding] : llvm::enumerate(bindings)) {
-      DeclRefNode nameNode(binding.name);
-      CValue bindingValue =
-          bindingValues.empty() ? binding.value : bindingValues[bindingIndex];
-      if (!borrowVarBindings && binding.bindingKind == PatternDeclKind::kVar &&
-          emissionState.rootSubject.getIfRValue() && binding.path &&
-          bindingValues.empty()) {
-        bindingValue = emissionState.getPathValue(
-            emitter, binding.path, binding.expr, /*consume=*/true);
-        if (!bindingValue)
-          return failure();
-      }
-      // If this is a 'var' binding, but we aren't allowed to consume the
-      // subject value, make sure to promote to a BValue.
-      if (borrowVarBindings && binding.bindingKind == PatternDeclKind::kVar &&
-          bindingValue.getIfRValue()) {
-        BValue bindingBVal = emitter.emitBValue({bindingValue, &nameNode},
-                                                EC_VarInitMatchBinding);
-        if (!bindingBVal)
-          return failure();
-        bindingValue = bindingBVal;
-      }
-      if (failed(emitPatternBinding(emitter, binding, bindingValue)))
-        return failure();
-    }
-    return success();
+    if (caseEntry.isUnreachable)
+      LIT::markRegionUnreachable(
+          caseRegion, translateLocation(caseEntry.patternExpr->getLoc()),
+          getRaiseContext());
   };
 
   // Or-patterns materialize aggregate bindings while emitting commands, before
@@ -2738,8 +3261,8 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
     llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
     pushChildScope(scopeGuard, keepDecl);
     // No need to borrow var bindings, because this will be the only case.
-    if (failed(materializeBindings(emissionState, bindings,
-                                   /*borrowVarBindings=*/false)))
+    if (failed(materializePatternBindings(emissionState, bindings,
+                                          PatternBindingMode::Consume)))
       return;
 
     emitCaseBody(caseEntry, inMatchCase, /*needsScope=*/false);
@@ -2813,8 +3336,11 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
     // failed guard leaves the match subject available to later cases.
     // On failure, treat like a pattern emission error so later cases/statements
     // still parse (recovery), rather than aborting the whole match.
-    if (failed(materializeBindings(caseEmissionState, bindings,
-                                   /*borrowVarBindings=*/caseEntry.guardExpr)))
+    PatternBindingMode bindingMode = caseEntry.guardExpr
+                                         ? PatternBindingMode::Borrow
+                                         : PatternBindingMode::Consume;
+    if (failed(materializePatternBindings(caseEmissionState, bindings,
+                                          bindingMode)))
       continue;
 
     // Emit the pattern guard and body of the case. Scope already opened above
@@ -2943,23 +3469,10 @@ LoopResult StmtParser::emitForStmt(SMLoc forLoc, ExprNode *targetExpr,
                                    std::move(rangeDest), {{loadedSeq}})))
     return LoopResult(LoopResult::ErrorKind::inLoopStmt);
 
-  // Emit the call to __next__ with the target as the destination to assign
-  // into.  This will synthesize the VarDeclOp from the inferred result type,
-  // which will be in scope for the body that we will parse.
-  ExprDest indvarDest(targetExpr, EC_ForIterator);
-  // Lexically scope the indvarDest as a 'bind' pattern like an 'imm' arg.
-  indvarDest.setPatternDeclKind(PatternDeclKind::kBind);
-
-  // Now that we have the iterator (and its type), find the  __next__ method to
-  // know what we're dealing with.
-  CallOperands nextOperands(CallSyntax::kMethodCall, seqExpr,
-                            std::move(indvarDest),
-                            {{MLValue(iterVar), seqExpr}});
+  // Emit the call to __next__.  Start by checking that the iterator provides
+  // __next__ so we generate a nicer error message than "next not found".
   ASTType iterType = iterVar.getType().getElementType();
-
-  PValue nextFn = OverloadSet::lookupAndResolve(iterType, "__next__",
-                                                nextOperands, prefixEmitter);
-  if (!nextFn) {
+  if (!shared.typeHasMember(iterType, "__next__", seqExpr->getLoc())) {
     auto diag = emitError(seqExpr->getLoc());
     diag << iterType
          << " does not conform to 'Iterable'; add conformance to use in a "
@@ -2968,81 +3481,43 @@ LoopResult StmtParser::emitForStmt(SMLoc forLoc, ExprNode *targetExpr,
     diag.attachNote(seqExpr->getLoc())
         << "to conform to 'Iterable', add it to the struct declaration: "
            "'struct Foo(Iterable):'";
-    nextOperands.dest.resetForError(prefixEmitter);
     return LoopResult(LoopResult::ErrorKind::inLoopStmt);
   }
 
-  // Determine if we're modern or legacy structure.
-  bool isThrowsCase =
-      FnOrFnLiteralTypeGeneratorType::get(nextFn.getType()).isThrows();
-
-  // Create the LoopOp
+  // Create the LoopOp, and give it a noop 'else' region.
   auto loopOp = LIT::LoopOp::create(builder, forLocation);
-  // Start with a noop 'else' region.
   (void)builder.createBlock(&loopOp.getElseRegion());
   LIT::LoopYieldOp::create(builder, forLocation);
-
-  // Create the body.
-  builder.createBlock(&loopOp.getBodyRegion());
 
   // Create the body. Add Target element to the continue block by calling next
   // method. Emit the result into an implicitly declared variable at the current
   // scope.
+  builder.createBlock(&loopOp.getBodyRegion());
 
   // Push a new local variable scope for the subsequent body.
   DebugInfo::DIBuilder::ScopeGuard scopeGuard;
   llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
   pushChildScope(scopeGuard, keepDecl);
-  auto emitter = getEmitter();
+  {
+    // A throwing __next__ terminates the loop through its error path.
+    RaiseContext loopRaiseContext = RaiseContext::getForLoopIteratorContext();
+    llvm::SaveAndRestore raiseContextSaver(curRaiseContext, &loopRaiseContext);
+    auto loopEmitter = getEmitter();
 
-  if (isThrowsCase) {
-    // Call __next__.  If it throws then break to the else block.
-    if (!emitter.emitIndirectCallInTryBlock(
-            nextFn, std::move(nextOperands), [&](VarDeclOp errDecl) {
-              // Just break on error.  We ignore the actual error value.
-              LoopBreakElseOp::create(*emitter.builder, loopOp.getLoc());
-            })) {
-      indvarDest.resetForError(emitter);
-      return LoopResult(LoopResult::ErrorKind::inLoopStmt);
-    }
-  } else {
-    CValue hasNextBool = emitter.emitNamedMethodCall(
-        "__has_next__",
-        CallOperands(CallSyntax::kMethodCall, seqExpr, EC_ForIterator,
-                     {{MLValue(iterVar), seqExpr}}));
-    CValue hasNext =
-        emitter.emitScalarBool({hasNextBool, seqExpr}, EC_ForIterator);
-    SRValue shouldContinue =
-        emitter.emitSRValue({hasNext, seqExpr}, EC_ForIterator);
-    if (!shouldContinue) {
-      indvarDest.resetForError(emitter);
-      return LoopResult(LoopResult::ErrorKind::inLoopStmt);
-    }
+    // The target for the __next call  will synthesize the VarDeclOp from the
+    // inferred result type, which will be in scope for the body that we will
+    // parse.
+    ExprDest indvarDest(targetExpr, EC_ForIterator);
+    // Lexically scope the indvarDest as a 'bind' pattern like an 'imm' arg.
+    indvarDest.setPatternDeclKind(PatternDeclKind::kBind);
 
-    // Emit an if statement, if the condition is true then yield other break to
-    // the else block.
-    HLCF::IfOp condIf = HLCF::IfOp::create(
-        *emitter.builder, forLocation, TypeRange{}, shouldContinue,
-        [&]() -> LogicalResult {
-          HLCF::YieldOp::create(*emitter.builder, forLocation);
-          return success();
-        },
-        [&]() -> LogicalResult {
-          LoopBreakElseOp::create(*emitter.builder, forLocation);
-          return success();
-        });
-    if (!condIf) {
-      indvarDest.resetForError(emitter);
+    if (!loopEmitter.emitNamedMethodCall(
+            "__next__", CallOperands(CallSyntax::kMethodCall, seqExpr,
+                                     std::move(indvarDest),
+                                     {{MLValue(iterVar), seqExpr}}))) {
       return LoopResult(LoopResult::ErrorKind::inLoopStmt);
     }
-    builder.setInsertionPointAfter(condIf);
-    emitter.builder = builder;
-
-    // Emit the call to __next__ now that we know there is an element.
-    if (!emitter.emitIndirectCall(nextFn, std::move(nextOperands))) {
-      indvarDest.resetForError(emitter);
-      return LoopResult(LoopResult::ErrorKind::inLoopStmt);
-    }
+    builder = *loopEmitter.builder;
   }
 
   // We're parsing the body at this point, tell the caller not to skip it.
@@ -3284,16 +3759,15 @@ ParseResult StmtParser::handleRaisingFinallyRegion(
   if (tryOp.hasTrivialFinally())
     return success();
 
-  MLValue errSlot = getEmitter().findNearestErrorSlot();
+  auto emitter = getEmitter();
+  RaiseContext *raiseContext = emitter.getRaiseContext();
+  if (!raiseContext)
+    return populateFinallyBody();
+  MLValue errSlot = raiseContext->getErrorSlot();
   if (!errSlot)
     return populateFinallyBody();
-  bool inferringErrorType = isa<UnresolvedType>(errSlot.getRValueType());
-
-  VarDeclOp errDecl = getEmitter().emitVarDecl(
-      "__finally_error__", UnresolvedType::get(getContext()), tryOp.getLoc(),
-      VarDeclKind::Synthesized);
-  auto nestedTry = TryOp::create(builder, tryOp.getLoc(), errDecl,
-                                 /*suppressWarnings=*/true);
+  auto nestedTry =
+      TryOp::create(builder, tryOp.getLoc(), /*suppressWarnings=*/true);
 
   // Stub out the else and finally regions of this try.
   builder.createBlock(&nestedTry.getElseRegion());
@@ -3302,28 +3776,38 @@ ParseResult StmtParser::handleRaisingFinallyRegion(
   TryYieldOp::create(builder, tryOp.getLoc());
 
   Block *tryBlock = builder.createBlock(&nestedTry.getTryRegion());
-  if (populateFinallyBody())
-    return failure();
+  RaiseContext nestedRaiseContext(nestedTry);
+  {
+    llvm::SaveAndRestore contextSaver(curRaiseContext, &nestedRaiseContext);
+    if (populateFinallyBody())
+      return failure();
+  }
   builder.setInsertionPointToEnd(tryBlock);
   TryYieldOp::create(builder, tryOp.getLoc());
+
+  {
+    auto nestedEmitter = getEmitter();
+    nestedRaiseContext.finalizeErrorSlots(nestedEmitter);
+  }
 
   // Move the error into the overall error slot.
   builder.createBlock(&nestedTry.getExceptRegion());
 
   // If no errors got emitted, then the catch block is unreachable.
-  if (isa<UnresolvedType>(errDecl.getType().getElementType())) {
+  MLValue nestedErrSlot = nestedRaiseContext.getErrorSlot();
+  if (!nestedErrSlot) {
     UnreachableOp::create(builder, tryOp.getLoc());
   } else {
-    ExprDest moveDest(errSlot, EC_RaiseValue);
-    if (isa<UnresolvedType>(errSlot.getRValueType())) {
-      auto errorVar = cast<VarDeclOp>(errSlot.getDefiningOp());
-      moveDest = ExprDest(errorVar, EC_RaiseValue);
-    }
+    auto errDecl = cast<VarDeclOp>(nestedErrSlot.getDefiningOp());
+    auto outerEmitter = getEmitter();
+    MLValue outerErrSlot = raiseContext->getOrCreateErrorSlot(
+        outerEmitter, nestedErrSlot.getRValueType(), tryOp.getLoc());
+    ExprDest moveDest(outerErrSlot, EC_RaiseValue);
     SyntheticNode synthNode(loc);
     getEmitter().emitResult(MRValue(errDecl), &synthNode, moveDest);
-    if (inferringErrorType)
-      getEmitter().checkInferredErrorType(errSlot.getRValueType(), loc);
-    RaiseOp::create(builder, tryOp.getLoc());
+    auto raiseOp = RaiseOp::create(builder, tryOp.getLoc());
+    raiseContext->recordRaiseSite(outerErrSlot, raiseOp,
+                                  /*sourceOperation=*/nestedTry, loc);
     TryYieldOp::create(builder, tryOp.getLoc());
   }
 
@@ -3331,161 +3815,262 @@ ParseResult StmtParser::handleRaisingFinallyRegion(
   return success();
 }
 
-/// try_stmt ::= "try" ":" suite "except" [expression ["as" identifier]] ":"
-///              suite ["else" suite]
+/// try_stmt ::= "try" ":" suite "except"
+///              [expression "as" identifier | "as" identifier | expression]
+///              ":" suite ["else" suite]
 ParseResult StmtParser::parseTryStmt(size_t curIndent) {
-  SMLoc smLoc = consumeToken(Token::kw_try).getLoc();
+  Token tryToken = consumeToken(Token::kw_try);
+  SMLoc smLoc = tryToken.getLoc();
   Location loc = translateLocation(smLoc);
 
   if (parseToken(Token::colon, "expected ':' after 'try'"))
     return failure();
 
-  // If we see a 'try' block in a context that cannot raise, we need to check if
-  // the user explicitly provided an 'except' region, otherwise this is a
-  // try-finally block where the try block cannot raise.
-  bool inExceptRegion = !!getEmitter().findNearestErrorSlot();
-  if (!inExceptRegion) {
+  // The initial scan records each handler location and header cursor, then
+  // skips its suite. The final list routes raises in source order so that
+  // `raise FirstError()` selects the first handler accepting `FirstError`.
+  struct ExceptClause {
+    SMLoc loc;
+    LexerCursor headerCursor;
+  };
+  SmallVector<ExceptClause, 2> exceptClauses;
+
+  // Record each handler before parsing the try body so lit.try has the right
+  // number of regions. Their headers and bodies are parsed after the try body
+  // has been emitted.
+  LexerCursor afterHandlers;
+  {
     Lexer subLexer(shared.diags, lexer.getCursor());
     ParserBase subParser(shared, subLexer);
-    subParser.skipUntilIndentation(curIndent);
-    inExceptRegion = subParser.consumeIf(Token::kw_except);
+    // Skip over the body of the try suite.
+    size_t tryIndent = tryToken.getIndentation().value_or(curIndent);
+    subParser.skipUntilIndentation(tryIndent);
+    // Parse each 'except' region.
+    SMLoc exceptLoc;
+    while (subParser.getToken().getIndentation() == tryIndent &&
+           subParser.consumeIf(Token::kw_except, &exceptLoc)) {
+      ExceptClause clause;
+      clause.loc = exceptLoc;
+      clause.headerCursor = subParser.getLexer().getCursor();
+      exceptClauses.push_back(clause);
+      subParser.skipUntilIndentation(tryIndent);
+    }
+    afterHandlers = subParser.getLexer().getCursor();
   }
 
   // Restore the builder to its current insertion point after parsing.
   llvm::SaveAndRestore builderSaver(builder);
 
-  // We start the caught exception type as 'UnresolvedType' to allow throws
-  // within the try body to infer this.  If there are no throwing operations
-  // in the body, this will be left as-is, but won't be used.
-  VarDeclOp errDecl = getEmitter().emitVarDecl(
-      "__try_error__", UnresolvedType::get(getContext()), loc,
-      VarDeclKind::Synthesized);
-  auto tryOp = TryOp::create(builder, loc, errDecl);
-  if (!inExceptRegion) {
-    builder.createBlock(&tryOp.getExceptRegion());
-    UnreachableOp::create(builder, loc);
-  }
+  // Create the lit.try operation.  It requires at least one except region, even
+  // for try-finally.
+  size_t numExceptRegions = exceptClauses.empty() ? 1 : exceptClauses.size();
+  auto tryOp = TryOp::create(builder, loc, TypeRange{}, StringAttr{},
+                             /*suppressWarnings=*/false, numExceptRegions);
 
-  // Parse the try suite.
+  // Parse the body of the try suite. This will record information about all the
+  // raising operations into tryContext.
+  RaiseContext tryContext(tryOp);
   builder.createBlock(&tryOp.getTryRegion());
-  if (parseLocalScopeSuite(curIndent))
-    return failure();
+  {
+    // We generally install a new RaiseContext for the try body, routing errors
+    // through it before they are handled or propagated.
+    //
+    // However, a try-finally without an outer error destination cannot accept
+    // raising operations: its synthetic except region is unreachable. As such,
+    // we can't install a new RaiseContext for this 'try': doing so would cause
+    // us to fail to diagnose invalid raises in the try/finally.
+    RaiseContext *newRaiseContext = nullptr;
+    if (getRaiseContext() || !exceptClauses.empty())
+      newRaiseContext = &tryContext;
+    llvm::SaveAndRestore contextSaver(curRaiseContext, newRaiseContext);
+    if (parseLocalScopeSuite(curIndent))
+      return failure();
+  }
   TryYieldOp::create(builder, translateLocation(getToken().getLoc()));
 
-  // If nothing in the try body raised, the error vardecl may still be
-  // unresolved.  Force it to Error type if so, so any uses of it complain about
-  // Error.
-  if (isa<UnresolvedType>(errDecl.getType().getElementType())) {
-    if (auto errorType =
-            shared.lookupBuiltinType("Error", getParentDecl(), smLoc))
-      errDecl.changeElementType(errorType);
-  }
-
-  bool hasFinally = false;
-  if (consumeIf(Token::kw_except)) {
-    // Parse an optional target to bind the error.
-    // FIXME: Our behavior is completely wrong here. "except Kind" is supposed
-    // to be a type pattern, and we should be parsing it as such. You need to
-    // use "except Kind as name" to bind the error to a name.
-    ExprNode *errExpr = nullptr;
-    if (getToken().isNot(Token::colon)) {
-      if (parseTargetListExpr(errExpr, curIndent))
+  // This lambda handles construction of the finally region, sharing logic
+  // between try/finally and try/except/finally.
+  auto emitFinally = [&](bool hasFinally) -> ParseResult {
+    builder.createBlock(&tryOp.getFinallyRegion());
+    if (hasFinally) {
+      if (handleRaisingFinallyRegion(tryOp, smLoc, [&] {
+            if (parseToken(Token::colon, "expected ':' after 'finally'") ||
+                parseLocalScopeSuite(curIndent))
+              return failure();
+            return mlir::success();
+          }))
         return failure();
-      errDecl->setLoc(translateLocation(errExpr->getLoc()));
+    }
+    TryYieldOp::create(builder, loc);
+    return success();
+  };
+
+  // If there are no except regions, this must be a try-finally block.
+  if (exceptClauses.empty()) {
+    SMLoc finallyLoc;
+    if (!consumeIf(Token::kw_finally, &finallyLoc))
+      return emitTokenError("expected 'except' or 'finally' block");
+    // In a raising context, the default except block forwards the error.  If
+    // the try/finally is in a non-throwing context, we will not have anything
+    // that raises in the body.
+    if (getRaiseContext()) {
+      auto emitter = getEmitter();
+      MLValue errorSlot = tryContext.finalizeErrorSlots(
+          emitter, /*requiredErrorType=*/{}, /*isSlotRequired=*/true);
+      VarDeclOp errDecl = cast<VarDeclOp>(errorSlot.getDefiningOp());
+      builder.createBlock(&tryOp.getExceptRegion());
+      MLValue errSlot = emitter.getRaiseContext()->getOrCreateErrorSlot(
+          emitter, ASTType(errDecl.getType().getElementType()), loc);
+      ExprDest dest(errSlot, EC_RaiseValue);
+      SyntheticNode node(smLoc);
+      getEmitter().emitResult(MRValue(errDecl), &node, dest);
+      auto raiseOp = LIT::RaiseOp::create(builder, loc);
+      emitter.getRaiseContext()->recordRaiseSite(
+          errSlot, raiseOp, /*sourceOperation=*/tryOp, finallyLoc);
+      TryYieldOp::create(builder, loc);
+    } else {
+      builder.createBlock(&tryOp.getExceptRegion());
+      UnreachableOp::create(builder, loc);
     }
 
+    // Stub the else region.
+    builder.createBlock(&tryOp.getElseRegion());
+    TryYieldOp::create(builder, loc);
+    return emitFinally(/*hasFinally=*/true);
+  }
+
+  // We have a try/except with at least one except region and possibly a finally
+  // and else block. Process each except clause, partition statically known
+  // raised types in source order. Each raise branches directly to its selected
+  // lit.try except region.
+  for (auto [index, clause] : llvm::enumerate(exceptClauses)) {
+    clause.headerCursor.restore(getLexer());
+
+    // Accept `except:`, `except as binding:`, `except identifier:`, and
+    // `except type as binding:`. Keep `__as` as a deprecated spelling while
+    // parsing both forms through the same path.
+    auto consumeExceptAs = [&]() {
+      if (consumeIf(Token::kw_as))
+        return true;
+      SMLoc deprecatedLoc;
+      if (!consumeIf(Token::kw___as, &deprecatedLoc))
+        return false;
+      shared.emitWarning(deprecatedLoc, "'__as' is deprecated; use 'as'")
+          << FixIt::replaceToken(deprecatedLoc, "as");
+      return true;
+    };
+    ExprNode *errorValueBinding = nullptr;
+    ASTType requiredErrorType; // Null for a catch-all handler.
+    if (consumeExceptAs()) {
+      if (parseTargetListExpr(errorValueBinding, curIndent))
+        return failure();
+    } else if (getToken().isNot(Token::colon)) {
+      ExprNode *typeOrBinding = nullptr;
+      if (parseTargetListExpr(typeOrBinding, curIndent))
+        return failure();
+
+      // An explicit 'except a as b' binding makes 'a' unambiguously a type.
+      if (consumeExceptAs()) {
+        if (parseTargetListExpr(errorValueBinding, curIndent))
+          return failure();
+        requiredErrorType =
+            getEmitter().emitExprType(typeOrBinding, TypeStrictness::kConcrete);
+        if (!requiredErrorType)
+          return failure();
+      } else if (auto *declRef =
+                     dyn_cast<DeclRefNode>(typeOrBinding->getWithoutParens())) {
+        // Treat a bare name as a type only when it resolves unambiguously to a
+        // struct declaration. Otherwise preserve the legacy binding spelling.
+        // TODO: deprecate and remove "except e:" support.
+        auto lookup = shared.lookupAndResolveDecl(
+            declRef->spelling, declRef->getLoc(), *curDeclScope,
+            /*searchParentScopes=*/true);
+        if (lookup.isSuccess() && lookup.getIfSuccess().size() == 1)
+          if (auto *structDecl =
+                  dyn_cast<StructASTDecl>(lookup.getIfSuccess().front()))
+            requiredErrorType = structDecl->getOp().bindReference(nullptr);
+        if (!requiredErrorType)
+          errorValueBinding = typeOrBinding;
+      } else {
+        // A non-name can only be a legacy binding without an explicit `__as`.
+        errorValueBinding = typeOrBinding;
+      }
+    }
     if (parseToken(Token::colon, "expected ':' after 'except'"))
       return failure();
 
-    builder.createBlock(&tryOp.getExceptRegion());
+    // Find or create the error slot for this clause - it will either be of the
+    // declared type, or it will be of the union of all raised types in the body
+    // that aren't handled yet.  tryContext will reroute the raises in the try
+    // body to this except handler.
+    auto emitter = getEmitter();
+    MLValue errorSlot;
+    bool isReachable;
+    if (requiredErrorType) {
+      std::tie(errorSlot, isReachable) =
+          tryContext.finalizeErrorSlotsForHandler(emitter, requiredErrorType,
+                                                  index);
+    } else {
+      isReachable = !tryContext.getPendingErrorTypes().empty();
+      errorSlot = tryContext.finalizeErrorSlots(
+          emitter, /*requiredErrorType=*/{}, /*isSlotRequired=*/true);
+      tryContext.selectCatchAllHandler(index);
+    }
+    VarDeclOp errorDecl = cast<VarDeclOp>(errorSlot.getDefiningOp());
+    if (errorValueBinding)
+      errorDecl->setLoc(translateLocation(errorValueBinding->getLoc()));
+    if (!isReachable && (requiredErrorType || exceptClauses.size() > 1))
+      emitWarning(clause.loc, "unreachable 'except' clause");
 
-    // Parse the except suite into its own scope.
-    {
-      DebugInfo::DIBuilder::ScopeGuard scopeGuard;
-      llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
-      // Push a new local variable scope for the subsequent suite.
-      pushChildScope(scopeGuard, keepDecl);
-
-      // If an identifier was declared for the error value, add a declaration
-      // that references it.
-      if (errExpr) {
-        if (StringAttr errName = decodeTarget(errExpr, shared)) {
-          // If the user bound the error to a name, adjust the vardecl and add
-          // the declaration.
-          errDecl.setName(errName);
-          errDecl.setKind(VarDeclKind::Var);
-
-          // Add an ASTDecl for the error name. TODO: Generalize to an
-          // arbitrary pattern.
-          auto &vd = cast<VarASTDecl>(getDeclResolver().addFullyResolvedDecl(
-              errDecl.getOperation(), errDecl.getNameAttr(), errExpr->getLoc(),
-              curDeclScope));
-          getEmitter().shared.notifyListenerOnVariableDecl(vd,
-                                                           errExpr->getLoc());
-        }
+    // Now that we have the error slot set up, we can parse the except body.
+    builder.createBlock(&tryOp.getExceptRegion(index));
+    DebugInfo::DIBuilder::ScopeGuard scopeGuard;
+    llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
+    pushChildScope(scopeGuard, keepDecl);
+    if (errorValueBinding) {
+      if (StringAttr errorName = decodeTarget(errorValueBinding, shared)) {
+        errorDecl.setName(errorName);
+        errorDecl.setKind(VarDeclKind::Var);
+        auto &decl = cast<VarASTDecl>(getDeclResolver().addFullyResolvedDecl(
+            errorDecl.getOperation(), errorDecl.getNameAttr(),
+            errorValueBinding->getLoc(), curDeclScope));
+        getEmitter().shared.notifyListenerOnVariableDecl(
+            decl, errorValueBinding->getLoc());
       }
-
-      // Forward to the normal suite parse method.
-      if (parseSuite(curIndent))
-        return failure();
     }
+
+    // When parsing the except body, remember that this is the current
+    // errorDecl. This allows "raise;" to reraise it.
+    llvm::SaveAndRestore errorSaver(caughtErrorVarDecl, errorDecl);
+    if (parseSuite(curIndent))
+      return failure();
     TryYieldOp::create(builder, translateLocation(getToken().getLoc()));
-
-    // Parse the else suite if present. Otherwise, leave it as empty.
-    builder.createBlock(&tryOp.getElseRegion());
-    if (isTokenInCurrentStatement(curIndent, /*allowSameIndent=*/true) &&
-        consumeIf(Token::kw_else)) {
-      if (parseToken(Token::colon, "expected ':' after 'else'") ||
-          parseLocalScopeSuite(curIndent))
-        return failure();
-    }
-    TryYieldOp::create(builder, translateLocation(getToken().getLoc()));
-
-    hasFinally =
-        isTokenInCurrentStatement(curIndent, /*allowSameIndent=*/true) &&
-        consumeIf(Token::kw_finally);
-  } else {
-    SMLoc finallyLoc;
-    hasFinally = consumeIf(Token::kw_finally, &finallyLoc);
-    if (!hasFinally)
-      return emitTokenError("expected 'except' or 'finally' block");
-    // In a raising context, the default 'except' block just forwards the error.
-    if (inExceptRegion) {
-      builder.createBlock(&tryOp.getExceptRegion());
-      MLValue errSlot = getEmitter().findNearestErrorSlot();
-      ExprDest dest(errSlot, EC_RaiseValue);
-
-      // If the contextual caught type is unresolved, then we're the first raise
-      // in a try block.  Resolve the error type to whatever we are raising.
-      if (isa<UnresolvedType>(errSlot.getRValueType())) {
-        auto errorVar = cast<VarDeclOp>(errSlot.getDefiningOp());
-        dest = ExprDest(errorVar, EC_RaiseValue);
-        getEmitter().checkInferredErrorType(errDecl.getType().getElementType(),
-                                            finallyLoc);
-      }
-      SyntheticNode node(smLoc);
-      getEmitter().emitResult(MRValue(errDecl), &node, dest);
-      LIT::RaiseOp::create(builder, loc);
-      TryYieldOp::create(builder, loc);
-    }
-
-    // Stub the 'else' region.
-    builder.createBlock(&tryOp.getElseRegion());
-    TryYieldOp::create(builder, loc);
   }
-  builder.createBlock(&tryOp.getFinallyRegion());
-  if (hasFinally) {
-    if (handleRaisingFinallyRegion(tryOp, smLoc, [&] {
-          if (parseToken(Token::colon, "expected ':' after 'finally'") ||
-              parseLocalScopeSuite(curIndent))
-            return failure();
-          return mlir::success();
-        }))
+  afterHandlers.restore(getLexer());
+
+  // Diagnose uncaught error types.
+  SmallVector<ASTType> unhandledTypes = tryContext.getPendingErrorTypes();
+  if (!unhandledTypes.empty()) {
+    auto diag = emitError(smLoc) << "unhandled error types in try body: "
+                                 << unhandledTypes.front();
+    for (ASTType type : llvm::drop_begin(unhandledTypes))
+      diag << ", " << type;
+  }
+
+  // Parse the else suite if present. Otherwise, leave it as empty.
+  builder.createBlock(&tryOp.getElseRegion());
+  if (isTokenInCurrentStatement(curIndent, /*allowSameIndent=*/true) &&
+      consumeIf(Token::kw_else)) {
+    if (parseToken(Token::colon, "expected ':' after 'else'") ||
+        parseLocalScopeSuite(curIndent))
       return failure();
   }
-  TryYieldOp::create(builder, loc);
+  TryYieldOp::create(builder, translateLocation(getToken().getLoc()));
 
-  return success();
+  bool hasFinally =
+      isTokenInCurrentStatement(curIndent, /*allowSameIndent=*/true) &&
+      consumeIf(Token::kw_finally);
+  return emitFinally(hasFinally);
 }
 
 /// with_stmt ::=
@@ -3594,8 +4179,7 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
 
   // Determine whether we're in a region that is allowed to raise.  If so,
   // generate logic to deal with it.
-  MLValue errSlot = getEmitter().findNearestErrorSlot();
-  bool inExceptRegion = !!errSlot;
+  bool inExceptRegion = getRaiseContext();
 
   // If this has a 'as TARGET' specifier, parse the name into targetName,
   // otherwise targetName will be null.
@@ -3666,14 +4250,9 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
   CValue enterResult =
       getEmitter().emitNamedMethodCall("__enter__", std::move(enterOperands));
 
-  // Create the temporary error decl for any value thrown out of this scope.
-  VarDeclOp errDecl = getEmitter().emitVarDecl(
-      "__with_error__", UnresolvedType::get(shared.getContext()), loc,
-      VarDeclKind::Synthesized);
-
   // Restore the builder to its current insertion point after parsing.
   llvm::SaveAndRestore builderSaver(builder);
-  auto tryOp = TryOp::create(builder, loc, errDecl, /*suppressWarnings=*/true);
+  auto tryOp = TryOp::create(builder, loc, /*suppressWarnings=*/true);
   // Stub the 'except' and 'else' regions.
   builder.createBlock(&tryOp.getExceptRegion());
 
@@ -3713,6 +4292,7 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
   TryOp nestedTryOp;
   VarDeclOp nestedErrDecl;
   PValue conditionalExit;
+  ASTType exitErrorType;
   if (inExceptRegion && hasExitMethod) {
     CallOperands exitCallOperands(CallSyntax::kMethodCall, contextExp,
                                   EC_WithExitResult);
@@ -3730,23 +4310,18 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
         contextRVType, "__exit__", exitCallOperands, exitEmitter);
 
     if (conditionalExit) {
-      // If the __exit__ method accepts a concrete error type, impose that on
-      // the error VarDecl so that throws within the region will conform to it.
-      // If it is something generic, then allow the try to resolve it, and the
-      // exit call can conform to it.
-      ASTType errorType = UnresolvedType::get(shared.getContext());
       auto sigType =
           FnOrFnLiteralTypeGeneratorType::get(conditionalExit.getType());
       assert(sigType.getNumArguments() >= 2 &&
              "expected a receiver and an error");
       auto argType = RefType::stripRefConvention(sigType.getArgument(1),
                                                  sigType.getArgConvention(1));
-      // If the method was generic over argument type, then it will get inferred
-      // to the wildcard type.  Just leave it as Unresolved if so.
+      // A concrete parameter constrains the error passed to __exit__. A
+      // wildcard parameter is inferred from the errors in the body.
       if (!sugarIsa<NameLookupArgWildcardType>(argType))
-        errorType = argType;
+        exitErrorType = argType;
 
-      // Insert the flag and the caught error stash ahead of our try.
+      // Insert the flag ahead of our try.
       OpBuilder::InsertPoint ip = builder.saveInsertionPoint();
       builder.setInsertionPoint(tryOp);
 
@@ -3758,67 +4333,79 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
       auto falseParam = ParamConstantOp::create(builder, loc, falseValue);
       RefStoreOp::create(builder, loc, falseParam, excVar);
 
-      // The finally region is cloned onto every exit of the try, so we must
-      // manually mark the error value initialized/consumed for CheckLifetimes
-      // not to error.
-      excValueDecl = getEmitter().emitVarDecl("__with_exc_value__", errorType,
-                                              loc, VarDeclKind::Synthesized);
-      OwnershipMarkInitializedOp::create(builder, loc, excValueDecl);
       builder.restoreInsertionPoint(ip);
 
+      if (exitErrorType)
+        nestedErrDecl = getEmitter().emitVarDecl(
+            "__inner_error__", exitErrorType, loc, VarDeclKind::Synthesized);
+
       // Generate the nested try. Stub the 'else' and 'finally' regions.
-      nestedErrDecl = getEmitter().emitVarDecl("__inner_error__", errorType,
-                                               loc, VarDeclKind::Synthesized);
-      nestedTryOp =
-          TryOp::create(builder, loc, nestedErrDecl, /*suppressWarnings=*/true);
+      nestedTryOp = TryOp::create(builder, loc, /*suppressWarnings=*/true);
       TryYieldOp::create(builder, loc);
       builder.createBlock(&nestedTryOp.getElseRegion());
       TryYieldOp::create(builder, loc);
       builder.createBlock(&nestedTryOp.getFinallyRegion());
       TryYieldOp::create(builder, loc);
-
-      // Parse the body into the try region.
       builder.createBlock(&nestedTryOp.getTryRegion());
     }
   }
 
-  if (consumeIf(Token::comma)) {
-    // We get here if the `with` statement had multiple clauses, like:
-    //     with MyClass() as a, MyClass() as b:
-    //         ...
-    // so recurse to handle them and interpret it as:
-    //     with MyClass() as a:
-    //         with MyClass() as b:
-    //             ...
-    // The base case of this recursion call will also handle parsing the body
-    // suite for us, so our current call doesn't have to worry about that.
-    if (parseSingleWithStmt(curIndent, smLoc, loc))
-      return success();
-    TryYieldOp::create(builder, loc);
-  } else if (consumeIf(Token::colon)) {
-    if (parseLocalScopeSuite(curIndent))
+  // A `with` in a non-raising scope uses its try only for cleanup. Its
+  // unreachable except region must not make `raise` valid in the body.
+  TryOp withRaiseOp = nestedTryOp ? nestedTryOp : tryOp;
+  RaiseContext withRaiseContext = nestedErrDecl
+                                      ? RaiseContext(withRaiseOp, nestedErrDecl)
+                                      : RaiseContext(withRaiseOp);
+  {
+    llvm::SaveAndRestore contextSaver(
+        curRaiseContext, inExceptRegion ? &withRaiseContext : curRaiseContext);
+    if (consumeIf(Token::comma)) {
+      // We get here if the `with` statement had multiple clauses, like:
+      //     with MyClass() as a, MyClass() as b:
+      //         ...
+      // so recurse to handle them and interpret it as:
+      //     with MyClass() as a:
+      //         with MyClass() as b:
+      //             ...
+      // The base case of this recursion call will also handle parsing the body
+      // suite for us, so our current call doesn't have to worry about that.
+      if (parseSingleWithStmt(curIndent, smLoc, loc))
+        return success();
+      TryYieldOp::create(builder, loc);
+    } else if (consumeIf(Token::colon)) {
+      if (parseLocalScopeSuite(curIndent))
+        return failure();
+      TryYieldOp::create(builder, loc);
+    } else {
+      auto message = "expected ':' or ',' after 'with' expression";
+      auto diagLoc = getTokenLocOrEndOfPreviousLineIfOnNewLine();
+      // Report the error.
+      auto diag = emitError(diagLoc, message);
       return failure();
-    TryYieldOp::create(builder, loc);
-  } else {
-    auto message = "expected ':' or ',' after 'with' expression";
-    auto diagLoc = getTokenLocOrEndOfPreviousLineIfOnNewLine();
-    // Report the error.
-    auto diag = emitError(diagLoc, message);
-    return failure();
+    }
   }
 
-  // Now that we emitted the body, we can have inferred the error type. If
-  // nothing threw, then infer to Error.  It won't get used and this will avoid
-  // possibly confusing diagnostics downstream.
-  auto errorVarDecl = nestedErrDecl ? nestedErrDecl : errDecl;
-  if (isa<UnresolvedType>(errorVarDecl.getType().getElementType())) {
-    if (auto errorType =
-            shared.lookupBuiltinType("Error", getParentDecl(), smLoc))
-      errorVarDecl.changeElementType(errorType);
+  auto emitter = getEmitter();
+  MLValue withErrorSlot = withRaiseContext.finalizeErrorSlots(
+      emitter, exitErrorType, /*isSlotRequired=*/nestedTryOp);
+
+  VarDeclOp errDecl;
+  if (withErrorSlot) {
+    if (nestedTryOp)
+      nestedErrDecl = cast<VarDeclOp>(withErrorSlot.getDefiningOp());
+    else
+      errDecl = cast<VarDeclOp>(withErrorSlot.getDefiningOp());
   }
-  if (excValueDecl &&
-      isa<UnresolvedType>(excValueDecl.getType().getElementType()))
-    excValueDecl.changeElementType(nestedErrDecl.getType().getElementType());
+
+  if (nestedTryOp && !excValueDecl) {
+    OpBuilder::InsertPoint bodyIP = builder.saveInsertionPoint();
+    builder.setInsertionPoint(tryOp);
+    excValueDecl = getEmitter().emitVarDecl(
+        "__with_exc_value__", nestedErrDecl.getType().getElementType(), loc,
+        VarDeclKind::Synthesized);
+    OwnershipMarkInitializedOp::create(builder, loc, excValueDecl);
+    builder.restoreInsertionPoint(bodyIP);
+  }
 
   // This emits the call to the 'contextMgr.__exit__()' methods on the
   // context managers in the normal path.  If the type has no __exit__ method,
@@ -3879,22 +4466,17 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
       // If nothing in the except region raised, the error vardecl will still be
       // unresolved, just mark the except region as unreachable to silence
       // downstream warnings.
-      if (isa<UnresolvedType>(errDecl.getType().getElementType())) {
+      if (!errDecl) {
         UnreachableOp::create(builder, loc);
       } else {
+        auto emitter = getEmitter();
+        MLValue errSlot = emitter.getRaiseContext()->getOrCreateErrorSlot(
+            emitter, ASTType(errDecl.getType().getElementType()), loc);
         ExprDest dest(errSlot, EC_RaiseValue);
-        // If the contextual caught type is unresolved, then we're the first
-        // raise in a try block.  Resolve the error type to whatever we are
-        // raising.
-        if (isa<UnresolvedType>(errSlot.getRValueType())) {
-          auto errorVar = cast<VarDeclOp>(errSlot.getDefiningOp());
-          dest = ExprDest(errorVar, EC_RaiseValue);
-          getEmitter().checkInferredErrorType(
-              errDecl.getType().getElementType(), smLoc);
-        }
-
         getEmitter().emitResult(MRValue(errDecl), contextExp, dest);
-        LIT::RaiseOp::create(builder, loc);
+        auto raiseOp = LIT::RaiseOp::create(builder, loc);
+        emitter.getRaiseContext()->recordRaiseSite(
+            errSlot, raiseOp, /*sourceOperation=*/tryOp, smLoc);
         TryYieldOp::create(builder, loc);
       }
     } else {
@@ -3978,15 +4560,16 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
           // On false, we re-raise the error. Sync the statement builder so
           // getEmitter() emits into this else region.
           builder = *emitter.builder;
-          MLValue raiseSlot = getEmitter().findNearestErrorSlot();
+          auto raiseEmitter = getEmitter();
+          MLValue raiseSlot =
+              raiseEmitter.getRaiseContext()->getOrCreateErrorSlot(
+                  raiseEmitter,
+                  ASTType(excValueDecl.getType().getElementType()), loc);
           ExprDest dest(raiseSlot, EC_RaiseValue);
-          // If the error type is unresolved, resolve it to whatever we
-          // propagate.
-          if (isa<UnresolvedType>(raiseSlot.getRValueType()))
-            dest = ExprDest(cast<VarDeclOp>(raiseSlot.getDefiningOp()),
-                            EC_RaiseValue);
-          getEmitter().emitResult(MRValue(excValueDecl), contextExp, dest);
-          LIT::RaiseOp::create(builder, loc);
+          raiseEmitter.emitResult(MRValue(excValueDecl), contextExp, dest);
+          auto raiseOp = LIT::RaiseOp::create(builder, loc);
+          raiseEmitter.getRaiseContext()->recordRaiseSite(
+              raiseSlot, raiseOp, /*sourceOperation=*/nullptr, smLoc);
           HLCF::YieldOp::create(builder, loc);
           return success();
         });
@@ -4037,35 +4620,26 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
   llvm::SaveAndRestore builderSaver(builder);
 
   struct ArmEntry {
-    ExprNode *condExpr;
-    ExprNode *patternExpr;
+    SmallVector<ConditionalClause, 2> clauses;
     LexerCursor bodyCursor;
     Location keywordLoc;
     SmallVector<PatternBoundName, 4> patternBindings;
+    bool isFinalClause = true;
+    size_t failureIndex = 0;
   };
 
   SmallVector<ArmEntry, 4> arms;
 
   auto parseArm = [&](Location keywordLoc, StringRef keyword) -> ParseResult {
-    ExprNode *condExpr = nullptr;
-    ExprNode *patternExpr = nullptr;
-    if (consumeIf(Token::kw_case)) {
-      if (parseExpressionList(patternExpr, curIndent,
-                              /*terminators=*/{Token::equal},
-                              Precedence::kAsPat))
-        return failure();
-      if (parseToken(Token::equal, "expected '=' after conditional pattern") ||
-          parseExpression(condExpr, curIndent, Precedence::kAssignExpr))
-        return failure();
-    } else if (parseExpression(condExpr, curIndent, Precedence::kAssignExpr)) {
+    SmallVector<ConditionalClause, 2> clauses;
+    if (failed(parseConditionalClauseList(clauses, curIndent)))
       return failure();
-    }
 
     if (parseToken(Token::colon,
                    "expected ':' after '" + keyword + "' condition"))
       return failure();
     arms.push_back(
-        {condExpr, patternExpr, getLexer().getCursor(), keywordLoc, {}});
+        {std::move(clauses), getLexer().getCursor(), keywordLoc, {}, true, 0});
     skipUntilIndentation(curIndent);
     return success();
   };
@@ -4091,48 +4665,11 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
   auto afterCursor = getLexer().getCursor();
 
   if (isComptime) {
-    auto emitComptimeCondAttr = [&](ExprNode *condExp) -> FailureOr<TypedAttr> {
-      RValue condRVal =
-          getParamEmitter(EC_ComptimeIfCondition)
-              .emitExprScalarBool(condExp, EC_ComptimeIfCondition);
-      if (!condRVal)
-        return failure();
-      PValue condPVal = condRVal.getIfPValue();
-      if (!condPVal) {
-        emitError(condExp->getLoc(),
-                  "'comptime if' condition must be evaluable at compile-time")
-            << condExp->getRange();
-        return failure();
-      }
-      return cast<TypedAttr>(condPVal.get());
-    };
-
     SmallVector<Attribute, 4> conds;
     conds.reserve(arms.size());
     for (ArmEntry &arm : arms) {
-      FailureOr<TypedAttr> attr = [&]() -> FailureOr<TypedAttr> {
-        if (!arm.patternExpr)
-          return emitComptimeCondAttr(arm.condExpr);
-
-        PValue subject = getParamEmitter(EC_MatchSubject)
-                             .emitExprPValue(arm.condExpr, EC_MatchSubject);
-        if (!subject)
-          return failure();
-
-        PatternMatchBuilder matchBuilder(*curDeclScope, EC_Type);
-        const PatternPath *rootPath =
-            matchBuilder.getRootPath(subject.getRValueType());
-        SmallVector<const PatternCommand *, 8> commands;
-        if (failed(arm.patternExpr->buildCheckList(matchBuilder, subject,
-                                                   rootPath, commands)))
-          return failure();
-
-        PatternEmitState emissionState{*curDeclScope, subject, rootPath,
-                                       arm.keywordLoc,
-                                       DenseMap<const PatternPath *, CValue>()};
-        return emissionState.emitComptimeCondition(commands,
-                                                   arm.patternBindings);
-      }();
+      FailureOr<TypedAttr> attr = emitComptimeConditionalClauses(
+          arm.clauses, arm.patternBindings, arm.keywordLoc, "comptime if");
       if (failed(attr))
         return failure();
       conds.push_back(*attr);
@@ -4170,8 +4707,10 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
             ArrayRef<ConstraintAttr> assumptions) -> ParseResult {
       builder.createBlock(&thenRegion);
       entry.bodyCursor.restore(getLexer());
-      SMLoc bindingLoc = entry.patternExpr ? entry.patternExpr->getLoc()
-                                           : entry.condExpr->getLoc();
+      SMLoc bindingLoc =
+          entry.patternBindings.empty() || !entry.patternBindings.front().expr
+              ? SMLoc()
+              : entry.patternBindings.front().expr->getLoc();
       if (failed(parseComptimeIfRegion(assumptions, entry.patternBindings,
                                        bindingLoc)))
         return failure();
@@ -4204,34 +4743,37 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
     return success();
   }
 
-  bool hasPatternCondition = llvm::any_of(
-      arms, [](const ArmEntry &arm) { return arm.patternExpr != nullptr; });
-  if (hasPatternCondition) {
-    auto materializeBindings =
-        [&](PatternEmitState &emissionState,
-            ArrayRef<PatternBoundName> bindings) -> LogicalResult {
-      IREmitter emitter = getEmitter();
-      SmallVector<CValue, 4> bindingValues;
-      if (failed(emissionState.getConsumedBindingValues(emitter, bindings,
-                                                        bindingValues)))
-        return failure();
-      for (auto [bindingIndex, binding] : llvm::enumerate(bindings)) {
-        CValue bindingValue =
-            bindingValues.empty() ? binding.value : bindingValues[bindingIndex];
-        if (binding.bindingKind == PatternDeclKind::kVar &&
-            emissionState.rootSubject.getIfRValue() && binding.path &&
-            bindingValues.empty()) {
-          bindingValue = emissionState.getPathValue(
-              emitter, binding.path, binding.expr, /*consume=*/true);
-          if (!bindingValue)
-            return failure();
-        }
-        if (failed(emitPatternBinding(emitter, binding, bindingValue)))
-          return failure();
-      }
-      return success();
-    };
+  bool hasPatternCondition = llvm::any_of(arms, [](const ArmEntry &arm) {
+    return llvm::any_of(arm.clauses, [](const ConditionalClause &clause) {
+      return clause.isPatternMatch();
+    });
+  });
+  bool hasMultipleClauses = llvm::any_of(
+      arms, [](const ArmEntry &arm) { return arm.clauses.size() > 1; });
+  if (hasPatternCondition || hasMultipleClauses) {
+    // Use one shared failure region for the whole clause chain. This avoids
+    // cloning an else suite into a locally unreachable pattern failure when
+    // an earlier Boolean clause can still select it.
+    auto conditionalMatch = HLCF::MatchOp::create(builder, ifLoc, TypeRange(),
+                                                  /*caseRegionsCount=*/1);
+    Block &conditionalCaseBlock =
+        conditionalMatch.getCaseRegions().front().emplaceBlock();
+    Block &conditionalElseBlock =
+        conditionalMatch.getElseRegion().emplaceBlock();
+    builder.setInsertionPointToStart(&conditionalCaseBlock);
 
+    SmallVector<ArmEntry, 8> clauseArms;
+    for (const ArmEntry &arm : arms) {
+      size_t failureIndex = clauseArms.size() + arm.clauses.size();
+      for (auto [index, clause] : llvm::enumerate(arm.clauses)) {
+        clauseArms.push_back({{clause},
+                              arm.bodyCursor,
+                              arm.keywordLoc,
+                              {},
+                              index == arm.clauses.size() - 1,
+                              failureIndex});
+      }
+    }
     auto emitBody = [&](const ArmEntry &entry) -> ParseResult {
       entry.bodyCursor.restore(getLexer());
       if (failed(parseLocalScopeSuite(curIndent)))
@@ -4240,25 +4782,22 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
     };
 
     auto emitArmChain = [&](auto &self, size_t armIndex) -> ParseResult {
-      if (armIndex == arms.size()) {
-        if (elseBodyCursor) {
-          elseBodyCursor->restore(getLexer());
-          if (failed(parseLocalScopeSuite(curIndent)))
-            return failure();
-        }
+      if (armIndex == clauseArms.size()) {
+        HLCF::MatchNextOp::create(builder, ifLoc);
         return success();
       }
 
-      const ArmEntry &arm = arms[armIndex];
-      if (!arm.patternExpr) {
+      const ArmEntry &arm = clauseArms[armIndex];
+      const ConditionalClause &clause = arm.clauses.front();
+      if (!clause.isPatternMatch()) {
         FailureOr<Value> condition = [&]() -> FailureOr<Value> {
           auto emitter = getEmitter();
-          RValue conditionRValue =
-              emitter.emitExprScalarBool(arm.condExpr, EC_BoolCondition);
+          RValue conditionRValue = emitter.emitExprScalarBool(
+              clause.conditionExpr, EC_BoolCondition);
           if (!conditionRValue)
             return failure();
           SRValue conditionValue = emitter.emitSRValue(
-              {conditionRValue, arm.condExpr}, EC_BoolCondition);
+              {conditionRValue, clause.conditionExpr}, EC_BoolCondition);
           if (!conditionValue)
             return failure();
           return Value(conditionValue);
@@ -4272,48 +4811,43 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
         Block &elseBlock = ifOp.getElseRegion().emplaceBlock();
 
         builder.setInsertionPointToStart(&thenBlock);
-        if (failed(emitBody(arm)))
+        if (arm.isFinalClause ? failed(emitBody(arm))
+                              : failed(self(self, armIndex + 1)))
           return failure();
         HLCF::YieldOp::create(builder, arm.keywordLoc);
 
         builder.setInsertionPointToStart(&elseBlock);
-        if (failed(self(self, armIndex + 1)))
+        if (failed(self(self, arm.failureIndex)))
           return failure();
-        HLCF::YieldOp::create(builder, arm.keywordLoc);
+        if (!builder.getInsertionBlock()->mightHaveTerminator())
+          HLCF::YieldOp::create(builder, arm.keywordLoc);
         builder.setInsertionPointAfter(ifOp);
         return success();
       }
 
       CValue subject =
-          getEmitter().emitExprCValue(arm.condExpr, EC_MatchSubject);
+          getEmitter().emitExprCValue(clause.conditionExpr, EC_MatchSubject);
       if (!subject)
         return failure();
-      if (subject.getIfDLValue()) {
-        BValue subjectBValue =
-            getEmitter().emitBValue({subject, arm.condExpr}, EC_MatchSubject);
-        if (!subjectBValue)
-          return failure();
-        subject = subjectBValue;
-      }
-      if (subject.getIfSRValue()) {
-        MRValue subjectMRValue =
-            getEmitter().emitMRValue({subject, arm.condExpr}, EC_MatchSubject);
-        if (!subjectMRValue)
-          return failure();
-        subject = subjectMRValue;
-      }
+      subject = preparePatternSubject(subject, clause.conditionExpr);
+      if (!subject)
+        return failure();
 
       PatternMatchBuilder matchBuilder(*curDeclScope, EC_Type);
       const PatternPath *rootPath =
           matchBuilder.getRootPath(subject.getRValueType());
+      if (failed(checkEnumCaseNamesReadable(matchBuilder, rootPath,
+                                            clause.conditionExpr->getLoc())))
+        return failure();
       SmallVector<const PatternCommand *, 8> commands;
-      if (failed(arm.patternExpr->buildCheckList(matchBuilder, subject,
-                                                 rootPath, commands)))
+      if (failed(clause.patternExpr->buildCheckList(matchBuilder, subject,
+                                                    rootPath, commands)))
         return failure();
 
-      PatternEmitState emissionState{*curDeclScope, subject, rootPath,
-                                     arm.keywordLoc,
-                                     DenseMap<const PatternPath *, CValue>()};
+      PatternEmitState emissionState{
+          *curDeclScope,  getRaiseContext(),
+          subject,        rootPath,
+          arm.keywordLoc, DenseMap<const PatternPath *, CValue>()};
       auto matchOp = HLCF::MatchOp::create(builder, arm.keywordLoc, TypeRange(),
                                            /*caseRegionsCount=*/1);
       Region &caseRegion = matchOp.getCaseRegions().front();
@@ -4328,25 +4862,42 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
         DebugInfo::DIBuilder::ScopeGuard scopeGuard;
         llvm::SaveAndRestore<ASTDecl *> keepDecl(curDeclScope);
         pushChildScope(scopeGuard, keepDecl);
-        if (failed(materializeBindings(emissionState, bindings)) ||
-            failed(emitBody(arm)))
+        if (failed(materializePatternBindings(emissionState, bindings,
+                                              PatternBindingMode::Consume)) ||
+            (arm.isFinalClause ? failed(emitBody(arm))
+                               : failed(self(self, armIndex + 1))))
           return failure();
       }
       HLCF::MatchCompleteOp::create(builder, arm.keywordLoc);
 
       builder.setInsertionPointToStart(&matchElseBlock);
-      if (failed(self(self, armIndex + 1)))
+      if (failed(self(self, arm.failureIndex)))
         return failure();
-      HLCF::YieldOp::create(builder, arm.keywordLoc);
+      if (!builder.getInsertionBlock()->mightHaveTerminator())
+        HLCF::YieldOp::create(builder, arm.keywordLoc);
       builder.setInsertionPointAfter(matchOp);
       return success();
     };
 
     if (failed(emitArmChain(emitArmChain, 0)))
       return failure();
+    HLCF::MatchCompleteOp::create(builder, ifLoc);
+
+    builder.setInsertionPointToStart(&conditionalElseBlock);
+    if (elseBodyCursor) {
+      elseBodyCursor->restore(getLexer());
+      if (failed(parseLocalScopeSuite(curIndent)))
+        return failure();
+    }
+    if (!builder.getInsertionBlock()->mightHaveTerminator())
+      HLCF::YieldOp::create(builder, ifLoc);
+
+    builder.setInsertionPointAfter(conditionalMatch);
     afterCursor.restore(getLexer());
     return success();
   }
+
+  // The simple Boolean-only path uses the existing compact `hlcf.if` form.
 
   struct DeadCodeInfo {
     /// The value of the constant condition.
@@ -4399,7 +4950,8 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
 
   // First condition is evaluated in the parent and becomes the elif operand.
   FailureOr<Value> firstCond =
-      emitConditionExpr(arms.front().condExpr, /*elifCondIndex=*/~0u);
+      emitConditionExpr(arms.front().clauses.front().conditionExpr,
+                        /*elifCondIndex=*/~0u);
   if (failed(firstCond))
     return failure();
 
@@ -4422,7 +4974,7 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
     builder.setInsertionPointToStart(
         &ifOp.getElifRegions()[condRegionIndex].front());
     FailureOr<Value> elifCond =
-        emitConditionExpr(entry.condExpr, condRegionIndex);
+        emitConditionExpr(entry.clauses.front().conditionExpr, condRegionIndex);
     if (failed(elifCond))
       return failure();
     HLCF::IfElifCondYieldOp::create(builder, entry.keywordLoc, *elifCond,
@@ -4454,20 +5006,23 @@ ParseResult StmtParser::parseIf(Location ifLoc, LexerCursor startCursor,
       if (elifCondIndex == ~0u) {
         // First (operand) condition.
         if (condition) {
-          markRegionUnreachable(&ifOp.getElseRegion(), ifLoc);
+          markRegionUnreachable(&ifOp.getElseRegion(), ifLoc,
+                                getRaiseContext());
           for (auto &region : ifOp.getElifRegions())
-            markRegionUnreachable(&region, ifLoc);
+            markRegionUnreachable(&region, ifLoc, getRaiseContext());
         } else {
-          markRegionUnreachable(&ifOp.getThenRegion(), ifLoc);
+          markRegionUnreachable(&ifOp.getThenRegion(), ifLoc,
+                                getRaiseContext());
         }
       } else if (condition) {
         // Additional arm is true: else and later pairs are unreachable.
-        markRegionUnreachable(&ifOp.getElseRegion(), ifLoc);
+        markRegionUnreachable(&ifOp.getElseRegion(), ifLoc, getRaiseContext());
         for (auto &region : ifOp.getElifRegions().slice(elifCondIndex + 2))
-          markRegionUnreachable(&region, ifLoc);
+          markRegionUnreachable(&region, ifLoc, getRaiseContext());
       } else {
         // Additional arm is false: its then is unreachable.
-        markRegionUnreachable(&ifOp.getElifRegions()[elifCondIndex + 1], ifLoc);
+        markRegionUnreachable(&ifOp.getElifRegions()[elifCondIndex + 1], ifLoc,
+                              getRaiseContext());
       }
     }
   }
@@ -5012,10 +5567,9 @@ ParseResult StmtParser::parseDefFnStmt(LexerCursor startCursor,
       numInputs,
       PogMetadataAttr::get(StringAttr::get(ctx), PassingKind::PosOnly));
   auto pogList = PogListAttr::get(ctx, argPogs);
-  auto metadata = FnMetaOriginDataAttr::get(ctx, /*numImplicitOriginDecls=*/0,
-                                            OriginSetAttr::get(ctx, {}),
-                                            /*isNestedOriginsReadOnly=*/false,
-                                            /*definesInteriorOrigins=*/false);
+  auto metadata = FnOriginMetadataAttr::get(
+      ctx, /*numImplicitOriginDecls=*/0, OriginSetAttr::get(ctx, {}),
+      /*definesInteriorOrigins=*/false, NestedOriginAccess::Unrestricted);
   auto funcSig = FuncType::get(valueTypes, metadata, pogList);
   FnTypeGeneratorType signatureType = GeneratorType::get(
       /*inputParamTypes=*/{}, funcSig, PogListAttr::get(ctx));
@@ -5168,10 +5722,13 @@ ParseResult StmtParser::parseVarStmt(LexerCursor startCursor,
   }
 
   if (auto *structDecl = dyn_cast<StructASTDecl>(&getParentDecl());
-      structDecl && structDecl->getOp().isEnum()) {
+      structDecl && structDecl->getOp().isEnumOrUnion()) {
     rejectDecorator();
-    emitError(loc, "enums do not support 'var' fields; store state in a case "
-                   "payload");
+    emitError(loc, structDecl->getOp().isEnum()
+                       ? "enums do not support 'var' fields; use '__union' to "
+                         "store case payloads"
+                       : "unions do not support 'var' fields; store state in "
+                         "a case payload");
     skipUntilIndentation(stmtIndent, /*stopOnSemicolon=*/true);
     StringRef ignoredDocString;
     parseDocString(ignoredDocString);
@@ -5398,12 +5955,14 @@ ParseResult StmtParser::parseAliasDeclStmtBody(LexerCursor startCursor,
   return success();
 }
 
-/// Parse a `struct` or an `__enum` declaration. An enum is a struct whose
-/// state is declared by its cases.
+/// Parse a `struct`, a `__union` or an `__enum` declaration. Union and enum
+/// cases declare the state of their struct.
 ParseResult StmtParser::parseStructStmt(LexerCursor startCursor,
                                         size_t curIndent) {
-  bool isEnum = getToken().is(Token::kw___enum);
-  StringRef kind = isEnum ? "enum" : "struct";
+  Token::Kind keyword = getToken().getKind();
+  bool isEnum = keyword == Token::kw___enum;
+  bool isUnion = keyword == Token::kw___union;
+  StringRef kind = isUnion ? "union" : isEnum ? "enum" : "struct";
 
   // We don't support non-top level structs (yet?).
   bool nestFailure = false;
@@ -5417,7 +5976,7 @@ ParseResult StmtParser::parseStructStmt(LexerCursor startCursor,
     emitTokenError(kind + " inside a function not supported here");
     nestFailure = true;
   }
-  consumeToken(isEnum ? Token::kw___enum : Token::kw_struct);
+  consumeToken(keyword);
 
   SMLoc smLoc;
   StringAttr nameAttr;
@@ -5438,6 +5997,7 @@ ParseResult StmtParser::parseStructStmt(LexerCursor startCursor,
 
   auto newStruct = StructDeclOp::create(builder, loc, nameAttr);
   newStruct.setIsEnum(isEnum);
+  newStruct.setIsUnion(isUnion);
 
   // Skip the body of this definition: go to a token the starts a line at the
   // same indent level (or less) as the current definition.
@@ -5455,17 +6015,21 @@ ParseResult StmtParser::parseStructStmt(LexerCursor startCursor,
   return success();
 }
 
-/// enum_case ::= "case" identifier ["(" expression ("," expression)* [","] ")"]
+/// enum_case  ::= "case" identifier
+/// union_case ::= "case" identifier "(" [type_list] ")"
+/// type_list  ::= expression ("," expression)* [","]
 ///
 /// As for a field, only the name is parsed here: the rest of the line is parsed
-/// when the enum resolves its cases, so that a payload can name any member.
+/// when the enum or union resolves its cases, so that a payload can name any
+/// member.
 ParseResult StmtParser::parseEnumCaseStmt(size_t stmtIndent) {
   LexerCursor caseCursor = getLexer().getCursor();
   consumeToken(Token::kw_case);
 
   if (!getToken().isIdentifier() || getToken().isStartOfLine()) {
     emitError(getTokenLocOrEndOfPreviousLineIfOnNewLine())
-        << "enum case must have the form 'case name' or 'case name(T, ...)'";
+        << getMalformedCaseMessage(
+               cast<StructASTDecl>(getParentDecl()).getOp());
     skipUntilIndentation(stmtIndent, /*stopOnSemicolon=*/true);
     StringRef ignoredDocString;
     parseDocString(ignoredDocString);
@@ -5665,7 +6229,7 @@ ParseResult StmtParser::parseMLIRRegionStmt(LexerCursor startCursor,
 
   if (parseToken(Token::colon, "expected ':' after region argument list"))
     return failure();
-  StmtParser parser(lexer, decl);
+  StmtParser parser(lexer, decl, getRaiseContext());
   return parser.parseLocalScopeSuite(curIndent);
 }
 
@@ -5773,7 +6337,8 @@ static AnyValue emitComprehension(const ComprehensionNode *node, ExprDest &dest,
   // temporary operation so we can find it later.
   auto cursor = LIT::ReturnOp::create(stmtEmitter.getBuilder(), location,
                                       ArrayRef<Value>());
-  IREmitter cursorEmitter(emitter.declScope, OpBuilder(cursor));
+  IREmitter cursorEmitter(emitter.declScope, OpBuilder(cursor),
+                          emitter.getRaiseContext());
   DebugInfo::DIBuilder cursorDIBuilder(emitter.getContext());
   if (shared.diBuilder)
     cursorDIBuilder = shared.diBuilder->copy();
@@ -5911,7 +6476,12 @@ AnyValue ComprehensionNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
 /// Parse a 'suite' production into the declaration specified by `ASTDecl`.
 /// This is the main entrypoint to this file.
 ParseResult ParserBase::parseSuite(ASTDecl &containingDecl) {
-  StmtParser parser(lexer, containingDecl);
+  // If the context is a raising function, then use it as the raiseContext for
+  // the StmtParser.
+  auto fn = dyn_cast<DefASTDecl>(&containingDecl);
+  RaiseContext raiseContext(fn ? fn->getOp() : FnOp());
+  StmtParser parser(lexer, containingDecl,
+                    fn && fn->getOp().isThrows() ? &raiseContext : nullptr);
 
   // Parse the docstring if present.
   parser.parseDocString(containingDecl);

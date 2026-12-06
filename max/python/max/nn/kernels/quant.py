@@ -18,6 +18,10 @@ Each kernel from :mod:`max.nn._graph_ops` is wrapped with
 runs on sharded inputs. :mod:`max.nn.common_layers.quant_ops` dispatches onto these, and the
 on-the-fly quantizers in :mod:`max.nn.common_layers.quant_tensor` call them directly; this module
 imports neither, so both can depend on it.
+
+``quantize_static_scaled_float8`` and ``quantized_matmul`` carry no rule:
+call them on single-device tensors, such as inside
+:func:`~max.functional.call_on_mesh`.
 """
 
 from __future__ import annotations
@@ -45,6 +49,9 @@ from max.nn._graph_ops import (
 )
 from max.nn._graph_ops import dynamic_scaled_matmul as _dynamic_scaled_matmul
 from max.nn._graph_ops import (
+    grouped_dynamic_block_scaled_matmul_amd as _grouped_dynamic_block_scaled_matmul_amd,
+)
+from max.nn._graph_ops import (
     grouped_dynamic_scaled_fp8_matmul as _grouped_dynamic_scaled_fp8_matmul,
 )
 from max.nn._graph_ops import (
@@ -60,11 +67,17 @@ from max.nn._graph_ops import (
     grouped_quantize_dynamic_block_scaled as _grouped_quantize_dynamic_block_scaled,
 )
 from max.nn._graph_ops import (
+    layer_norm_quantize_dynamic_scaled_float8 as _layer_norm_quantize_dynamic_scaled_float8,
+)
+from max.nn._graph_ops import (
     moe_fp8_host_usage_stats as _moe_fp8_host_usage_stats,
 )
 from max.nn._graph_ops import mxfp4_dequant as _mxfp4_dequant
 from max.nn._graph_ops import mxfp8_dequant as _mxfp8_dequant
 from max.nn._graph_ops import nvfp4_dequant as _nvfp4_dequant
+from max.nn._graph_ops import (
+    quantize_block_scaled_with_amax as _quantize_block_scaled_with_amax,
+)
 from max.nn._graph_ops import (
     quantize_dynamic_block_scaled as _quantize_dynamic_block_scaled,
 )
@@ -74,6 +87,18 @@ from max.nn._graph_ops import (
 from max.nn._graph_ops import (
     quantize_dynamic_scaled_float8 as _quantize_dynamic_scaled_float8,
 )
+from max.nn._graph_ops import (
+    quantize_static_scaled_float8 as _quantize_static_scaled_float8,
+)
+from max.nn._graph_ops import (
+    rms_norm_quantize_dynamic_scaled_float8 as _rms_norm_quantize_dynamic_scaled_float8,
+)
+from max.nn._graph_ops import (
+    rms_norm_quantize_dynamic_scaled_float8_dual as _rms_norm_quantize_dynamic_scaled_float8_dual,
+)
+from max.nn._graph_ops.moe_quant import _gated_activation_ops
+from max.nn._graph_ops.quant import quantized_matmul as _quantized_matmul
+from max.nn.activation import GatedActivation
 from max.nn.quant_config import InputScaleSpec, WeightScaleSpec
 from max.tensor.sharding.action import AxisAssignment
 from max.tensor.sharding.cost import P, R
@@ -129,6 +154,28 @@ def _quantize_rule(x: TensorLayout, *extras: Any) -> list[AxisAssignment]:
     is its transpose.
     """
     return _follow_input_rows(x, _transpose2d_placement)
+
+
+def _rms_norm_quantize_rule(
+    x: TensorLayout,
+    gamma: TensorLayout,
+    *extras: Any,
+    **kwargs: Any,
+) -> list[AxisAssignment]:
+    """Sharding rule for the fused RMSNorm + block-scaled FP8 quantize.
+
+    The norm reduces the sum of squares over the whole row, so the rows are
+    the ones :func:`~max.tensor.sharding.rules.rms_norm_rule` allows: a
+    replicated input, or one sharded on a leading (pre-norm) axis. A
+    contraction-sharded input would normalize by a partial sum of squares on
+    each device, so it is left out and the cost model reshards instead. The
+    norm weight is replicated for every placement the activation can take.
+    """
+    leading = range(x.rank - gamma.rank)
+    return [
+        AxisAssignment((axis, R), (axis, _transpose2d_placement(axis)))
+        for axis in (R, *(Sharded(d) for d in leading))
+    ]
 
 
 def _scaled_matmul_rule(
@@ -196,6 +243,28 @@ def _block_scaled_quantize_rule(
 ) -> list[AxisAssignment]:
     """Sharding rule for dynamic block quantization (NVFP4 or MXFP8)."""
     rows = _follow_input_rows(input, lambda placement: placement)
+    if not isinstance(tensor_sf, TensorLayout):
+        return rows
+    return [
+        AxisAssignment((*row.needed_inputs, R), row.outputs) for row in rows
+    ]
+
+
+def _block_scaled_with_amax_rule(
+    input: TensorLayout,
+    block_amax: TensorLayout,
+    tensor_sf: TensorLayout | float = 1.0,
+    sf_vector_size: int = 16,
+) -> list[AxisAssignment]:
+    """Sharding rule for NVFP4 quantization with each block's amax given.
+
+    ``block_amax`` holds one value per block of the input, so it is placed
+    as the input is.
+    """
+    rows = [
+        AxisAssignment((*row.needed_inputs, row.needed_inputs[0]), row.outputs)
+        for row in _follow_input_rows(input, lambda placement: placement)
+    ]
     if not isinstance(tensor_sf, TensorLayout):
         return rows
     return [
@@ -295,6 +364,7 @@ def _nvfp4_grouped_matmul_rule(
     expert_usage_stats_host: TensorLayout,
     out_type: DType = DType.bfloat16,
     estimated_total_m: TensorLayout | None = None,
+    a_row_scales: TensorLayout | None = None,
 ) -> list[AxisAssignment]:
     """Sharding rule for the NVFP4 block-scaled grouped (MoE) matmul."""
     layouts = (
@@ -308,7 +378,9 @@ def _nvfp4_grouped_matmul_rule(
         expert_scales,
         expert_usage_stats_host,
         *((estimated_total_m,) if estimated_total_m is not None else ()),
+        *((a_row_scales,) if a_row_scales is not None else ()),
     )
+    # Per-row scales do not shard with the contraction or output channels.
     metadata = (R,) * (len(layouts) - 4)
     return [
         AxisAssignment((R, R, R, R, *metadata), (R,)),
@@ -324,14 +396,80 @@ def _nvfp4_grouped_matmul_rule(
     ]
 
 
+def _layer_norm_quantize_rule(
+    x: TensorLayout,
+    gamma: TensorLayout,
+    beta: TensorLayout,
+    epsilon: float,
+    input_scale_spec: InputScaleSpec,
+    weight_scale_spec: WeightScaleSpec,
+    *extras: Any,
+    **kwargs: Any,
+) -> list[AxisAssignment]:
+    """Sharding rule for the fused LayerNorm + dynamic FP8 quantize.
+
+    Same placement as :func:`_quantize_rule` -- the FP8 data follows the
+    activation, its block scales are transposed relative to it -- with the two
+    normalization weights replicated, which they are: every rank normalizes
+    with the whole K-wide weight.
+
+    Only leading axes are offered: a norm reduces over the last axis, so a
+    column shard of the activation would have to be resharded first, exactly as
+    :func:`~max.tensor.sharding.rules.norm.layer_norm_rule` requires.
+    """
+    return [
+        AxisAssignment((p, R, R), (p, _transpose2d_placement(p)))
+        for p in (R, Sharded(0))
+    ]
+
+
+def _rms_norm_quantize_dual_rule(
+    x: TensorLayout,
+    gamma: TensorLayout,
+    epsilon: float,
+    input_scale_spec: InputScaleSpec,
+    weight_scale_spec: WeightScaleSpec,
+    *extras: Any,
+    **kwargs: Any,
+) -> list[AxisAssignment]:
+    """Sharding rule for the fused RMSNorm + dynamic FP8 quantize, dual form.
+
+    The dual op hands back the normalized row as well as the FP8 data, so the
+    row and the data both follow the activation and the block scales are
+    transposed relative to them. The normalization weight is replicated:
+    every rank normalizes with the whole K-wide weight.
+
+    Only leading axes are offered, for the reason given in
+    :func:`_layer_norm_quantize_rule`.
+    """
+    return [
+        AxisAssignment((p, R), (p, p, _transpose2d_placement(p)))
+        for p in (R, Sharded(0))
+    ]
+
+
 quantize_dynamic_scaled_float8 = F.functional(
     _quantize_dynamic_scaled_float8, rule=_quantize_rule
+)
+rms_norm_quantize_dynamic_scaled_float8 = F.functional(
+    _rms_norm_quantize_dynamic_scaled_float8, rule=_rms_norm_quantize_rule
+)
+layer_norm_quantize_dynamic_scaled_float8 = F.functional(
+    _layer_norm_quantize_dynamic_scaled_float8,
+    rule=_layer_norm_quantize_rule,
+)
+rms_norm_quantize_dynamic_scaled_float8_dual = F.functional(
+    _rms_norm_quantize_dynamic_scaled_float8_dual,
+    rule=_rms_norm_quantize_dual_rule,
 )
 quantize_dynamic_block_scaled = F.functional(
     _quantize_dynamic_block_scaled, rule=_block_scaled_quantize_rule
 )
 quantize_dynamic_block_scaled_mxfp4 = F.functional(
     _quantize_dynamic_block_scaled_mxfp4, rule=_mxfp4_quantize_rule
+)
+quantize_block_scaled_with_amax = F.functional(
+    _quantize_block_scaled_with_amax, rule=_block_scaled_with_amax_rule
 )
 dynamic_scaled_matmul = F.functional(
     _dynamic_scaled_matmul, rule=_scaled_matmul_rule
@@ -362,20 +500,47 @@ def _silu_quantize_fp8(
     input_spec: InputScaleSpec,
     weight_spec: WeightScaleSpec,
     block_k: int,
-    swiglu_limit: float = 0.0,
+    activation: GatedActivation,
 ) -> tuple[TensorValue, TensorValue]:
-    """Gated SiLU of a ``[gate | up]`` grouped matmul output, FP8 block-quantized.
+    """Applies a gated activation to MoE rows and quantizes them to FP8.
 
-    The graph compiler fuses the activation into the row-bounded quantize, so
-    the rows past ``row_offsets[-1]`` of the EP receive buffer are neither
-    activated nor quantized.
+    Each row of ``x`` holds a gate half followed by an up half. The op
+    applies ``activation`` to the two halves, then quantizes the result as
+    :func:`quantize_dynamic_scaled_float8` does with ``row_offsets``,
+    ``float8_e4m3fn`` output, and float32 scales. Rows at or past
+    ``row_offsets[-1]`` are neither activated nor quantized. The op runs on
+    GPU only.
+
+    Args:
+        x: The gate-up projection, ``[rows, 2 * moe_dim]``, gate half first,
+            with a static width.
+        row_offsets: The rank-1 ``uint32`` grouped-matmul row offsets. The
+            last entry is the number of rows that hold data. The op leaves
+            the output and scale rows at or past that count unwritten.
+        input_spec: The activation scale spec. When it or ``weight_spec`` is
+            blockwise, both must be.
+        weight_spec: The scale spec of the down projection's weight.
+        block_k: The number of columns per scale, a divisor of ``moe_dim``.
+        activation: The ``GatedActivation`` to apply. The op supports the
+            ``"silu"``, ``"silu_post_clamp"``, ``"swigluoai"``, and
+            ``"gelu_tanh"`` activations, and reads their ``limit`` and
+            ``alpha``.
+
+    Returns:
+        A tuple of the ``float8_e4m3fn`` activation, ``[rows, moe_dim]``, and
+        its float32 scales, ``[moe_dim // block_k, rows_padded]``. With
+        blockwise specs, ``rows_padded`` is ``rows`` rounded up to a multiple
+        of 4. Otherwise it is ``rows``.
+
+    Raises:
+        ValueError: If ``activation.gated_activation_fn`` is set.
+        ValueError: If only one of the scale specs is blockwise.
+        ValueError: If ``row_offsets`` is not a rank-1 ``uint32`` tensor.
+        NotImplementedError: If ``activation.fused_activation`` is not
+            ``"silu"``, ``"silu_post_clamp"``, ``"swigluoai"``, or
+            ``"gelu_tanh"``.
     """
-    moe_dim = int(x.shape[1]) // 2
-    gate, up = x[:, :moe_dim], x[:, moe_dim:]
-    if swiglu_limit:
-        gate = ops.min(gate, swiglu_limit)
-        up = ops.min(ops.max(up, -swiglu_limit), swiglu_limit)
-    activated = ops.silu(gate) * up
+    activated = _gated_activation_ops(x, activation)
     return _quantize_dynamic_scaled_float8(
         activated,
         input_spec,
@@ -392,6 +557,10 @@ silu_quantize_fp8 = F.functional(_silu_quantize_fp8)
 
 # Per device only: the expert-parallel chain runs it on each rank's rows.
 grouped_matmul_blocked_swiglu = F.functional(_grouped_matmul_blocked_swiglu)
+# Per device only: tensor-parallel experts run it on each rank's own stack.
+grouped_dynamic_block_scaled_matmul_amd = F.functional(
+    _grouped_dynamic_block_scaled_matmul_amd
+)
 moe_fp8_host_usage_stats = F.functional(_moe_fp8_host_usage_stats)
 
 
@@ -411,6 +580,61 @@ def _grouped_ffn_blockwise_fp8_amd_graph(
     activation_fp32: bool,
     swiglu_limit: float,
 ) -> TensorValue:
+    """Computes a blockwise FP8 MoE feed-forward block on AMD gfx950 GPUs.
+
+    For each expert's rows of ``x``, the op computes the gate/up projection,
+    a SwiGLU, and the down projection, and returns the bf16 output. The
+    gate/up projection writes bf16. The op quantizes the SwiGLU output to
+    FP8, with one scale per 1x128 block, before the down projection.
+
+    The op supports at most 256 experts. ``H`` and ``I`` must be multiples
+    of 512, and ``I`` must be at most 2048.
+
+    Args:
+        x: The ``float8_e4m3fn`` rows grouped by expert,
+            ``[total_tokens, H]``, where ``H`` is the hidden size.
+        x_scales: The ``float32`` scales of ``x``, token-minor,
+            ``[H / 128, max_rows]``, where ``max_rows`` is the row stride.
+        gate_up: The ``float8_e4m3fn`` gate and up weights, ``[gate | up]``,
+            ``[num_experts, 2 * I, H]``, where ``I`` is the expert
+            intermediate size. Pass them in the layout
+            :func:`preshuffle_blockwise_fp8_b` writes.
+        gate_up_scales: The ``float32`` gate/up weight scales,
+            ``[num_experts, 2 * I / 128, H / 128]``.
+        down: The ``float8_e4m3fn`` down weight, ``[num_experts, H, I]``,
+            preshuffled like ``gate_up``.
+        down_scales: The ``float32`` down weight scales,
+            ``[num_experts, H / 128, I / 128]``.
+        expert_start_indices: The rank-1 ``uint32`` row offset where each
+            expert slot starts in ``x``.
+        expert_ids: The rank-1 ``int32`` expert ID of each slot, ``-1`` for
+            an empty slot.
+        usage_stats: The host tensor holding
+            ``[max_tokens_per_expert, num_active_experts]``. The op reads
+            ``num_active_experts``.
+        estimated_total_m: The host scalar estimate of the rows on this GPU.
+            When ``mega_max_rows`` is positive, an estimate at most
+            ``mega_band_m`` selects the decode path.
+        mega_band_m: The largest ``estimated_total_m`` that runs the decode
+            path.
+        mega_max_rows: The most rows this GPU can receive on the decode
+            path. ``0`` disables the decode path. A decode-path call that
+            receives more rows traps on the GPU.
+        activation_fp32: Whether the SwiGLU runs in float32 on the bf16
+            gate/up output. ``False`` runs it in bf16.
+        swiglu_limit: The SwiGLU input clamp. A nonzero value computes
+            ``silu(min(gate, limit)) * clamp(up, -limit, limit)``.
+
+    Returns:
+        The bf16 output, ``[total_tokens, H]``, on the device of ``x``.
+
+    Raises:
+        TypeError: If ``x``, ``gate_up``, or ``down`` is not
+            ``float8_e4m3fn``.
+        TypeError: If a scale tensor is not ``float32``.
+        ValueError: If an operand's rank or shape does not match the
+            ``num_experts``, ``I``, and ``H`` that ``gate_up`` sets.
+    """
     # The counters persist across executions: one buffer per call site,
     # zeroed once at load and never again.
     workspace = ops.buffer_create(
@@ -453,6 +677,25 @@ grouped_ffn_blockwise_fp8_amd = F.functional(
 
 
 def _preshuffle_blockwise_fp8_b(weight: TensorValue) -> TensorValue:
+    """Reorders blockwise-FP8 expert weights for the AMD grouped FFN op.
+
+    Returns the weights in the layout :func:`grouped_ffn_blockwise_fp8_amd`
+    reads as its weight operand. :func:`stack_blockwise_mega_ffn_b` builds
+    the same layout from per-projection checkpoint tensors.
+
+    Args:
+        weight: The row-major expert weights as the checkpoint stores them,
+            ``[E, N, K]``, with one-byte elements. ``N`` must be a multiple of
+            16, and each row of ``K`` elements a multiple of 128 bytes.
+
+    Returns:
+        The reordered weights, with the shape and dtype of ``weight``.
+
+    Raises:
+        ValueError: If ``weight`` is not rank 3.
+        ValueError: If ``N`` is not a multiple of 16, or a row of ``K``
+            elements is not a multiple of 128 bytes.
+    """
     return preshuffle_block_scaled_b(weight, BLOCKWISE_FP8_LANE_BYTES)
 
 
@@ -499,6 +742,8 @@ def _mx_dequant_rule(
 
 
 nvfp4_dequant = F.functional(_nvfp4_dequant, rule=_nvfp4_dequant_rule)
+quantize_static_scaled_float8 = F.functional(_quantize_static_scaled_float8)
+quantized_matmul = F.functional(_quantized_matmul)
 mxfp4_dequant = F.functional(_mxfp4_dequant, rule=_mx_dequant_rule)
 mxfp8_dequant = F.functional(_mxfp8_dequant, rule=_mx_dequant_rule)
 
@@ -507,6 +752,7 @@ __all__ = [
     "dynamic_block_scaled_matmul",
     "dynamic_block_scaled_matmul_amd",
     "dynamic_scaled_matmul",
+    "grouped_dynamic_block_scaled_matmul_amd",
     "grouped_dynamic_scaled_fp8_matmul",
     "grouped_ffn_blockwise_fp8_amd",
     "grouped_matmul_block_scaled",
@@ -517,9 +763,13 @@ __all__ = [
     "mxfp8_dequant",
     "nvfp4_dequant",
     "preshuffle_blockwise_fp8_b",
+    "quantize_block_scaled_with_amax",
     "quantize_dynamic_block_scaled",
     "quantize_dynamic_block_scaled_mxfp4",
     "quantize_dynamic_scaled_float8",
+    "quantize_static_scaled_float8",
+    "quantized_matmul",
+    "rms_norm_quantize_dynamic_scaled_float8",
     "silu_quantize_fp8",
     "stack_blockwise_mega_ffn_b",
 ]

@@ -30,6 +30,7 @@ fields a `std.testing._ffi.CField` annotation that names a different C field
 or the field's C type.
 """
 
+from std.builtin.rebind import downcast
 from std.ffi import external_call
 from std.reflection.type_info import _unqualified_type_name
 from std.sys import align_of, size_of
@@ -175,11 +176,9 @@ def _c_field_decl[T: AnyType]() raises -> Optional[String]:
         # Enable field-type checks for 8-bit types
         comptime if T == UInt8 or T == Int8:
             return None
-        match _c_scalar_name[T]():
-            case .Some(scalar_name):
-                return String(t"{scalar_name} *ptr")
-            case .None:
-                raise Error(t"unexpected SIMD type: {TName}")
+        guard case .some(scalar_name) = _c_scalar_name[T]() else:
+            raise Error(t"unexpected SIMD type: {TName}")
+        return String(t"{scalar_name} *ptr")
 
     comptime if conforms_to(T, _ArrayMarker):
         comptime ElementType = T._cabi_element_type
@@ -187,11 +186,9 @@ def _c_field_decl[T: AnyType]() raises -> Optional[String]:
         # Enable field-type checks for 8-bit types
         comptime if ElementType == UInt8 or ElementType == Int8:
             return None
-        match _c_scalar_name[ElementType]():
-            case .Some(scalar_name):
-                return String(t"{scalar_name} (*ptr)[{T._cabi_length}]")
-            case .None:
-                raise Error(t"unsupported array type: {TName}")
+        guard case .some(scalar_name) = _c_scalar_name[ElementType]() else:
+            raise Error(t"unsupported array type: {TName}")
+        return String(t"{scalar_name} (*ptr)[{T._cabi_length}]")
 
     # Falls back to a mirrored struct, named after its C counterpart (the
     # same convention `struct_checks` uses).
@@ -232,8 +229,12 @@ def _c_field_name[T: AnyType, index: Int]() -> String:
 def struct_checks[T: AnyType]() raises -> String:
     """Returns the reporters for a struct and all of its fields.
 
+    A bare mirror is named verbatim after its C counterpart and spelled
+    `struct <name>` in C. An `AbiTypedefLike` entry supplies its own C name,
+    spelled as is, which covers a struct C only declares through a typedef.
+
     Parameters:
-        T: The Mojo mirror struct.
+        T: The Mojo mirror struct, or an `AbiTypedefLike` entry for one.
 
     Returns:
         One `MOJO_CHECK_CABI_LAYOUT` line, one `MOJO_CHECK_CABI_FIELD` line
@@ -261,7 +262,7 @@ def struct_checks[T: AnyType]() raises -> String:
         )
         var c_type = _cfield_of[T, i]().c_type
         match c_type:
-            case .default:
+            case .default():
                 out += _implied_type_check[types[i]](name, field)
             case _:
                 out += String(
@@ -283,14 +284,14 @@ def _c_type_decl(c_type: CType) raises -> String:
         array type.
 
     Raises:
-        If `c_type` is `.default`, which spells no type.
+        If `c_type` is `.default()`, which spells no type.
     """
     match c_type:
         case .type(name):
             return String(t"{name} *ptr")
         case .array(name, count):
             return String(t"{name} (*ptr)[{count}]")
-        case .default:
+        case .default():
             raise Error("CType.default spells no C type")
 
 
@@ -310,14 +311,12 @@ def _implied_type_check[
                 t" {field})"
             )
         case _:
-            match _c_field_decl[FieldType]():
-                case .Some(decl):
-                    return String(
-                        t"\nMOJO_CHECK_CABI_FIELD_TYPE({name}, struct {name},"
-                        t" {field}, {decl})"
-                    )
-                case .None:
-                    return String()
+            guard case .some(decl) = _c_field_decl[FieldType]() else:
+                return String()
+            return String(
+                t"\nMOJO_CHECK_CABI_FIELD_TYPE({name}, struct {name},"
+                t" {field}, {decl})"
+            )
 
 
 trait AbiTypedefLike:
@@ -382,7 +381,8 @@ def emit_cabi_checks_for(
     Args:
         includes: The headers that declare the C side, each spelled as it
             is included (for example `<netinet/in.h>`).
-        structs: The struct mirrors to check.
+        structs: The struct mirrors to check, bare or as `AbiTypedefLike`
+            entries.
         typedefs: The type aliases to check.
         constants: The constants to check.
 
@@ -435,7 +435,7 @@ struct AbiConstant(TrivialRegisterPassable):
         """
         self.name = name
         self.value = value.cast[.int64]()
-        comptime if case .Some(c_type) = _c_scalar_name[Scalar[dtype]]():
+        comptime if case .some(c_type) = _c_scalar_name[Scalar[dtype]]():
             self.c_type = c_type
         else:
             comptime assert (
@@ -518,7 +518,7 @@ def assert_cabi_struct[T: AnyType]() raises:
     per-field checks, and a `CField` annotation can rename a C field.
 
     Parameters:
-        T: The Mojo mirror struct.
+        T: The Mojo mirror struct, or an `AbiTypedefLike` entry for one.
 
     Raises:
         When the size, alignment, or any field's offset or size differs.
@@ -550,7 +550,8 @@ def assert_cabi_checks_for[
     are the ones that function generates for the same declarations.
 
     Parameters:
-        structs: The struct mirrors to check.
+        structs: The struct mirrors to check, bare or as `AbiTypedefLike`
+            entries.
         typedefs: The type aliases to check.
         constants: The constants to check.
 

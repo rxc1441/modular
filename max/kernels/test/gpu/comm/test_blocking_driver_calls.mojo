@@ -196,6 +196,7 @@ def _spin_and_release(
     """
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def launch[index: Int]() raises {imm ctx0, imm ctx1, imm flag, imm clock}:
         comptime if index == 0:
             _enqueue_spinner(ctx0, flag, clock)
@@ -279,6 +280,10 @@ def _run_round[call: Int](ctx0: DeviceContext[], ctx1: DeviceContext[]) raises:
 
     var collective_error = _spin_and_release(ctx0, ctx1, flag, clock)
     tg.wait()
+    # The coroutine reads the closure's captures, but `TaskGroup` drops the
+    # coroutine's origins (MOCO-771), so nothing else keeps `lane` alive
+    # until the task finishes.
+    _ = lane
     clock.mark("lane: joined")
     if collective_error:
         raise collective_error.take()

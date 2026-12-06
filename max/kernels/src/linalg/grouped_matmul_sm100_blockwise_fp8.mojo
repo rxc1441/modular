@@ -37,11 +37,13 @@ from max.gpu import (
     warp_id as get_warp_id,
 )
 from max.gpu.memory import (
+    async_copy,
     external_memory,
     fence_async_view_proxy,
     fence_mbarrier_init,
 )
 from max.gpu.sync import (
+    async_copy_arrive,
     named_barrier,
     named_barrier_arrive,
     syncwarp,
@@ -109,14 +111,14 @@ comptime ACCUM_LAYOUT = Layout(
 """The whole TMEM allocation as a lane-by-column grid."""
 # 32-bit indices: TMEM addresses are 32-bit, so the layout math that
 # produces view offsets should not widen them.
-comptime AccumTile[accum_type: DType] = TileTensor[
-    accum_type,
+comptime AccumTile = TileTensor[
+    _,
     type_of(ACCUM_LAYOUT),
     MutAnyOrigin,
     Engine=TMemEngine,
     linear_idx_type=DType.uint32,
 ]
-comptime AccumStorage[accum_type: DType] = TMemStorage[accum_type, MutAnyOrigin]
+comptime AccumStorage = TMemStorage[_, MutAnyOrigin]
 comptime FRAGMENT_LANES = 16
 """Lanes of the block a `tmem_16x256b` view covers."""
 
@@ -179,11 +181,11 @@ def matmul_sm100_grouped_blockwise_scaled_fp8_1d2d_kernel[
 ](
     a_tma_op: TMATensorTile[a_type, a_tile_shape, a_desc_shape],
     b_tma_op: TMATensorTile[b_type, b_tile_shape, b_desc_shape],
-    a_offsets: TileTensor[.uint32, a_offsets_layout, ImmutAnyOrigin],
-    expert_ids: TileTensor[.int32, expert_ids_layout, ImmutAnyOrigin],
+    a_offsets: TileTensor[.uint32, a_offsets_layout, ImmAnyOrigin],
+    expert_ids: TileTensor[.int32, expert_ids_layout, ImmAnyOrigin],
     c: TileTensor[c_type, c_layout, MutAnyOrigin],
-    a_scales: TileTensor[a_scales_type, a_scales_layout, ImmutAnyOrigin],
-    b_scales: TileTensor[b_scales_type, b_scales_layout, ImmutAnyOrigin],
+    a_scales: TileTensor[a_scales_type, a_scales_layout, ImmAnyOrigin],
+    b_scales: TileTensor[b_scales_type, b_scales_layout, ImmAnyOrigin],
     num_iters: Int32,
     epilogue_fn: EpilogueFnType,
 ):
@@ -267,11 +269,11 @@ def matmul_sm100_grouped_blockwise_scaled_fp8_1d2d_kernel[
     ]
 
     var a_smem = rebind[
-        MutPointer[Scalar[a_type], MutAnyOrigin, address_space=.SHARED]
+        MutPointer[Scalar[a_type], MutAnyOrigin, address_space=.shared]
     ](
         external_memory[
             Scalar[a_type],
-            address_space=.SHARED,
+            address_space=.shared,
             alignment=128,
             name="tmem_test_dynamic_shared_memory",
         ]()
@@ -399,7 +401,7 @@ def matmul_sm100_grouped_blockwise_scaled_fp8_1d2d_kernel[
                 )
             )
             var c_frag_temp = stack_allocation[
-                dtype=accum_type, address_space=.LOCAL
+                dtype=accum_type, address_space=.local
             ](FragRegs)
             c_frag_temp.copy_from(frag_view)
 
@@ -538,16 +540,16 @@ def grouped_matmul_sm100_blockwise_scaled_fp8[
     *,
     config: MatmulConfig[a_type, b_type, c_type, transpose_b],
 ](
-    c: TileTensor[mut=True, c_type, address_space=.GENERIC, ...],
-    a: TileTensor[mut=False, a_type, address_space=.GENERIC, ...],
-    b: TileTensor[mut=False, b_type, address_space=.GENERIC, ...],
-    a_scales: TileTensor[mut=False, a_scales_type, address_space=.GENERIC, ...],
-    b_scales: TileTensor[mut=False, b_scales_type, address_space=.GENERIC, ...],
+    c: TileTensor[mut=True, c_type, address_space=.generic, ...],
+    a: TileTensor[mut=False, a_type, address_space=.generic, ...],
+    b: TileTensor[mut=False, b_type, address_space=.generic, ...],
+    a_scales: TileTensor[mut=False, a_scales_type, address_space=.generic, ...],
+    b_scales: TileTensor[mut=False, b_scales_type, address_space=.generic, ...],
     a_offsets: TileTensor[
-        mut=False, a_offsets_type, address_space=.GENERIC, ...
+        mut=False, a_offsets_type, address_space=.generic, ...
     ],
     expert_ids: TileTensor[
-        mut=False, expert_ids_type, address_space=.GENERIC, ...
+        mut=False, expert_ids_type, address_space=.generic, ...
     ],
     max_num_tokens_per_expert: Int,
     num_active_experts: Int,
@@ -625,16 +627,16 @@ def grouped_matmul_sm100_blockwise_scaled_fp8[
     *,
     config: MatmulConfig[a_type, b_type, c_type, transpose_b],
 ](
-    c: TileTensor[mut=True, c_type, address_space=.GENERIC, ...],
-    a: TileTensor[mut=False, a_type, address_space=.GENERIC, ...],
-    b: TileTensor[mut=False, b_type, address_space=.GENERIC, ...],
-    a_scales: TileTensor[mut=False, a_scales_type, address_space=.GENERIC, ...],
-    b_scales: TileTensor[mut=False, b_scales_type, address_space=.GENERIC, ...],
+    c: TileTensor[mut=True, c_type, address_space=.generic, ...],
+    a: TileTensor[mut=False, a_type, address_space=.generic, ...],
+    b: TileTensor[mut=False, b_type, address_space=.generic, ...],
+    a_scales: TileTensor[mut=False, a_scales_type, address_space=.generic, ...],
+    b_scales: TileTensor[mut=False, b_scales_type, address_space=.generic, ...],
     a_offsets: TileTensor[
-        mut=False, a_offsets_type, address_space=.GENERIC, ...
+        mut=False, a_offsets_type, address_space=.generic, ...
     ],
     expert_ids: TileTensor[
-        mut=False, expert_ids_type, address_space=.GENERIC, ...
+        mut=False, expert_ids_type, address_space=.generic, ...
     ],
     max_num_tokens_per_expert: Int,
     num_active_experts: Int,
@@ -704,16 +706,16 @@ def _grouped_matmul_sm100_blockwise_scaled_fp8_impl[
     config: MatmulConfig[a_type, b_type, c_type, transpose_b],
     has_epilogue_fn: Bool,
 ](
-    c: TileTensor[mut=True, c_type, address_space=.GENERIC, ...],
-    a: TileTensor[mut=False, a_type, address_space=.GENERIC, ...],
-    b: TileTensor[mut=False, b_type, address_space=.GENERIC, ...],
-    a_scales: TileTensor[mut=False, a_scales_type, address_space=.GENERIC, ...],
-    b_scales: TileTensor[mut=False, b_scales_type, address_space=.GENERIC, ...],
+    c: TileTensor[mut=True, c_type, address_space=.generic, ...],
+    a: TileTensor[mut=False, a_type, address_space=.generic, ...],
+    b: TileTensor[mut=False, b_type, address_space=.generic, ...],
+    a_scales: TileTensor[mut=False, a_scales_type, address_space=.generic, ...],
+    b_scales: TileTensor[mut=False, b_scales_type, address_space=.generic, ...],
     a_offsets: TileTensor[
-        mut=False, a_offsets_type, address_space=.GENERIC, ...
+        mut=False, a_offsets_type, address_space=.generic, ...
     ],
     expert_ids: TileTensor[
-        mut=False, expert_ids_type, address_space=.GENERIC, ...
+        mut=False, expert_ids_type, address_space=.generic, ...
     ],
     max_num_tokens_per_expert: Int,
     num_active_experts: Int,
@@ -832,15 +834,6 @@ def _grouped_matmul_sm100_blockwise_scaled_fp8_impl[
     ]
 
     ctx.enqueue_function[kernel](
-        GridBlockLaunchConfig(
-            grid_dim=(
-                ceildiv(N, BN),
-                ceildiv(max_num_tokens_per_expert, BM),
-                num_active_experts,
-            ),
-            block_dim=(block_dim),
-            shared_mem_bytes=smem_use,
-        ),
         a_tma_op,
         b_tma_op,
         a_offsets.as_unsafe_any_origin(),
@@ -849,6 +842,15 @@ def _grouped_matmul_sm100_blockwise_scaled_fp8_impl[
         a_scales.as_unsafe_any_origin(),
         b_scales.as_unsafe_any_origin(),
         Int32(ceildiv(K, BK)),
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(
+                ceildiv(N, BN),
+                ceildiv(max_num_tokens_per_expert, BM),
+                num_active_experts,
+            ),
+            block_dim=(block_dim),
+            shared_mem_bytes=smem_use,
+        ),
         host_args=(epilogue_fn,),
     )
 
@@ -889,27 +891,25 @@ def _get_accumulator_size[
 
 
 @inline(.always)
-def _tile_fits_full_tma[
+def _a_scales_tile_fits_tma[
     a_scales_type: DType, BM: Int
 ](m_tile_global_start: Int, total_m: Int) -> Bool:
-    """Whether a full BM-row A/a_scales TMA is safe for this tile.
+    """Whether the `a_scales` TMA can load this tile's BM-entry strip.
 
-    The bound is the A buffer, not the current expert. A tile may read BM rows
-    past this expert's end into the next expert's rows: that read is in-bounds
-    as long as the whole BM strip lies within total_m, and the epilogue masks
-    the over-read rows with m < M (per-expert count) so they are never written.
-    The next expert's own tile recomputes them correctly. That makes the
-    expert boundary irrelevant to safety and lets small-M-per-expert decode
-    tiles keep the fast TMA path instead of falling onto the partial copy.
+    A itself always loads by TMA: its row stride is K bytes, and rows past
+    the A buffer read as zeros. A tile may also read BM rows past this
+    expert's end into the next expert's rows; the epilogue masks them with
+    m < M (per-expert count), so they are never written.
 
-    Three conditions must hold:
-      * the full BM-row strip stays within total_m, so the TMA load and the
-        matching a_scales strip never read past the A buffer,
+    The scales TMA needs more:
+      * the strip stays within total_m, so it never reads past the buffer,
       * m_tile_global_start is aligned (column offset within a K row), and
       * total_m is aligned, since it is the K-row stride: at any K>0 the scales
         byte offset is k * total_m * size_of(scales), which is only 16-byte
-        aligned when the stride itself is. Misalignment faults with
-        ILLEGAL_INSTRUCTION.
+        aligned when the stride itself is.
+    Either misalignment faults with ILLEGAL_INSTRUCTION on B200, the start
+    row included. When the scales TMA cannot take the strip, the producer
+    warp copies it.
     """
     comptime SCALES_M_ALIGN = 16 // size_of[a_scales_type]()
     return (
@@ -920,79 +920,53 @@ def _tile_fits_full_tma[
 
 
 @inline(.always)
-def _copy_partial_a_tile_blockwise_from_gmem[
-    a_type: DType,
+def _copy_a_scales_strip_from_gmem[
     a_scales_type: DType,
-    a_gmem_layout: TensorLayout,
     a_scales_gmem_layout: TensorLayout,
     *,
-    block_tile_shape: Coord[Int, Int, Int],
-    a_swizzle: TensorMapSwizzle,
+    BM: Int,
 ](
-    a_gmem: TileTensor[a_type, a_gmem_layout, ImmutAnyOrigin],
     a_scales_gmem: TileTensor[
-        a_scales_type, a_scales_gmem_layout, ImmutAnyOrigin
+        a_scales_type, a_scales_gmem_layout, ImmAnyOrigin
     ],
-    a_smem_tile: TileTensor[mut=True, a_type, address_space=.SHARED, ...],
     a_scales_smem_tile: TileTensor[
-        mut=True, a_scales_type, address_space=.SHARED, ...
+        mut=True, a_scales_type, address_space=.shared, ...
     ],
     expert_end_row: Int,
     m_tile_global_start: Int,
     iter_idx: Int,
+    stage_mbar: MutPointer[Int64, _, address_space=.shared],
 ):
-    """Cooperative warp copy of A and matching `a_scales` strip from gmem into
-    SMEM. Used when the full-width TMA load is ineligible: the final
-    buffer-tail tile whose BM-row strip would run past total_m, or a misaligned
-    scale stride that the scales TMA cannot address. Rows at or past the current
-    expert's end are zeroed so MMA still sees a full BM×BK tile without reading
-    past the activation buffer; the epilogue masks those rows, so the fill only
-    needs to be safe, not exact. Writes go to the physical SMEM offset produced
-    by `make_swizzle` so the MMA descriptor's swizzle XOR reads back the value
-    we just stored. All lanes of the calling warp must execute this."""
-    comptime assert a_gmem.rank == a_scales_gmem.rank == 2
-    comptime assert a_gmem.flat_rank == a_scales_gmem.flat_rank == 2
-    comptime assert a_scales_smem_tile.flat_rank == 2
+    """Warp copy of the BM-entry `a_scales` strip of one K block into SMEM.
+    Rows at or past the current expert's end are zeroed. All lanes of the
+    calling warp must execute this.
 
-    comptime BM = block_tile_shape[0]
-    comptime BK = block_tile_shape[2]
-    comptime a_sw = make_swizzle[a_type, a_swizzle]()
-    comptime VEC = 16 // size_of[a_type]()
-    comptime CHUNKS_PER_ROW = BK // VEC
-    comptime TOTAL_CHUNKS = BM * CHUNKS_PER_ROW
-    comptime assert (
-        BK % VEC == 0 and TOTAL_CHUNKS % WARP_SIZE == 0
-    ), "partial-tile copy expects BK*BM aligned to 16-byte chunks per warp"
-    comptime assert (
-        BM % WARP_SIZE == 0
-    ), "partial-tile scales copy assumes BM is a multiple of WARP_SIZE"
-    comptime CHUNKS_PER_LANE = TOTAL_CHUNKS // WARP_SIZE
+    With 4-byte scales the copies are asynchronous and `stage_mbar` tracks
+    them, so the warp does not wait for a global load before it issues the
+    stage's TMAs. Each K block would otherwise cost one global load latency.
+    """
+    comptime assert a_scales_gmem.flat_rank == a_scales_smem_tile.flat_rank == 2
     var lane = lane_id()
-    var zero_vec = SIMD[a_type, VEC](0)
-
-    var a_smem_flat = a_smem_tile.reshape(row_major[BM * BK]())
-    comptime for i in range(CHUNKS_PER_LANE):
-        var chunk = i * WARP_SIZE + lane
-        var row = chunk // CHUNKS_PER_ROW
-        var k0 = (chunk % CHUNKS_PER_ROW) * VEC
-        var g_row = m_tile_global_start + row
-        var av = zero_vec
-        if g_row < expert_end_row:
-            av = a_gmem.load[width=VEC, alignment=align_of[a_type]()](
-                (g_row, iter_idx * BK + k0)
-            )
-        a_smem_flat.store[alignment=align_of[a_type]()](
-            (Int(a_sw(Int32(row * BK + k0))),), av
-        )
-
-    # a_scales: BM scalars total; each lane writes one row per outer iteration.
-    comptime for i in range(BM // WARP_SIZE):
+    comptime for i in range(ceildiv(BM, WARP_SIZE)):
         var row = i * WARP_SIZE + lane
-        var g_row = m_tile_global_start + row
-        var sv = Scalar[a_scales_type](0)
-        if g_row < expert_end_row:
-            sv = a_scales_gmem[iter_idx, g_row]
-        a_scales_smem_tile[0, row] = sv
+        if row < BM:
+            var g_row = m_tile_global_start + row
+            comptime if size_of[a_scales_type]() == 4:
+                var in_expert = g_row < expert_end_row
+                async_copy[4, fill=Scalar[a_scales_type](0)](
+                    a_scales_gmem.ptr_at_offset(
+                        Coord(iter_idx, min(g_row, expert_end_row - 1))
+                    ).unsafe_address_space_cast[.global](),
+                    a_scales_smem_tile.ptr_at_offset(Coord(0, row)),
+                    src_size=Int32(4) if in_expert else 0,
+                )
+            else:
+                var sv = Scalar[a_scales_type](0)
+                if g_row < expert_end_row:
+                    sv = a_scales_gmem[iter_idx, g_row]
+                a_scales_smem_tile[0, row] = sv
+    comptime if size_of[a_scales_type]() == 4:
+        async_copy_arrive(stage_mbar)
 
 
 @inline(.always)
@@ -1008,6 +982,7 @@ def load_AB[
     a_scales_desc_shape: Coord,
     num_pipeline_stages: Int,
     expert_ids_layout: TensorLayout,
+    a_scales_gmem_layout: TensorLayout,
     /,
     *,
     a_smem_layout_t: TensorLayout,
@@ -1027,10 +1002,10 @@ def load_AB[
         a_scales_tile_shape,
         a_scales_desc_shape,
     ],
-    a_smem_base: MutPointer[Scalar[a_type], _, address_space=.SHARED],
-    b_smem_base: MutPointer[Scalar[b_type], _, address_space=.SHARED],
+    a_smem_base: MutPointer[Scalar[a_type], _, address_space=.shared],
+    b_smem_base: MutPointer[Scalar[b_type], _, address_space=.shared],
     a_scales_smem_base: MutPointer[
-        Scalar[a_scales_type], _, address_space=.SHARED
+        Scalar[a_scales_type], _, address_space=.shared
     ],
     load_mma_pipeline: ProducerConsumerPipeline[num_pipeline_stages],
     peer_cta_coord: Tuple[Int, Int, Int],
@@ -1040,14 +1015,22 @@ def load_AB[
     iter_idx: Int,
     elect_one_cta: Bool,
     scheduler: TileScheduler,
-    expert_ids: TileTensor[.int32, expert_ids_layout, ImmutAnyOrigin],
+    expert_ids: TileTensor[.int32, expert_ids_layout, ImmAnyOrigin],
+    a_scales_gmem: TileTensor[
+        a_scales_type, a_scales_gmem_layout, ImmAnyOrigin
+    ],
+    scales_by_warp: Bool,
+    expert_end_row: Int,
+    fence_scales: Bool,
 ):
     """Issues multicast TMA loads for A, B, and A scales into the producer stage of the load-MMA pipeline.
 
     Waits for the consumer (MMA) to release the buffer, then launches
     async multicast TMA copies of A, B, and the matching A scales strip
     into the current pipeline stage's SMEM and signals completion through
-    the stage's mbarrier.
+    the stage's mbarrier. When `scales_by_warp` is set, the calling warp
+    copies the A scales strip instead, for tiles the scales TMA cannot take
+    (see `_a_scales_tile_fits_tma`).
 
     Parameters:
         a_type: Element dtype of the A activation operand (inferred).
@@ -1065,6 +1048,8 @@ def load_AB[
             stages (inferred).
         expert_ids_layout: Layout of the expert-IDs mapping tensor
             (inferred).
+        a_scales_gmem_layout: Layout of the A per-block scales tensor in
+            global memory (inferred).
         a_smem_layout_t: Type of the SMEM layout of the A tile buffer.
         a_smem_layout: SMEM layout of the A tile buffer.
         b_smem_layout_t: Type of the SMEM layout of the B tile buffer.
@@ -1096,6 +1081,14 @@ def load_AB[
         scheduler: Tile scheduler tracking the current group and work
             tile.
         expert_ids: Mapping from group index to expert row offset in B.
+        a_scales_gmem: A per-block scales tensor in global memory, read
+            by the warp copy when `scales_by_warp` is set.
+        scales_by_warp: Whether the calling warp copies the A scales strip
+            instead of the scales TMA.
+        expert_end_row: Global row index one past the last row of the
+            current expert; the warp copy zeroes the scales at or past it.
+        fence_scales: Whether an earlier tile of this CTA took the warp
+            copy, so a scales TMA must fence first.
     """
     comptime BM = block_tile_shape[0]
     comptime BN = block_tile_shape[1]
@@ -1110,9 +1103,9 @@ def load_AB[
     comptime b_expected_bytes = b_smem_layout_t.static_product * size_of[
         b_type
     ]()
-    comptime a_scales_expected_bytes = (
-        a_scales_smem_layout_t.static_product * size_of[a_scales_type]()
-    )
+    comptime a_scales_expected_bytes = _idx_product[
+        a_scales_desc_shape
+    ]() * size_of[a_scales_type]()
     # Leader CTAs expect SMEM from itself and their peers
     comptime expected_bytes = cta_group * (
         a_expected_bytes + b_expected_bytes + a_scales_expected_bytes
@@ -1124,8 +1117,8 @@ def load_AB[
     comptime a_tma_load_size = _idx_product[a_desc_shape]()
     comptime b_tma_load_size = _idx_product[b_desc_shape]()
     comptime a_scales_tma_load_size = _idx_product[a_scales_desc_shape]()
-    comptime a_tma_rows = a_desc_shape.element_types[0].static_value
-    comptime b_tma_rows = b_desc_shape.element_types[0].static_value
+    comptime a_tma_rows = a_desc_shape.Ts[0].static_value
+    comptime b_tma_rows = b_desc_shape.Ts[0].static_value
 
     var stage = load_mma_pipeline.producer_stage()
 
@@ -1173,9 +1166,33 @@ def load_AB[
     )
     var tma_mbar = load_mma_pipeline.producer_mbar(stage)
 
+    # The peer CTA of a pair would not see this warp's writes.
+    comptime assert cta_group == 1, "the scales warp copy assumes one CTA"
+    if scales_by_warp:
+        _copy_a_scales_strip_from_gmem[BM=BM](
+            a_scales_gmem,
+            a_scales_smem_tile,
+            expert_end_row,
+            work_tile_coord[0],
+            iter_idx,
+            tma_mbar[0].unsafe_ptr(),
+        )
+        syncwarp()
+
+    if not scales_by_warp and fence_scales:
+        # An earlier tile's warp copy wrote this slot, and its copies have
+        # landed. Each lane fences its own generic writes before the
+        # async-proxy write below.
+        fence_async_view_proxy()
+
     if elect_one_sync():
         if elect_one_cta:
-            tma_mbar[0].expect_bytes(Int32(expected_bytes))
+            tma_mbar[0].expect_bytes(
+                Int32(
+                    expected_bytes
+                    - (a_scales_expected_bytes if scales_by_warp else 0)
+                )
+            )
 
         a_tma_op.async_multicast_load[cta_group](
             a_smem_slice,
@@ -1191,192 +1208,12 @@ def load_AB[
             b_multicast_mask,
         )
 
-        a_scales_tma_op.async_copy[cta_group](
-            a_scales_smem_tile,
-            tma_mbar[0],
-            (work_tile_coord[0], iter_idx),
-        )
-
-
-@inline(.always)
-def load_AB_partial[
-    a_type: DType,
-    b_type: DType,
-    a_scales_type: DType,
-    b_tile_shape: Coord,
-    b_desc_shape: Coord,
-    num_pipeline_stages: Int,
-    expert_ids_layout: TensorLayout,
-    a_gmem_layout: TensorLayout,
-    a_scales_gmem_layout: TensorLayout,
-    /,
-    *,
-    a_smem_layout_t: TensorLayout,
-    a_smem_layout: a_smem_layout_t,
-    b_smem_layout_t: TensorLayout,
-    b_smem_layout: b_smem_layout_t,
-    a_scales_smem_layout_t: TensorLayout,
-    a_scales_smem_layout: a_scales_smem_layout_t,
-    block_tile_shape: Coord[Int, Int, Int],
-    cta_group: Int = 1,
-    a_swizzle: TensorMapSwizzle = TensorMapSwizzle.SWIZZLE_NONE,
-](
-    a_gmem: TileTensor[a_type, a_gmem_layout, ImmutAnyOrigin],
-    a_scales_gmem: TileTensor[
-        a_scales_type, a_scales_gmem_layout, ImmutAnyOrigin
-    ],
-    b_tma_op: TMATensorTile[b_type, b_tile_shape, b_desc_shape],
-    a_smem_base: MutPointer[Scalar[a_type], _, address_space=.SHARED],
-    b_smem_base: MutPointer[Scalar[b_type], _, address_space=.SHARED],
-    a_scales_smem_base: MutPointer[
-        Scalar[a_scales_type], _, address_space=.SHARED
-    ],
-    load_mma_pipeline: ProducerConsumerPipeline[num_pipeline_stages],
-    peer_cta_coord: Tuple[Int, Int, Int],
-    work_tile_coord: Tuple[Int, Int],
-    b_multicast_mask: UInt16,
-    iter_idx: Int,
-    elect_one_cta: Bool,
-    scheduler: TileScheduler,
-    expert_ids: TileTensor[.int32, expert_ids_layout, ImmutAnyOrigin],
-    expert_end_row: Int,
-    m_tile_global_start: Int,
-):
-    """Sibling to `load_AB` for tiles the full-TMA path can't handle: fills A
-    and `a_scales` SMEM via a cooperative warp copy from gmem and issues TMA
-    only for B.
-
-    Parameters:
-        a_type: Element dtype of the A activation operand (inferred).
-        b_type: Element dtype of the B weight operand (inferred).
-        a_scales_type: Element dtype of the A per-block scales (inferred).
-        b_tile_shape: Shape of each B TMA tile copy (inferred).
-        b_desc_shape: Descriptor shape of the B TMA tensor (inferred).
-        num_pipeline_stages: Number of load-MMA pipeline buffer stages
-            (inferred).
-        expert_ids_layout: Layout of the expert-IDs mapping tensor
-            (inferred).
-        a_gmem_layout: Layout of the A activation tensor in global memory
-            (inferred).
-        a_scales_gmem_layout: Layout of the A per-block scales tensor in
-            global memory (inferred).
-        a_smem_layout_t: Type of the SMEM layout of the A tile buffer.
-        a_smem_layout: SMEM layout of the A tile buffer.
-        b_smem_layout_t: Type of the SMEM layout of the B tile buffer.
-        b_smem_layout: SMEM layout of the B tile buffer.
-        a_scales_smem_layout_t: Type of the SMEM layout of the A scales
-            strip.
-        a_scales_smem_layout: SMEM layout of the A scales strip.
-        block_tile_shape: Block tile shape as (BM, BN, BK).
-        cta_group: CTA group size, 1 or 2 (defaults to 1).
-        a_swizzle: Swizzle mode for the A SMEM buffer, used to compute
-            physical store offsets in the cooperative warp copy (defaults
-            to `SWIZZLE_NONE`).
-
-    Args:
-        a_gmem: A activation tensor in global memory, read by the
-            cooperative warp copy.
-        a_scales_gmem: A per-block scales tensor in global memory, read by
-            the cooperative warp copy.
-        b_tma_op: TMA descriptor for loading B weight tiles.
-        a_smem_base: Base pointer to the A SMEM buffer.
-        b_smem_base: Base pointer to the B SMEM buffer.
-        a_scales_smem_base: Base pointer to the A scales SMEM buffer.
-        load_mma_pipeline: Producer-consumer pipeline between load and MMA
-            warps.
-        peer_cta_coord: Peer CTA coordinates as (peer_id, mma_coord_m,
-            mma_coord_n).
-        work_tile_coord: Work tile coordinates as (m, n).
-        b_multicast_mask: Multicast mask selecting CTAs for B TMA loads.
-        iter_idx: K-iteration index of the current tile.
-        elect_one_cta: Whether this CTA is the elected leader for the
-            cluster.
-        scheduler: Tile scheduler tracking the current group and work
-            tile.
-        expert_ids: Mapping from group index to expert row offset in B.
-        expert_end_row: Global row index one past the last row of the
-            current expert; rows at or past it are zeroed during the
-            cooperative copy.
-        m_tile_global_start: Global M-row start of the current tile within
-            the A buffer.
-    """
-    comptime assert a_gmem.rank == a_scales_gmem.rank == 2
-    comptime assert a_gmem.flat_rank == a_scales_gmem.flat_rank == 2
-    comptime assert expert_ids.rank == expert_ids.flat_rank == 1
-
-    # `expect_bytes` below only accounts for B's TMA; A is populated by the
-    # calling warp under a `syncwarp` + `fence_async_view_proxy`. A peer CTA
-    # in a cluster would see A unsynchronised on the multicast path.
-    comptime assert (
-        cta_group == 1
-    ), "load_AB_partial assumes a single-CTA consumer"
-    comptime BN = block_tile_shape[1]
-    comptime BK = block_tile_shape[2]
-
-    comptime b_expected_bytes = b_smem_layout_t.static_product * size_of[
-        b_type
-    ]()
-    comptime b_tma_load_size = _idx_product[b_desc_shape]()
-    comptime b_tma_rows = b_desc_shape.element_types[0].static_value
-
-    var stage = load_mma_pipeline.producer_stage()
-
-    # Wait until MMA (consumer) has used the buffer.
-    load_mma_pipeline.wait_consumer()
-
-    var expert_id = expert_ids[Int(scheduler.current_group_idx)]
-    var b_gmem_slice_coord_vec = type_of(expert_id)(
-        peer_cta_coord[1] * b_tma_rows
-        + peer_cta_coord[0] * BN
-        + work_tile_coord[1]
-    ) + expert_id * type_of(expert_id)(scheduler.static_MN)
-    comptime assert b_gmem_slice_coord_vec.length == 1
-    var b_gmem_slice_coord = Int(b_gmem_slice_coord_vec[0])
-
-    comptime a_smem_tile_size = a_smem_layout_t.static_product
-    comptime b_smem_tile_size = b_smem_layout_t.static_product
-    comptime a_scales_smem_tile_size = a_scales_smem_layout_t.static_product
-
-    var a_smem_tile = TileTensor(
-        a_smem_base.unsafe_offset(Int(stage) * a_smem_tile_size),
-        a_smem_layout,
-    )
-    var a_scales_smem_tile = TileTensor(
-        a_scales_smem_base.unsafe_offset(Int(stage) * a_scales_smem_tile_size),
-        a_scales_smem_layout,
-    )
-    var b_smem_slice = TileTensor(
-        b_smem_base.unsafe_offset(Int(stage) * b_smem_tile_size).unsafe_offset(
-            peer_cta_coord[1] * b_tma_load_size
-        ),
-        b_smem_layout,
-    )
-    var tma_mbar = load_mma_pipeline.producer_mbar(stage)
-
-    _copy_partial_a_tile_blockwise_from_gmem[
-        block_tile_shape=block_tile_shape,
-        a_swizzle=a_swizzle,
-    ](
-        a_gmem,
-        a_scales_gmem,
-        a_smem_tile,
-        a_scales_smem_tile,
-        expert_end_row,
-        m_tile_global_start,
-        iter_idx,
-    )
-    syncwarp()
-    if elect_one_sync():
-        if elect_one_cta:
-            tma_mbar[0].expect_bytes(Int32(cta_group * b_expected_bytes))
-        # Order the cooperative SMEM writes before the async-proxy TMA.
-        fence_async_view_proxy()
-        b_tma_op.async_multicast_load[cta_group](
-            b_smem_slice,
-            tma_mbar[0],
-            (iter_idx * BK, b_gmem_slice_coord),
-            b_multicast_mask,
-        )
+        if not scales_by_warp:
+            a_scales_tma_op.async_copy[cta_group](
+                a_scales_smem_tile,
+                tma_mbar[0],
+                (work_tile_coord[0], iter_idx),
+            )
 
 
 @inline(.always)
@@ -1397,10 +1234,10 @@ def multi_stage_reg_epilogue[
     num_output_warps: Int,
     c_swizzle: TensorMapSwizzle,
 ](
-    c_upper_main_tile: TileTensor[accum_type, _, _, address_space=.LOCAL, ...],
-    c_lower_main_tile: TileTensor[accum_type, _, _, address_space=.LOCAL, ...],
+    c_upper_main_tile: TileTensor[accum_type, _, _, address_space=.local, ...],
+    c_lower_main_tile: TileTensor[accum_type, _, _, address_space=.local, ...],
     c_smem_base: MutPointer[
-        Scalar[c_type], MutAnyOrigin, address_space=.SHARED
+        Scalar[c_type], MutAnyOrigin, address_space=.shared
     ],
     c_tma_op: TMATensorTile[c_type, c_tile_shape, c_desc_shape],
     c: TileTensor[mut=True, c_type, ...],
@@ -1651,6 +1488,170 @@ def multi_stage_reg_epilogue[
 
 
 @inline(.always)
+def _promote_and_store_swapped[
+    pipeline_stages: Int,
+    num_accum_pipeline_stages: Int,
+    c_type: DType,
+    c_layout: TensorLayout,
+    a_scales_type: DType,
+    b_scales_type: DType,
+    b_scales_layout: TensorLayout,
+    expert_ids_layout: TensorLayout,
+    /,
+    *,
+    block_tile_shape: Coord[Int, Int, Int],
+    CLUSTER_SIZE: Int32,
+    stage_stride_cols: Int,
+    a_scales_stage_stride: Int,
+](
+    c: TileTensor[c_type, c_layout, MutAnyOrigin],
+    b_scales: TileTensor[b_scales_type, b_scales_layout, ImmAnyOrigin],
+    b_scales_n: Int,
+    a_scales_smem_base: MutPointer[
+        Scalar[a_scales_type], _, address_space=.shared
+    ],
+    mut mma_output_pipeline: ProducerConsumerPipeline[
+        num_accum_pipeline_stages
+    ],
+    tmem_addr: UInt32,
+    mut load_mma_pipeline: ProducerConsumerPipeline[pipeline_stages],
+    work_tile_coord: Tuple[Int, Int],
+    num_k_iters: Int,
+    expert_ids: TileTensor[.int32, expert_ids_layout, ImmAnyOrigin],
+    scheduler: TileScheduler,
+):
+    """Accumulates one swapped-AB tile over K and stores its rows of C.
+
+    With AB swapped the accumulator holds the tile's `BN` weight rows on TMEM
+    lanes and its `BM` token rows on columns, so each epilogue thread owns
+    one column of C. Per K block it scales its `BM` partial sums by each
+    token's A scale times the block's one B scale, in the order the unswapped
+    promotion uses, and finally stores the rows below the expert's end.
+
+    Parameters:
+        pipeline_stages: Number of load-MMA pipeline stages (inferred).
+        num_accum_pipeline_stages: Number of MMA-output pipeline stages
+            (inferred).
+        c_type: Element dtype of C (inferred).
+        c_layout: Layout of C (inferred).
+        a_scales_type: Element dtype of the A scales (inferred).
+        b_scales_type: Element dtype of the B scales (inferred).
+        b_scales_layout: Layout of the B scales (inferred).
+        expert_ids_layout: Layout of the expert IDs (inferred).
+        block_tile_shape: Tile shape as (token rows `BM`, weight rows `BN`,
+            `BK`).
+        CLUSTER_SIZE: Number of CTAs in the cluster.
+        stage_stride_cols: TMEM column stride between accumulator stages.
+        a_scales_stage_stride: Elements between the A scales strips of
+            consecutive load stages in SMEM.
+
+    Args:
+        c: Output tensor `[total_tokens, N]`.
+        b_scales: B scales `[num_experts * N // BN, K // BK]`.
+        b_scales_n: Rows of `b_scales` per expert.
+        a_scales_smem_base: Base of the A scales strips in SMEM.
+        mma_output_pipeline: Pipeline carrying accumulators from the MMA warp.
+        tmem_addr: Base TMEM address of the accumulator allocation.
+        load_mma_pipeline: Pipeline whose stages hold the A scales strips.
+        work_tile_coord: Tile origin as (token row, weight row).
+        num_k_iters: K blocks of the tile.
+        expert_ids: Mapping from group index to expert.
+        scheduler: Tile scheduler positioned at the tile's group.
+    """
+    comptime BM = block_tile_shape[0]
+    comptime BN = block_tile_shape[1]
+    comptime accum_type = DType.float32
+    comptime assert BN == 4 * WARP_SIZE, "one weight row per epilogue thread"
+
+    var warp_id = get_warp_id()
+    var expert_id = expert_ids[Int(scheduler.current_group_idx)]
+    var b_scale_row = Int(expert_id) * b_scales_n + work_tile_coord[1] // BN
+    # A warp reads only its own 32-lane quarter of TMEM.
+    var warp_tmem = tmem_addr + (UInt32(warp_id * WARP_SIZE) << 16)
+
+    var acc = SIMD[accum_type, BM](0)
+    # Two K blocks a round: one TMEM load wait covers both, so the promotion
+    # keeps up with the load pipeline. An odd last block runs alone.
+    var k_iter = 0
+    while k_iter + 1 < num_k_iters:
+        var b0 = b_scales[b_scale_row, k_iter].cast[accum_type]()
+        var b1 = b_scales[b_scale_row, k_iter + 1].cast[accum_type]()
+        var ls0 = load_mma_pipeline.consumer_stage()
+        var os0 = mma_output_pipeline.consumer_stage()
+        mma_output_pipeline.wait_producer()
+        var as0 = (
+            a_scales_smem_base.unsafe_offset(Int(ls0) * a_scales_stage_stride)
+            .unsafe_load[width=BM, alignment=16]()
+            .cast[accum_type]()
+        )
+        load_mma_pipeline.consumer_step()
+        mma_output_pipeline.consumer_step()
+        var ls1 = load_mma_pipeline.consumer_stage()
+        var os1 = mma_output_pipeline.consumer_stage()
+        mma_output_pipeline.wait_producer()
+        var as1 = (
+            a_scales_smem_base.unsafe_offset(Int(ls1) * a_scales_stage_stride)
+            .unsafe_load[width=BM, alignment=16]()
+            .cast[accum_type]()
+        )
+        load_mma_pipeline.consumer_step()
+        mma_output_pipeline.consumer_step()
+        syncwarp()
+        if lane_id() < Int(CLUSTER_SIZE):
+            _ = load_mma_pipeline.consumer_mbar(ls0)[0].arrive()
+            _ = load_mma_pipeline.consumer_mbar(ls1)[0].arrive()
+        syncwarp()
+        var f0 = tcgen05_ld[
+            datapaths=32, bits=32, repeat=BM, dtype=accum_type, pack=False
+        ](warp_tmem + os0 * UInt32(stage_stride_cols))
+        var f1 = tcgen05_ld[
+            datapaths=32, bits=32, repeat=BM, dtype=accum_type, pack=False
+        ](warp_tmem + os1 * UInt32(stage_stride_cols))
+        tcgen05_load_wait()
+        _ = mbarrier_arrive(mma_output_pipeline.consumer_mbar(os0))
+        _ = mbarrier_arrive(mma_output_pipeline.consumer_mbar(os1))
+        comptime for t in range(BM):
+            acc[t] = acc[t] + f0[t] * (as0[t] * b0)
+        comptime for t in range(BM):
+            acc[t] = acc[t] + f1[t] * (as1[t] * b1)
+        k_iter += 2
+    if k_iter < num_k_iters:
+        var b0 = b_scales[b_scale_row, k_iter].cast[accum_type]()
+        var ls0 = load_mma_pipeline.consumer_stage()
+        var os0 = mma_output_pipeline.consumer_stage()
+        mma_output_pipeline.wait_producer()
+        var as0 = (
+            a_scales_smem_base.unsafe_offset(Int(ls0) * a_scales_stage_stride)
+            .unsafe_load[width=BM, alignment=16]()
+            .cast[accum_type]()
+        )
+        load_mma_pipeline.consumer_step()
+        mma_output_pipeline.consumer_step()
+        syncwarp()
+        if lane_id() < Int(CLUSTER_SIZE):
+            _ = load_mma_pipeline.consumer_mbar(ls0)[0].arrive()
+        syncwarp()
+        var f0 = tcgen05_ld[
+            datapaths=32, bits=32, repeat=BM, dtype=accum_type, pack=False
+        ](warp_tmem + os0 * UInt32(stage_stride_cols))
+        tcgen05_load_wait()
+        _ = mbarrier_arrive(mma_output_pipeline.consumer_mbar(os0))
+        comptime for t in range(BM):
+            acc[t] = acc[t] + f0[t] * (as0[t] * b0)
+
+    var group_end = Int(
+        rebind[UInt32](
+            scheduler.group_offsets[Int(scheduler.current_group_idx + 1)]
+        )
+    )
+    var col = work_tile_coord[1] + warp_id * WARP_SIZE + lane_id()
+    comptime for t in range(BM):
+        var row = work_tile_coord[0] + t
+        if row < group_end:
+            c[row, col] = acc[t].cast[c_type]()
+
+
+@inline(.always)
 def promote_accumulators[
     pipeline_stages: Int,
     num_accum_pipeline_stages: Int,
@@ -1670,16 +1671,16 @@ def promote_accumulators[
     num_output_warps: Int,
     stage_stride_cols: Int,
 ](
-    b_scales: TileTensor[b_scales_type, b_scales_layout, ImmutAnyOrigin],
+    b_scales: TileTensor[b_scales_type, b_scales_layout, ImmAnyOrigin],
     b_scales_n: Int,
     a_scales_smem_base: MutPointer[
-        Scalar[a_scales_type], _, address_space=.SHARED
+        Scalar[a_scales_type], _, address_space=.shared
     ],
     c_upper_main_tile: TileTensor[
-        mut=True, accum_type, _, _, address_space=.LOCAL, ...
+        mut=True, accum_type, _, _, address_space=.local, ...
     ],
     c_lower_main_tile: TileTensor[
-        mut=True, accum_type, _, _, address_space=.LOCAL, ...
+        mut=True, accum_type, _, _, address_space=.local, ...
     ],
     mma_output_pipeline: ProducerConsumerPipeline[num_accum_pipeline_stages],
     tmem_addr: UInt32,
@@ -1688,7 +1689,7 @@ def promote_accumulators[
     elect_one_warp: Bool,
     k_iter: Int,
     problem_shape: StaticTuple[Int32, 3],
-    expert_ids: TileTensor[.int32, expert_ids_layout, ImmutAnyOrigin],
+    expert_ids: TileTensor[.int32, expert_ids_layout, ImmAnyOrigin],
     scheduler: TileScheduler,
 ):
     """Loads MMA outputs from TMEM and accumulates them into register C fragments with blockwise FP8 scaling.
@@ -1941,10 +1942,10 @@ def promote_accumulators[
 
     comptime for stage in range(num_stages):
         var upper_frag = stack_allocation[
-            dtype=accum_type, address_space=.LOCAL
+            dtype=accum_type, address_space=.local
         ](FragRegs)
         var lower_frag = stack_allocation[
-            dtype=accum_type, address_space=.LOCAL
+            dtype=accum_type, address_space=.local
         ](FragRegs)
         tmem_copy_async(
             upper_frag,
@@ -2033,7 +2034,6 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
     a_scales_desc_shape: Coord,
     a_scales_type: DType,
     OffsetsLayoutType: TensorLayout,
-    a_gmem_layout: TensorLayout,
     a_scales_gmem_layout: TensorLayout,
     b_scales_type: DType,
     b_scales_layout: TensorLayout,
@@ -2045,6 +2045,7 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
     expert_n: Int,
     expert_ids_layout: TensorLayout,
     b_scales_n: Int,
+    swap_ab: Bool = False,
 ](
     num_active_experts: Int32,
     a_tma_op: TMATensorTile[a_type, a_tile_shape, a_desc_shape],
@@ -2056,20 +2057,17 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
         a_scales_tile_shape,
         a_scales_desc_shape,
     ],
-    a_offsets: ImmTileTensor[.uint32, OffsetsLayoutType, ImmutAnyOrigin],
+    a_offsets: ImmTileTensor[.uint32, OffsetsLayoutType, ImmAnyOrigin],
     num_iters: Int32,
-    b_scales: TileTensor[b_scales_type, b_scales_layout, ImmutAnyOrigin],
-    expert_ids: TileTensor[.int32, expert_ids_layout, ImmutAnyOrigin],
+    b_scales: TileTensor[b_scales_type, b_scales_layout, ImmAnyOrigin],
+    expert_ids: TileTensor[.int32, expert_ids_layout, ImmAnyOrigin],
     problem_shape: StaticTuple[Int32, 3],
-    a_gmem: TileTensor[a_type, a_gmem_layout, ImmutAnyOrigin],
     a_scales_gmem: TileTensor[
-        a_scales_type, a_scales_gmem_layout, ImmutAnyOrigin
+        a_scales_type, a_scales_gmem_layout, ImmAnyOrigin
     ],
 ):
-    comptime assert a_gmem.rank == a_scales_gmem.rank == b_scales.rank == 2
-    comptime assert (
-        a_gmem.flat_rank == a_scales_gmem.flat_rank == b_scales.flat_rank == 2
-    )
+    comptime assert a_scales_gmem.rank == b_scales.rank == 2
+    comptime assert a_scales_gmem.flat_rank == b_scales.flat_rank == 2
     comptime assert expert_ids.rank == expert_ids.flat_rank == 1
 
     var _num_active_experts = Int(num_active_experts)
@@ -2125,8 +2123,8 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
 
     comptime a_tma_load_size = _idx_product[a_desc_shape]()
     comptime b_tma_load_size = _idx_product[b_desc_shape]()
-    comptime a_tma_rows = a_desc_shape.element_types[0].static_value
-    comptime b_tma_rows = b_desc_shape.element_types[0].static_value
+    comptime a_tma_rows = a_desc_shape.Ts[0].static_value
+    comptime b_tma_rows = b_desc_shape.Ts[0].static_value
     # keep the physical SMEM buffer BM x MMA_N
     comptime a_smem_layout = tile_layout_k_major_typed[
         a_type, BM, BK, swizzle_mode=config.a_swizzle
@@ -2136,11 +2134,14 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
         b_type, BN, BK, swizzle_mode=config.b_swizzle
     ]
 
-    comptime a_scales_smem_layout = row_major[1, BM]()
+    # TMA writes each stage's scales strip to a 128-byte-aligned address.
+    comptime a_scales_smem_layout = row_major[
+        1, max(BM, 128 // size_of[a_scales_type]())
+    ]()
 
     var base_ptr_smem = external_memory[
         Scalar[a_type],
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=128,
     ]()
 
@@ -2290,6 +2291,20 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
         b_swizzle=config.b_swizzle,
         transpose_b=transpose_b,
     ]()
+    # Swapped AB puts the tile's weight rows on the MMA's M side and its
+    # token rows on N.
+    var swap_mma_op = MmaOpSM100_SS[
+        c_type,
+        b_type,
+        a_type,
+        (BN, BM, BK),
+        (BN, BM, MMA_K),
+        accum_type=accum_type,
+        cta_group=1,
+        a_swizzle=config.b_swizzle,
+        b_swizzle=config.a_swizzle,
+        transpose_b=transpose_b,
+    ]()
 
     # var scheduler = TileScheduler[
     #     num_stages = config.num_clc_pipeline_stages,
@@ -2349,6 +2364,7 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
         # var required_clc_query = True
 
         var total_m = Int(a_scales_gmem.dim[1]())
+        var warp_copied = False
 
         while not work_info.is_done():
             if (
@@ -2367,42 +2383,11 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
                 )
             )
             var m_tile_global_start = Int(work_info.m)
-            var use_full_tma = _tile_fits_full_tma[
+            var scales_by_warp = not _a_scales_tile_fits_tma[
                 a_scales_type, config.block_tile_shape[0]
             ](m_tile_global_start, total_m)
 
             for i in range(_num_iters):
-                if not use_full_tma:
-                    load_AB_partial[
-                        a_smem_layout_t=type_of(a_smem_layout),
-                        a_smem_layout=a_smem_layout,
-                        b_smem_layout_t=type_of(b_smem_layout),
-                        b_smem_layout=b_smem_layout,
-                        a_scales_smem_layout_t=type_of(a_scales_smem_layout),
-                        a_scales_smem_layout=a_scales_smem_layout,
-                        block_tile_shape=config.block_tile_shape,
-                        cta_group=config.cta_group,
-                        a_swizzle=config.a_swizzle,
-                    ](
-                        a_gmem,
-                        a_scales_gmem,
-                        b_tma_op,
-                        a_smem_base,
-                        b_smem_base,
-                        a_scales_smem_base,
-                        load_mma_pipeline,
-                        peer_cta_coord,
-                        (Int(work_info.m), Int(work_info.n)),
-                        b_multicast_mask,
-                        i,
-                        elect_one_cta,
-                        scheduler,
-                        expert_ids,
-                        expert_end_row,
-                        m_tile_global_start,
-                    )
-                    load_mma_pipeline.producer_step()
-                    continue
                 load_AB[
                     a_smem_layout_t=type_of(a_smem_layout),
                     a_smem_layout=a_smem_layout,
@@ -2429,8 +2414,13 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
                     elect_one_cta,
                     scheduler,
                     expert_ids,
+                    a_scales_gmem,
+                    scales_by_warp,
+                    expert_end_row,
+                    warp_copied,
                 )
                 load_mma_pipeline.producer_step()
+            warp_copied = warp_copied or scales_by_warp
 
             syncwarp()
             var next_work_info = scheduler.fetch_next_work()
@@ -2468,21 +2458,35 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
                         mma_output_mma_stage * UInt32(stage_stride_cols)
                     )
 
-                    consumer_main_loop[
-                        block_tile_shape=config.block_tile_shape,
-                        mma_shape=config.mma_shape,
-                        cta_group=config.cta_group,
-                        cluster_shape=config.cluster_shape,
-                    ](
-                        tmem_offset,
-                        a_smem_tt,
-                        b_smem_tt,
-                        load_mma_pipeline,
-                        mma_op,
-                        elect_one_warp,
-                        0,
-                        0,
-                    )
+                    comptime if swap_ab:
+                        var mma_stage = load_mma_pipeline.consumer_stage()
+                        load_mma_pipeline.wait_producer()
+                        if elect_one_sync():
+                            swap_mma_op.mma(
+                                b_smem_tt[mma_stage],
+                                a_smem_tt[mma_stage],
+                                tmem_offset,
+                                init_c=True,
+                            )
+                            swap_mma_op.commit(
+                                load_mma_pipeline.consumer_mbar(mma_stage)
+                            )
+                    else:
+                        consumer_main_loop[
+                            block_tile_shape=config.block_tile_shape,
+                            mma_shape=config.mma_shape,
+                            cta_group=config.cta_group,
+                            cluster_shape=config.cluster_shape,
+                        ](
+                            tmem_offset,
+                            a_smem_tt,
+                            b_smem_tt,
+                            load_mma_pipeline,
+                            mma_op,
+                            elect_one_warp,
+                            0,
+                            0,
+                        )
                     load_mma_pipeline.consumer_step()
 
                     # mma arrive multicast will track completion of all mma prior to this barrier.
@@ -2520,6 +2524,28 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
                 work_info = scheduler.fetch_next_work()
                 continue
 
+            comptime if swap_ab:
+                _promote_and_store_swapped[
+                    block_tile_shape=config.block_tile_shape,
+                    CLUSTER_SIZE=Int32(CLUSTER_SIZE),
+                    stage_stride_cols=stage_stride_cols,
+                    a_scales_stage_stride=a_scales_smem_layout.static_product,
+                ](
+                    c,
+                    b_scales,
+                    b_scales_n,
+                    a_scales_smem_base,
+                    mma_output_pipeline,
+                    tmem_addr,
+                    load_mma_pipeline,
+                    work_tile_coord=(Int(work_info.m), Int(work_info.n)),
+                    num_k_iters=_num_iters,
+                    expert_ids=expert_ids,
+                    scheduler=scheduler,
+                )
+                work_info = scheduler.fetch_next_work()
+                continue
+
             # TODO: zero output
 
             comptime c_smem_layout = row_major[
@@ -2537,11 +2563,11 @@ def blackwell_gmm_tma_umma_warp_specialized_blockwise_fp8_kernel[
             )
             # final results accumulator regs for C
             var c_upper_main_tile = stack_allocation[
-                dtype=accum_type, address_space=.LOCAL
+                dtype=accum_type, address_space=.local
             ](row_major[reg_info[0], reg_info[1]]())
 
             var c_lower_main_tile = stack_allocation[
-                dtype=accum_type, address_space=.LOCAL
+                dtype=accum_type, address_space=.local
             ](row_major[reg_info[0], reg_info[1]]())
 
             _ = c_upper_main_tile.fill(0.0)
@@ -2628,17 +2654,18 @@ def grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
     //,
     *,
     config: MatmulConfig[a_type, b_type, c_type, transpose_b],
+    swap_ab: Bool = False,
 ](
-    c: TileTensor[mut=True, c_type, address_space=.GENERIC, ...],
-    a: TileTensor[mut=False, a_type, address_space=.GENERIC, ...],
-    b: TileTensor[mut=False, b_type, address_space=.GENERIC, ...],
-    a_scales: TileTensor[mut=False, a_scales_type, address_space=.GENERIC, ...],
-    b_scales: TileTensor[mut=False, b_scales_type, address_space=.GENERIC, ...],
+    c: TileTensor[mut=True, c_type, address_space=.generic, ...],
+    a: TileTensor[mut=False, a_type, address_space=.generic, ...],
+    b: TileTensor[mut=False, b_type, address_space=.generic, ...],
+    a_scales: TileTensor[mut=False, a_scales_type, address_space=.generic, ...],
+    b_scales: TileTensor[mut=False, b_scales_type, address_space=.generic, ...],
     a_offsets: TileTensor[
-        mut=False, a_offsets_type, address_space=.GENERIC, ...
+        mut=False, a_offsets_type, address_space=.generic, ...
     ],
     expert_ids: TileTensor[
-        mut=False, expert_ids_type, address_space=.GENERIC, ...
+        mut=False, expert_ids_type, address_space=.generic, ...
     ],
     max_num_tokens_per_expert: Int,
     num_active_experts: Int,
@@ -2669,6 +2696,12 @@ def grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
         config: Matmul configuration specifying block tile shape, MMA
             shape, and TMA swizzle modes. Must have `cta_group == 1` and
             `cluster_shape == (1, 1, 1)`.
+        swap_ab: Whether the MMA runs transposed: the tile's 128 weight
+            rows on its M side and its token rows on N, so a tile of a few
+            routed rows does not fill a 64-row MMA and its promotion.
+            `config.mma_shape` then gives (token rows, weight rows, MMA_K)
+            of a tile; the token rows must be a power of two from 16, and
+            N a multiple of the 128 weight rows.
 
     Args:
         c: Output tensor of shape `[total_tokens, N]` holding the
@@ -2728,7 +2761,20 @@ def grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
     comptime N = c.static_shape[1]
     comptime K = a.static_shape[1]
 
-    # `_copy_partial_a_tile_blockwise_from_gmem` walks K in BK strides without
+    # The swapped epilogue bounds its stores by token row only, so every
+    # tile's weight rows must lie inside N.
+    comptime assert not swap_ab or (
+        BN == 128
+        and N % BN == 0
+        and BM >= 16
+        and BM.is_power_of_two()
+        and BM <= 512 // config.num_accum_pipeline_stages
+        # The promotion waits on two stages before it releases either.
+        and config.num_accum_pipeline_stages >= 2
+        and config.num_pipeline_stages >= 2
+    ), "swap_ab needs 128 weight rows dividing N and a power-of-two token tile"
+
+    # `_copy_a_scales_strip_from_gmem` reads one scale row per BK step without
     # masking the K-tail, so any caller must size K to a BK multiple.
     comptime assert K % BK == 0, "K must be a multiple of BK"
 
@@ -2743,7 +2789,7 @@ def grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
     # `create_tma_tile` rejects an `a_scales` whose K-row byte stride
     # (= total_m * size_of(scales)) is not 16-byte aligned. Detect that
     # at the host and fall back to the naive grouped FP8 kernel — the
-    # per-tile `_tile_fits_full_tma` predicate alone is not enough,
+    # per-tile `_a_scales_tile_fits_tma` predicate alone is not enough,
     # because descriptor creation fails before any tile runs.
     var total_m = Int(a_scales.dim(1))
     if total_m * size_of[a_scales_type]() % 16 != 0:
@@ -2802,7 +2848,9 @@ def grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
     comptime b200_smem = B200.shared_memory_per_multiprocessor - 1024
     comptime a_smem_bytes_per_stage = BM * BK * size_of[a_type]()
     comptime b_smem_bytes_per_stage = BN * BK * size_of[b_type]()
-    comptime a_scales_smem_bytes_per_stage = BM * size_of[a_scales_type]()
+    comptime a_scales_smem_bytes_per_stage = max(
+        BM * size_of[a_scales_type](), 128
+    )
     comptime AB_smem_per_stage = a_smem_bytes_per_stage + b_smem_bytes_per_stage
 
     comptime c_smem_bytes = config.output_tile_shape[
@@ -2889,7 +2937,6 @@ def grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
         type_of(a_scales_tma_op).desc_shape,
         a_scales_type,
         type_of(a_offsets).LayoutType,
-        type_of(a.layout),
         type_of(a_scales.layout),
         b_scales_type,
         type_of(b_scales_2d.layout),
@@ -2901,6 +2948,7 @@ def grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
         expert_n=expert_n,
         expert_ids_layout=type_of(expert_ids.layout),
         b_scales_n=b_scales_n,
+        swap_ab=swap_ab,
     ]
 
     # TODO
@@ -2918,12 +2966,6 @@ def grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
     )
 
     ctx.enqueue_function[kernel](
-        GridBlockLaunchConfig(
-            grid_dim=grid_dim,
-            # 1 TMA, 1 MMA, 1 Scheduler, 4 EPILOGUE warps
-            block_dim=(32 * 7),
-            shared_mem_bytes=smem_size,
-        ),
         Int32(num_active_experts),
         a_tma_op,
         b_tma_op,
@@ -2935,14 +2977,40 @@ def grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
         b_scales_2d.as_unsafe_any_origin(),
         expert_ids.as_unsafe_any_origin(),
         problem_shape,
-        a.as_unsafe_any_origin(),
         a_scales.as_unsafe_any_origin(),
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=grid_dim,
+            # 1 TMA, 1 MMA, 1 Scheduler, 4 EPILOGUE warps
+            block_dim=(32 * 7),
+            shared_mem_bytes=smem_size,
+        ),
     )
 
 
 # ===----------------------------------------------------------------------=== #
 # TileTensor primary implementation
 # ===----------------------------------------------------------------------=== #
+
+
+def sm100_decode_token_rows[N: Int, K: Int]() -> Int:
+    """Token rows of the SM100 swapped-AB decode tile for an expert GEMM of
+    `N` output columns and `K` reduction, or 0 when decode keeps the 64-row
+    tile.
+
+    While the groups average a few rows (decode), a swapped tile carries them
+    without padding a 64-row MMA, and its promotion scales one weight row a
+    thread. Scoped to the expert GEMMs measured in their models: GLM-5.3-Flash
+    (hidden 4096, expert width 2048) and a hidden-6144 model with expert width
+    2048, whose down projection averages under 2 rows a group, where 16 token
+    rows run faster than 32.
+    TODO(KERN-3992): widen to other expert shapes once they are measured in
+    their models.
+    """
+    comptime if N == 4096 and (K == 4096 or K == 2048 or K == 6144):
+        return 32
+    elif N == 6144 and K == 2048:
+        return 16
+    return 0
 
 
 @inline(.always)
@@ -2963,23 +3031,27 @@ def grouped_matmul_dynamic_scaled_fp8[
     transpose_b: Bool = False,
     static_grid_z: Bool = False,
 ](
-    c: TileTensor[mut=True, c_type, address_space=.GENERIC, ...],
-    a: TileTensor[mut=False, a_type, address_space=.GENERIC, ...],
-    b: TileTensor[mut=False, b_type, address_space=.GENERIC, ...],
-    a_scales: TileTensor[mut=False, a_scales_type, address_space=.GENERIC, ...],
-    b_scales: TileTensor[mut=False, b_scales_type, address_space=.GENERIC, ...],
+    c: TileTensor[mut=True, c_type, address_space=.generic, ...],
+    a: TileTensor[mut=False, a_type, address_space=.generic, ...],
+    b: TileTensor[mut=False, b_type, address_space=.generic, ...],
+    a_scales: TileTensor[mut=False, a_scales_type, address_space=.generic, ...],
+    b_scales: TileTensor[mut=False, b_scales_type, address_space=.generic, ...],
     a_offsets: TileTensor[
-        mut=False, a_offsets_type, address_space=.GENERIC, ...
+        mut=False, a_offsets_type, address_space=.generic, ...
     ],
     expert_ids: TileTensor[
-        mut=False, expert_ids_type, address_space=.GENERIC, ...
+        mut=False, expert_ids_type, address_space=.generic, ...
     ],
     max_num_tokens_per_expert: Int,
     num_active_experts: Int,
     ctx: DeviceContext,
     decode_grid_m_cap: Int = 0,
+    estimated_total_m: Int = 0,
 ) raises:
     """TileTensor primary implementation of `grouped_matmul_dynamic_scaled_fp8`.
+
+    `estimated_total_m` is the caller's estimate of the routed rows in the
+    call (0 when unknown); on SM100 it picks the tile size.
     """
     comptime assert c.rank == 2 and c.flat_rank == 2
     comptime assert a.rank == 2 and a.flat_rank == 2
@@ -3068,36 +3140,57 @@ def grouped_matmul_dynamic_scaled_fp8[
 
             # MMA_N=128 halves the number of dispatched (expert, n) tiles vs
             # 64, which dominates runtime for small-M-per-expert decode.
-            comptime umma_shape: Coord[Int, Int, Int] = Coord[Int, Int, Int](
-                64, 128, 32
-            )
+            @inline(.always)
+            def launch[
+                mma_m: Int, swap_ab: Bool = False, accum_stages: Int = 2
+            ]() raises {imm}:
+                comptime config = MatmulConfig[
+                    a_type, b_type, c_type, transpose_b
+                ](
+                    cluster_shape=(1, 1, 1),
+                    mma_shape=(mma_m, 128, 32),
+                    cta_group=1,
+                    AB_swapped=False,
+                    k_group_size=1,
+                    num_accum_pipeline_stages=accum_stages,
+                )
+                # Pass TileTensors directly — conversion happens inside.
+                grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
+                    config=config, swap_ab=swap_ab
+                ](
+                    c,
+                    a,
+                    b,
+                    a_scales,
+                    b_scales,
+                    a_offsets,
+                    expert_ids,
+                    max_num_tokens_per_expert,
+                    num_active_experts,
+                    ctx,
+                )
 
-            comptime config = MatmulConfig[a_type, b_type, c_type, transpose_b](
-                cluster_shape=(1, 1, 1),
-                mma_shape=(
-                    umma_shape[0],
-                    umma_shape[1],
-                    umma_shape[2],
-                ),
-                cta_group=1,
-                AB_swapped=False,
-                k_group_size=1,
-            )
-            # Pass TileTensors directly — conversion happens inside.
-            grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
-                config=config,
-            ](
-                c,
-                a,
-                b,
-                a_scales,
-                b_scales,
-                a_offsets,
-                expert_ids,
-                max_num_tokens_per_expert,
-                num_active_experts,
-                ctx,
-            )
+            # Once the rows average more than 128 a group (prefill), one
+            # 128-row tile reads a group's weights half as often as two 64-row
+            # tiles. `max_num_tokens_per_expert` cannot make this choice: the
+            # expert-parallel path passes its static dispatch capacity there.
+            comptime prefill_m = 128
+            comptime decode_m = sm100_decode_token_rows[
+                c.static_shape[1], a.static_shape[1]
+            ]()
+            comptime decode_rows_per_group = 8
+            if estimated_total_m > prefill_m * num_active_experts:
+                launch[prefill_m]()
+                return
+            comptime if decode_m > 0:
+                if (
+                    estimated_total_m > 0
+                    and estimated_total_m
+                    <= decode_rows_per_group * num_active_experts
+                ):
+                    launch[decode_m, swap_ab=True, accum_stages=8]()
+                    return
+            launch[64]()
             return
 
         else:

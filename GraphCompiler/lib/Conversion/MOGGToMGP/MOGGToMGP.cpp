@@ -22,6 +22,7 @@
 #include "GraphCompiler/MGPDialect/Dialect/MGPTypes.h"
 #include "GraphCompiler/MGPDialect/Dialect/MGPUtils.h"
 #include "GraphCompiler/MGPDialect/Transforms/FixupIsolatedFromAbove.h"
+#include "GraphCompiler/MODialect/Analysis/ParametricTopologyAnalysis.h"
 #include "GraphCompiler/MODialect/MODevices.h"
 #include "GraphCompiler/MODialect/MOOps.h"
 #include "GraphCompiler/MOGGDialect/MOGGOps.h"
@@ -133,9 +134,6 @@ public:
   CompileDiagnosticOrSuccess setupBufferBuildersForAllDevices();
 
   LogicalResult createModelOp();
-
-  /// Lowers a MO::ListType to a MGP::ListType.
-  MGP::ListType lowerListType(MO::ListType listTy);
 
   /// Clones a trivial operations that does not need transformation. E.g.,
   /// `index.constant`
@@ -267,7 +265,7 @@ CompileDiagnosticOrSuccess MOGraphLowering::setupBufferBuildersForAllDevices() {
       hostBufferBuilder = &loweringState.getBufferBuilder(hostDevice);
     }
     auto inChain =
-        cast<TypedValue<MEF::ChainType>>(loweringState.getInitChain());
+        cast<TypedValue<MLRT::MEF::ChainType>>(loweringState.getInitChain());
     auto chain = bufferBuilder->setupForModel(
         loweringState.getModelOp(), hostBufferBuilder,
         loweringState.getInitOpBuilder(), loweringState.getGraph()->getLoc(),
@@ -397,7 +395,7 @@ LogicalResult MOGraphLowering::createModelOp() {
   loweringState.getInitOpBuilder().setInsertionPointToEnd(
       loweringState.getModelOp().getInitBlock());
   // Tracks the current init output chain.
-  loweringState.setInitChain(GRT::ChainCreateOp::create(
+  loweringState.setInitChain(MLRT::GRT::ChainCreateOp::create(
       loweringState.getInitOpBuilder(), graph.getLoc()));
 
   // Create the !mgp.context. Its numSlots attribute will be incremented
@@ -431,20 +429,6 @@ LogicalResult MOGraphLowering::createModelOp() {
   return success();
 }
 
-MGP::ListType MOGraphLowering::lowerListType(MO::ListType listTy) {
-  auto outputTensorTy = dyn_cast<MO::TensorType>(listTy.getElementType());
-  // TODO(#29947): Support other element types
-  ASSERT_STREAM(outputTensorTy, << "only support lowering list of tensors");
-
-  MLIRContext *ctx = listTy.getContext();
-  MGP::TensorSpecType outputTensorSpecTy =
-      MGP::createTensorSpecType(outputTensorTy);
-  DeviceRefAttr tensorDeviceRef = MO::getDeviceOrDefault(outputTensorTy);
-  auto mgpOutputTensorTy = loweringState.getTypeBuilder(tensorDeviceRef)
-                               .tensorType(outputTensorSpecTy);
-  return MGP::ListType::get(ctx, mgpOutputTensorTy);
-}
-
 LogicalResult MOGraphLowering::cloneTrivialOp(Operation *trivialOp) {
   Operation *cloned = loweringState.getExecuteOpBuilder().clone(*trivialOp);
   for (auto [from, to] :
@@ -463,12 +447,12 @@ LogicalResult MOGraphLowering::lower(MO::OutputOp output) {
   for (auto dev : loweringState.getModelOp().getDevices())
     outputs.push_back(
         loweringState.getInitDevice(dyn_cast<DeviceRefAttr>(dev)));
-  MEF::OutputOp::create(loweringState.getInitOpBuilder(), output.getLoc(),
-                        outputs);
+  MLRT::MEF::OutputOp::create(loweringState.getInitOpBuilder(), output.getLoc(),
+                              outputs);
 
   // Execute phase. Always returns a chain.
   SmallVector<Value> operands;
-  operands.push_back(loweringState.getCurrentExecuteChain());
+  operands.push_back(loweringState.joinControlFlowChains(output.getLoc()));
 
   for (auto [idx, operand] : llvm::enumerate(output.getOperands())) {
     Value loweredValue = loweringState.lookupExecuteLoweredValue(operand);
@@ -477,30 +461,18 @@ LogicalResult MOGraphLowering::lower(MO::OutputOp output) {
              << idx << " of type " << operand.getType()
              << " was never lowered into the execute block";
 
-    // The model's results expect mgp.opaque. ToMGPFromOpaqueOp is a type
-    // rebind, folded away once the input becomes mgp.opaque (e.g. after
-    // OutlineAsyncRoutines).
-    if (auto moOpaqueType = dyn_cast<MO::OpaqueType>(loweredValue.getType())) {
-      Type mgpOpaqueType =
-          MGP::OpaqueType::get(output->getContext(), moOpaqueType.getSymbol(),
-                               moOpaqueType.getOptionalParameters());
-      loweredValue = MOGG::ToMGPFromOpaqueOp::create(
-          loweringState.getExecuteOpBuilder(), operand.getLoc(),
-          TypeRange{mgpOpaqueType}, loweredValue);
-    }
-
     operands.push_back(loweredValue);
   }
 
-  MEF::OutputOp::create(loweringState.getExecuteOpBuilder(), output.getLoc(),
-                        operands);
+  MLRT::MEF::OutputOp::create(loweringState.getExecuteOpBuilder(),
+                              output.getLoc(), operands);
   return success();
 }
 
 LogicalResult MOGraphLowering::lower(MO::YieldOp yield) {
   // Always implicitly returns the current 'execute' block chain.
   SmallVector<Value> operands;
-  operands.push_back(loweringState.getCurrentExecuteChain());
+  operands.push_back(loweringState.joinControlFlowChains(yield.getLoc()));
 
   for (Value operand : yield.getOperands())
     operands.push_back(loweringState.lookupExecuteLoweredValue(operand));
@@ -513,21 +485,21 @@ LogicalResult MOGraphLowering::lower(MO::YieldOp yield) {
     operands.push_back(*valueOr);
   }
 
-  MEF::OutputOp::create(loweringState.getExecuteOpBuilder(), yield.getLoc(),
-                        operands);
+  MLRT::MEF::OutputOp::create(loweringState.getExecuteOpBuilder(),
+                              yield.getLoc(), operands);
   return success();
 }
 
 LogicalResult MOGraphLowering::lower(MO::WhileConditionOp condition) {
   // Always implicitly returns the current 'execute' block chain.
   SmallVector<Value> operands;
-  operands.push_back(loweringState.getCurrentExecuteChain());
+  operands.push_back(loweringState.joinControlFlowChains(condition.getLoc()));
 
   for (Value operand : condition.getOperands())
     operands.push_back(loweringState.lookupExecuteLoweredValue(operand));
 
-  MEF::OutputOp::create(loweringState.getExecuteOpBuilder(), condition.getLoc(),
-                        operands);
+  MLRT::MEF::OutputOp::create(loweringState.getExecuteOpBuilder(),
+                              condition.getLoc(), operands);
   return success();
 }
 
@@ -787,12 +759,11 @@ LogicalResult MOGraphLowering::lower(MO::RebindOp rebindOp) {
 /// - copies from host to device, then,
 /// - creates the output tensor.
 /// If the target device is host, then just creates the output tensor.
-static LogicalResult
-constHostBufferToTarget(MGP::MOOpLoweringState &opLoweringState,
-                        MGP::MOGraphLoweringState &graphLoweringState,
-                        Value hostBuffer, TypedValue<MEF::ChainType> chain,
-                        TypedValue<MO::TensorType> opResult,
-                        std::optional<uint64_t> maybeAlignment = std::nullopt) {
+static LogicalResult constHostBufferToTarget(
+    MGP::MOOpLoweringState &opLoweringState,
+    MGP::MOGraphLoweringState &graphLoweringState, Value hostBuffer,
+    TypedValue<MLRT::MEF::ChainType> chain, TypedValue<MO::TensorType> opResult,
+    std::optional<uint64_t> maybeAlignment = std::nullopt) {
   MO::TensorType moTensorType = opResult.getType();
   FailureOr<TypedValue<MGP::TensorSpecType>> tensorSpecOr =
       opLoweringState.createTensorSpec(moTensorType);
@@ -836,7 +807,7 @@ LogicalResult MOGraphLowering::lower(MO::ConstantOp constOp) {
     return constOp->emitOpError(elementsOr.getError());
 
   TypedValue<MO::TensorType> opResult = constOp.getResult();
-  TypedValue<MEF::ChainType> chain = loweringState.getExecuteChain();
+  TypedValue<MLRT::MEF::ChainType> chain = loweringState.getExecuteChain();
 
   Value hostBuffer = opLoweringState.hostBufferConstant(chain, *elementsOr,
                                                         opResult.getType());
@@ -849,7 +820,7 @@ LogicalResult MOGraphLowering::lower(MO::ConstantExternalOp constExternalOp) {
   OpBuilder &builder = opLoweringState.builder;
   Location loc = constExternalOp.getLoc();
 
-  TypedValue<MEF::ChainType> chain = loweringState.getExecuteChain();
+  TypedValue<MLRT::MEF::ChainType> chain = loweringState.getExecuteChain();
   TypedValue<MO::TensorType> opResult = constExternalOp.getResult();
   uint64_t sizeInBytes = opResult.getType().getDtype().getSizeInBytes() *
                          (*opResult.getType().getNumElements());
@@ -903,13 +874,13 @@ LogicalResult MOGraphLowering::lower(MO::ConstantScalarOp constOp) {
   // currently only si32, si64, and i1 constants are supported
   if (auto boolAttr = dyn_cast<mlir::BoolAttr>(constOp.getValue())) {
     IntegerAttr intAttr = boolAttr;
-    auto grtConstOp =
-        opLoweringState.create<GRT::ConstantI1Op>(intAttr.getType(), intAttr);
+    auto grtConstOp = opLoweringState.create<MLRT::GRT::ConstantI1Op>(
+        intAttr.getType(), intAttr);
     loweringState.emplaceExecuteLoweredValue(constOp, grtConstOp);
 
   } else if (auto intAttr = dyn_cast<mlir::IntegerAttr>(constOp.getValue())) {
     if (intAttr.getType().isSignedInteger(32)) {
-      auto grtConstOp = opLoweringState.create<GRT::ConstantSI32Op>(
+      auto grtConstOp = opLoweringState.create<MLRT::GRT::ConstantSI32Op>(
           intAttr.getType(), intAttr);
       loweringState.emplaceExecuteLoweredValue(constOp, grtConstOp);
     } else if (intAttr.getType().isSignedInteger(64)) {
@@ -987,7 +958,7 @@ LogicalResult MOGraphLowering::lower(MO::DebugPrintOp printOp) {
       loweringState.lookupExecuteLoweredValue(printOp.getInChain()));
 
   auto outChain =
-      cast<TypedValue<MEF::ChainType>>(opLoweringState.hostDebugPrint(
+      cast<TypedValue<MLRT::MEF::ChainType>>(opLoweringState.hostDebugPrint(
           chain, printOp.getValueAttr(), printOp.getLabelAttr()));
 
   chain = opLoweringState.sync(chain);
@@ -995,8 +966,9 @@ LogicalResult MOGraphLowering::lower(MO::DebugPrintOp printOp) {
   if (targetDevice != hostDevice)
     chain = opLoweringState.sync(chain);
 
-  loweringState.setCurrentExecuteChain(
-      cast<TypedValue<MEF::ChainType>>(outChain));
+  // Only the users of its MO out-chain, control flow, calls and the
+  // terminator wait on the print, as after a grt.if.
+  loweringState.addControlFlowChain(outChain);
 
   loweringState.emplaceExecuteLoweredValue(printOp.getOutChain(), outChain);
   return success();
@@ -1022,8 +994,7 @@ LogicalResult MOGraphLowering::lower(MO::DebugTensorPrintOp printOp) {
     auto outChain = opLoweringState.debugTensorPrint(
         chain, buffer, tensorSpec, printOp.getLabelAttr(),
         printOp.getInput().getType());
-    loweringState.setCurrentExecuteChain(
-        cast<TypedValue<MEF::ChainType>>(outChain));
+    loweringState.addControlFlowChain(outChain);
 
     loweringState.emplaceExecuteLoweredValue(printOp.getOutChain(), outChain);
     return success();
@@ -1038,15 +1009,14 @@ LogicalResult MOGraphLowering::lower(MO::DebugTensorPrintOp printOp) {
   else
     bufferSize = opLoweringState.bufferSizeBytes(tensorSpec, moTensorType);
   Value hostBuffer = opLoweringState.hostBufferAlloc(
-      cast<TypedValue<MEF::ChainType>>(chain), bufferSize,
+      cast<TypedValue<MLRT::MEF::ChainType>>(chain), bufferSize,
       M::Driver::getPreferredAlignment(hostDevice.getLabel().str()));
   auto transferChain = opLoweringState.bufferTransferToHost(
       chain, buffer, cast<TypedValue<MGP::DeviceBufferType>>(hostBuffer),
       moTensorType);
   auto outChain = opLoweringState.hostDebugTensorPrint(
       transferChain, hostBuffer, tensorSpec, printOp.getLabelAttr());
-  loweringState.setCurrentExecuteChain(
-      cast<TypedValue<MEF::ChainType>>(outChain));
+  loweringState.addControlFlowChain(outChain);
   loweringState.emplaceExecuteLoweredValue(printOp.getOutChain(), outChain);
   return success();
 }
@@ -1208,7 +1178,7 @@ LogicalResult MOGraphLowering::lower(MO::ChainCreateOp chainCreateOp) {
   }
 
   auto grtChainCreateOp =
-      opLoweringState.create<GRT::ChainCreateOp>(loweredOperands);
+      opLoweringState.create<MLRT::GRT::ChainCreateOp>(loweredOperands);
 
   loweringState.emplaceExecuteLoweredValue(chainCreateOp.getResult(),
                                            grtChainCreateOp.getResult());
@@ -1315,7 +1285,7 @@ LogicalResult MOGraphLowering::lower(MO::BufferCreateOp bufferCreateOp) {
   TypedValue<MGP::DeviceContextType> initDevCtx =
       loweringState.getInitDevice(device);
   auto initChain =
-      cast<TypedValue<MEF::ChainType>>(loweringState.getInitChain());
+      cast<TypedValue<MLRT::MEF::ChainType>>(loweringState.getInitChain());
 
   // Match the alignment logic in MOOpLoweringState::createBuffer.
   uint64_t alignment =
@@ -1350,7 +1320,7 @@ LogicalResult MOGraphLowering::lower(MO::BufferCreateOp bufferCreateOp) {
 
   Value cachedBuffer = bufferBuilder.getCached(
       execBuilder, loc, /*context=*/loweringState.getExecuteMgpContext(),
-      /*inChain=*/cast<TypedValue<MEF::ChainType>>(execChain), slot,
+      /*inChain=*/cast<TypedValue<MLRT::MEF::ChainType>>(execChain), slot,
       /*expectedBufferType=*/allocBuffer.getType());
 
   auto tensorSpecOr = opLoweringState.createTensorSpec(resTensorType);
@@ -1400,9 +1370,11 @@ LogicalResult MOGraphLowering::lower(MO::IfOp ifOp) {
   ASSERT_STREAM(MO::isOnHost(ifOp), << "mo.if is for host only");
   MGP::MOOpLoweringState opLoweringState(loweringState, ifOp);
 
-  // Thread the current 'execute' chain through both branches.
-  Value currentChain = loweringState.getCurrentExecuteChain();
-  currentChain = opLoweringState.getGuardChain(currentChain);
+  // Thread the current 'execute' chain, after any earlier control flow,
+  // through both branches. Later ops keep the chain from before the if.
+  Value outerChain = loweringState.getCurrentExecuteChain();
+  Value currentChain = opLoweringState.getGuardChain(
+      loweringState.joinControlFlowChains(ifOp.getLoc()));
 
   Value cond = ifOp.getCond();
 
@@ -1435,7 +1407,8 @@ LogicalResult MOGraphLowering::lower(MO::IfOp ifOp) {
     resultTypes.emplace_back(converted ? converted : declType);
   }
 
-  auto outputIf = opLoweringState.create<GRT::IfOp>(resultTypes, operands);
+  auto outputIf =
+      opLoweringState.create<MLRT::GRT::IfOp>(resultTypes, operands);
 
   size_t paramStartIdx = 1 + ifOp.getNumResults(); // After chain + tensors
   for (auto [decl, result] :
@@ -1467,7 +1440,11 @@ LogicalResult MOGraphLowering::lower(MO::IfOp ifOp) {
 
   Value outChain = outputIf.getResult(0);
 
-  loweringState.setCurrentExecuteChain(outChain);
+  // Only users of the if's results, and later ops ordered against control
+  // flow, wait on its out-chain. Its chain results order the mutable ops
+  // that follow it.
+  loweringState.setCurrentExecuteChain(outerChain);
+  loweringState.addControlFlowChain(outChain);
 
   for (auto [origResult, loweredResult] :
        llvm::zip(ifOp.getResults(), llvm::drop_begin(outputIf.getResults()))) {
@@ -1477,6 +1454,8 @@ LogicalResult MOGraphLowering::lower(MO::IfOp ifOp) {
                                                      outChain);
     } else {
       loweringState.emplaceExecuteLoweredValue(origResult, loweredResult);
+      if (!isa<MLRT::MEF::ChainType>(loweredResult.getType()))
+        loweringState.guardValueWithChain(origResult, outChain);
     }
   }
 
@@ -1489,9 +1468,12 @@ LogicalResult MOGraphLowering::lower(MO::WhileOp whileOp) {
   ASSERT_STREAM(MO::isOnHost(whileOp), << "mo.while is for host only");
   MGP::MOOpLoweringState opLoweringState(loweringState, whileOp);
 
-  // Thread the current 'execute' chain through 'cond' and 'body'.
+  // Thread the current 'execute' chain, after any earlier control flow,
+  // through 'cond' and 'body'. Later ops keep the chain from before the
+  // while, as after a grt.if.
   Value rootChain = loweringState.getExecuteChain();
-  Value currentChain = loweringState.getCurrentExecuteChain();
+  Value outerChain = loweringState.getCurrentExecuteChain();
+  Value currentChain = loweringState.joinControlFlowChains(whileOp.getLoc());
   bool currentIsRoot = currentChain == rootChain;
   currentChain = opLoweringState.getGuardChain(currentChain);
 
@@ -1513,7 +1495,7 @@ LogicalResult MOGraphLowering::lower(MO::WhileOp whileOp) {
     resultTypes.emplace_back(loweredFreeValue.getType());
   }
   auto loweredWhileOp =
-      opLoweringState.create<GRT::WhileOp>(resultTypes, operands);
+      opLoweringState.create<MLRT::GRT::WhileOp>(resultTypes, operands);
 
   auto enterLowerBlock = [&](Region &inputRegion,
                              Region &outputRegion) -> LogicalResult {
@@ -1564,7 +1546,8 @@ LogicalResult MOGraphLowering::lower(MO::WhileOp whileOp) {
     Value origTensor = origYieldOp.getCondition();
     Type condMoTensorType = origTensor.getType();
 
-    MEF::OutputOp loweredCondOutputOp = loweredWhileOp.getCondTerminator();
+    MLRT::MEF::OutputOp loweredCondOutputOp =
+        loweredWhileOp.getCondTerminator();
 
     // At this point, the lowered OutputOp operands are the form:
     // 1. the execute chain
@@ -1589,10 +1572,10 @@ LogicalResult MOGraphLowering::lower(MO::WhileOp whileOp) {
     Value chain = loweredOutputChain;
     if (Value guardChain =
             loweringState.getChainGuardingValueOrNull(origTensor)) {
-      chain =
-          GRT::ChainCreateOp::create(opLoweringState.builder, whileOp.getLoc(),
-                                     ValueRange{guardChain, chain})
-              .getResult();
+      chain = MLRT::GRT::ChainCreateOp::create(opLoweringState.builder,
+                                               whileOp.getLoc(),
+                                               ValueRange{guardChain, chain})
+                  .getResult();
     }
     Value condBool =
         opLoweringState.bufferToBool(chain, condBuffer, condMoTensorType);
@@ -1606,8 +1589,11 @@ LogicalResult MOGraphLowering::lower(MO::WhileOp whileOp) {
 
   Value outChain = loweredWhileOp.getResult(0);
 
-  loweringState.setCurrentExecuteChain(outChain);
+  // Only users of the while's results, and later ops ordered against control
+  // flow, wait on its out-chain.
   loweringState.setRootExecuteChain(rootChain);
+  loweringState.setCurrentExecuteChain(outerChain);
+  loweringState.addControlFlowChain(outChain);
 
   for (auto [origResult, loweredResult] :
        llvm::zip(whileOp.getResults(),
@@ -1617,96 +1603,12 @@ LogicalResult MOGraphLowering::lower(MO::WhileOp whileOp) {
                                                      outChain);
     } else {
       loweringState.emplaceExecuteLoweredValue(origResult, loweredResult);
+      if (!isa<MLRT::MEF::ChainType>(loweredResult.getType()))
+        loweringState.guardValueWithChain(origResult, outChain);
     }
   }
 
   opLoweringState.builder.setInsertionPointAfter(loweredWhileOp);
-
-  return success();
-}
-
-// level-wise topological sort
-static LogicalResult levelwiseTopologicalSort(Block *block) {
-  llvm::iterator_range<Block::iterator> ops = *block;
-  if (block->back().hasTrait<OpTrait::IsTerminator>())
-    ops = block->without_terminator();
-
-  if (ops.empty())
-    return success();
-
-  llvm::SmallVector<Operation *> allOps;
-  llvm::DenseMap<Operation *, unsigned> inDegree;
-  llvm::DenseMap<Operation *, llvm::SmallVector<Operation *>> dependents;
-
-  for (Operation &op : ops) {
-    allOps.push_back(&op);
-    inDegree[&op] = 0;
-  }
-
-  for (Operation *op : allOps) {
-    llvm::SetVector<Operation *> dependencies;
-
-    // Walk through operands of all nested operations to find dependencies
-    op->walk</*Order=*/mlir::WalkOrder::PreOrder>([&](Operation *nestedOp) {
-      for (Value operand : nestedOp->getOperands()) {
-        Operation *parent = operand.getDefiningOp();
-        if (!parent)
-          continue; // Block argument
-
-        while (parent->getParentOp() &&
-               parent->getParentOp() != block->getParentOp()) {
-          parent = parent->getParentOp();
-        }
-
-        if (parent->getBlock() == block && parent != op) {
-          dependencies.insert(parent);
-        }
-      }
-
-      if (nestedOp->hasTrait<mlir::OpTrait::IsIsolatedFromAbove>())
-        return WalkResult::skip();
-      return WalkResult::advance();
-    });
-
-    for (Operation *dep : dependencies) {
-      dependents[dep].push_back(op);
-      inDegree[op]++;
-    }
-  }
-
-  Block::iterator nextScheduledOp = block->begin();
-  [[maybe_unused]] unsigned sortedOps = 0;
-
-  llvm::SmallVector<Operation *> readyQueue;
-  for (Operation *op : allOps) {
-    if (inDegree[op] == 0) {
-      readyQueue.push_back(op);
-    }
-  }
-
-  while (!readyQueue.empty()) {
-    llvm::SmallVector<Operation *> currentLevel = std::move(readyQueue);
-    readyQueue.clear();
-
-    for (Operation *op : currentLevel) {
-      ++sortedOps;
-      op->moveBefore(block, nextScheduledOp);
-
-      if (op == &*nextScheduledOp) {
-        ++nextScheduledOp;
-      }
-
-      for (Operation *dependent : dependents[op]) {
-        inDegree[dependent]--;
-        if (inDegree[dependent] == 0) {
-          readyQueue.push_back(dependent);
-        }
-      }
-    }
-  }
-
-  ASSERT_STREAM(sortedOps == allOps.size(),
-                << "Failed to sort the MO operations topologically.");
 
   return success();
 }
@@ -1753,9 +1655,6 @@ LogicalResult MOGraphLowering::lowerOp(Operation &op, Region *parentRegion) {
 }
 
 LogicalResult MOGraphLowering::lowerBlock(Block *block) {
-  if (failed(levelwiseTopologicalSort(block)))
-    return failure();
-
   for (Operation &op : *block) {
     if (failed(lowerOp(op, block->getParent())))
       return failure();
@@ -1792,7 +1691,7 @@ LogicalResult MOGraphLowering::lower(MO::SequenceOp seq) {
       return rootChain;
     if (nonNull.size() == 1)
       return nonNull.front();
-    return GRT::ChainCreateOp::create(b, loc, nonNull).getResult();
+    return MLRT::GRT::ChainCreateOp::create(b, loc, nonNull).getResult();
   };
   // Device of a value, or null for non-tensor (e.g. chain) values: those carry
   // no device and must not fabricate a default one.
@@ -1908,8 +1807,6 @@ LogicalResult MOGraphLowering::lower(MO::SequenceOp seq) {
 
   // Lower the body ops (excluding the yield terminator) in place; with the
   // overrides installed, getExecuteDevice routes them onto the side streams.
-  if (failed(levelwiseTopologicalSort(&body)))
-    return failure();
   for (Operation &op : body.without_terminator())
     if (failed(lowerOp(op, &seq.getBodyRegion())))
       return failure();
@@ -2319,9 +2216,12 @@ LogicalResult MOGraphLowering::lower(MO::CallOp callOp) {
     return callOp.emitError()
            << "Failed to find target model with name: " << targetModelName;
 
-  // Implicit args first: chain, context, weights registry, devices.
+  // Implicit args first: chain, context, weights registry, devices. The call
+  // runs after any earlier control flow; later ops keep the chain from before
+  // it, as after a grt.if.
+  Value outerChain = loweringState.getCurrentExecuteChain();
   SmallVector<Value> callOperands;
-  callOperands.push_back(loweringState.getCurrentExecuteChain());
+  callOperands.push_back(loweringState.joinControlFlowChains(callOp.getLoc()));
   callOperands.push_back(loweringState.getExecuteMgpContext());
   callOperands.push_back(loweringState.getExecuteWeightsRegistry());
 
@@ -2340,7 +2240,7 @@ LogicalResult MOGraphLowering::lower(MO::CallOp callOp) {
 
   // The chain, then the explicit results.
   SmallVector<Type> resultTypes;
-  resultTypes.push_back(b.getType<MEF::ChainType>());
+  resultTypes.push_back(b.getType<MLRT::MEF::ChainType>());
   for (auto result : callOp.getResults()) {
     Type loweredType =
         loweringState.getTypeConverter().convertType(result.getType());
@@ -2360,9 +2260,16 @@ LogicalResult MOGraphLowering::lower(MO::CallOp callOp) {
     loweringState.emplaceExecuteLoweredValue(callOp.getResult(i),
                                              mgpCallOp.getResult(i + 1));
     loweringState.guardValueWithChain(mgpCallOp.getResult(i + 1), callOutChain);
+    // An op lowered later looks its operands' guards up by their MO values.
+    if (!isa<MO::ChainType>(callOp.getResult(i).getType()))
+      loweringState.guardValueWithChain(callOp.getResult(i), callOutChain);
   }
 
-  loweringState.setCurrentExecuteChain(callOutChain);
+  // Only users of the call's results, which its chain guards, and later ops
+  // ordered against control flow wait on the call. Its out-chain already
+  // follows every earlier control flow op, so it stands in for them.
+  loweringState.setCurrentExecuteChain(outerChain);
+  loweringState.addControlFlowChain(callOutChain);
 
   return success();
 }
@@ -2407,7 +2314,7 @@ static void deferSideStreamJoins(ModuleOp module) {
     // Other joins in the consumer's chain are left out: gating joins on each
     // other would form a cycle.
     SmallVector<Value> chains{join.getInChain()};
-    if (auto create = dyn_cast<GRT::ChainCreateOp>(first))
+    if (auto create = dyn_cast<MLRT::GRT::ChainCreateOp>(first))
       for (Value chain : create->getOperands())
         if (!joinChains.contains(chain) && !llvm::is_contained(chains, chain))
           chains.push_back(chain);
@@ -2418,7 +2325,8 @@ static void deferSideStreamJoins(ModuleOp module) {
     if (chains.size() > 1) {
       OpBuilder b(join);
       join.getInChainMutable().assign(
-          GRT::ChainCreateOp::create(b, join.getLoc(), chains).getResult());
+          MLRT::GRT::ChainCreateOp::create(b, join.getLoc(), chains)
+              .getResult());
     }
   }
 }
@@ -2439,6 +2347,13 @@ void MOGGToMGPPass::getDependentDialects(DialectRegistry &registry) const {
 
 void MOGGToMGPPass::runOnOperation() {
   ModuleOp theModule = getOperation();
+
+  // Lowering visits each block in order, so an op must follow both the ops
+  // that define its operands and the ops that declare the parameters it uses.
+  // The sort is stable: it moves an op only to satisfy one of those edges.
+  MO::ParametricTopologyAnalysis topology(theModule);
+  if (failed(topology.topologicallySortAllOpsWithin(&theModule.getRegion())))
+    return signalPassFailure();
 
   // Kernel stubs created during lowering are registered through the cached
   // `SymbolTableAnalysis`, which the pass manager never invalidates.

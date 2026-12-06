@@ -36,6 +36,8 @@ bool M::MO::kernelRequiresSyncLaunch(Operation *op) {
          isa<Composite::DistributedAllGatherRMSNormQuantMXFP8Op>(op) ||
          isa<Composite::DistributedAllGatherRMSNormQuantMXFP6Op>(op) ||
          isa<Composite::DistributedAllReduceRMSNormOp>(op) ||
+         isa<Composite::DistributedAllReducePostNormResidualRMSNormOp>(op) ||
+         isa<Composite::DistributedAllReduceRMSNormExitConcatOp>(op) ||
          isa<DistributedBroadcastOp>(op) || isa<DistributedScatterOp>(op) ||
          isa<EPDispatchOp>(op) || isa<EPDispatchFP8Op>(op) ||
          isa<EPDispatchBlockScaledNVOp>(op) ||
@@ -83,7 +85,7 @@ M::MO::tryGetConstantBlob(mlir::ElementsAttr attr, DType dType) {
 }
 
 bool M::MO::isMutableOperand(Value val) {
-  return isa<MO::BufferType, MO::OpaqueType>(val.getType());
+  return isa<MO::BufferType>(val.getType());
 }
 
 LogicalResult M::MO::checkReshapeShapesCompatible(

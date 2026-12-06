@@ -284,15 +284,18 @@ public:
   // Create / release one physical granule (handle is opaque, 0 == invalid).
   virtual ErrorOr<uint64_t> vmmCreate(size_t byteSize);
   virtual ErrorOrSuccess vmmRelease(uint64_t handle);
-  // Map `handle` into [va, va+byteSize) and grant this device R/W access.
+  // Map `handle` into [va, va+byteSize) and grant this device R/W access. On
+  // failure nothing is left mapped, even when the map succeeded and the access
+  // grant was refused.
   virtual ErrorOrSuccess vmmMapAndSetAccess(void *va, size_t byteSize,
                                             uint64_t handle);
   // Unmap [va, va+byteSize); the handle remains valid for reuse.
   virtual ErrorOrSuccess vmmUnmap(void *va, size_t byteSize);
   // Map `handle` into [va, va+byteSize), leaving access to a later
   // vmmSetAccess over a range that may span several mappings, so a caller
-  // mapping many granules grants access once. The defaults fall back to
-  // vmmMapAndSetAccess and a no-op, for backends that do not split the two.
+  // mapping many granules grants access once. A failed vmmSetAccess leaves the
+  // range mapped. The defaults fall back to vmmMapAndSetAccess and a no-op,
+  // for backends that do not split the two.
   virtual ErrorOrSuccess vmmMap(void *va, size_t byteSize, uint64_t handle);
   virtual ErrorOrSuccess vmmSetAccess(void *va, size_t byteSize);
 
@@ -341,13 +344,11 @@ public:
     std::string name;
     std::string functionName = "";
     std::string debugLevel = "";
-    int32_t maxDynamicSharedBytes = -1;
     int32_t optimizationLevel = -1;
 
     bool operator==(const FunctionCacheKey &other) const {
       return name == other.name && functionName == other.functionName &&
              debugLevel == other.debugLevel &&
-             maxDynamicSharedBytes == other.maxDynamicSharedBytes &&
              optimizationLevel == other.optimizationLevel;
     }
 
@@ -921,7 +922,8 @@ public:
   virtual ErrorOrSuccess beginCapture() const;
 
   /// End capture and return the captured graph.
-  /// Returns error if not capturing or capture was invalidated.
+  /// Returns error if not capturing or capture was invalidated. On CUDA, an
+  /// invalidated capture is still ended, so the stream accepts work again.
   virtual ErrorOr<DeviceGraphRef> endCapture();
 
   /// Begin recording a device launch trace. Default is a no-op.
@@ -1038,6 +1040,15 @@ public:
   /// CUDA, HIP and Metal only. Rejected while recording a device graph.
   ErrorOr<DeviceBufferRef> wrapHostMemory(void *ptr, size_t byteSize);
 
+  /// Exports `buffer`, device memory that starts and ends on host page
+  /// boundaries, as a dma-buf for another driver to import, for example with
+  /// `ibv_reg_dmabuf_mr`. Returns the fd, which the caller owns, or nothing
+  /// where the device cannot export. Keep `buffer` alive while the importer
+  /// uses it.
+  virtual ErrorOr<std::optional<int>> exportDmaBuf(const DeviceBuffer &buffer) {
+    return std::nullopt;
+  }
+
   /// Allocates a `CompletionFlag` holding 0. CUDA, HIP and Metal only.
   virtual ErrorOr<CompletionFlagRef> allocateCompletionFlag() {
     return Error("allocateCompletionFlag is not supported on this device");
@@ -1135,8 +1146,7 @@ public:
   // DeviceFunction loading and execution.
   virtual ErrorOr<DeviceFunctionRef>
   loadFunction(StringRef moduleName, StringRef functionName, StringRef code,
-               int32_t maxDynamicSharedBytes = -1, StringRef debugLevel = "",
-               int32_t optimizationLevel = -1) = 0;
+               StringRef debugLevel = "", int32_t optimizationLevel = -1) = 0;
 
   /// loadFunction with a user-facing debug name to the loaded
   /// function.
@@ -1145,11 +1155,10 @@ public:
   /// the debugName.
   virtual ErrorOr<DeviceFunctionRef>
   loadFunctionWithDebugName(StringRef moduleName, StringRef functionName,
-                            StringRef code, int32_t maxDynamicSharedBytes,
-                            StringRef debugLevel, int32_t optimizationLevel,
-                            StringRef debugName) {
-    return loadFunction(moduleName, functionName, code, maxDynamicSharedBytes,
-                        debugLevel, optimizationLevel);
+                            StringRef code, StringRef debugLevel,
+                            int32_t optimizationLevel, StringRef debugName) {
+    return loadFunction(moduleName, functionName, code, debugLevel,
+                        optimizationLevel);
   }
   virtual ErrorOrSuccess enqueueFunctionExecDirect(
       const DeviceFunction &func, uint32_t gridX, uint32_t gridY,
@@ -1420,7 +1429,7 @@ protected:
 
 private:
   friend class PinnedCompletionFlag;
-  friend class MemoryManagerFreeList;
+  friend class DeviceAllocatorContext;
   friend class DeviceBuffer;
   // Frees run from a `DeviceBuffer` destructor, so a failure can only be
   // recorded as a pending error on the context.
@@ -1571,7 +1580,7 @@ struct DenseMapInfo<M::Driver::Device::FunctionCacheKey> {
   }
   static unsigned getHashValue(const M::Driver::Device::FunctionCacheKey &val) {
     return llvm::hash_combine(val.name, val.functionName, val.debugLevel,
-                              val.maxDynamicSharedBytes, val.optimizationLevel);
+                              val.optimizationLevel);
   }
   static bool isEqual(const M::Driver::Device::FunctionCacheKey &lhs,
                       const M::Driver::Device::FunctionCacheKey &rhs) {

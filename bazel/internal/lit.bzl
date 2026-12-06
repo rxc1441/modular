@@ -168,7 +168,8 @@ def lit_tests(
         size = None,
         force_strip = False,
         exec_properties = {},
-        site_cfg_extensions = []):
+        site_cfg_extensions = [],
+        extra_lit_features = []):
     """Create test rules for all lit tests in the current directory.
 
     Args:
@@ -190,6 +191,7 @@ def lit_tests(
         force_strip: Whether binaries should be stripped via a transition, do not use, just here to workaround a bug
         exec_properties: Remote exec resources https://www.buildbuddy.io/docs/rbe-platforms/#runner-resource-allocation
         site_cfg_extensions: Python files appended to the generated site config, for lit features that a plugin detects when the test runs
+        extra_lit_features: Lit features these tests may name that the feature validator does not know, such as the ones `site_cfg_extensions` adds
     """
 
     validate_gpu_tags(tags, target_compatible_with + gpu_constraints)
@@ -288,11 +290,13 @@ EOF
         toolchains = ["//bazel/internal:current_gpu_toolchain"] + mojo_test_deps,
     )
 
+    all_exec_properties = get_default_exec_properties(tags, gpu_constraints) | exec_properties
+    default_test_env = get_default_test_env(name, all_exec_properties, target_compatible_with + gpu_constraints)
     default_env = {
         "LIT_PRESERVES_TMP": "1",
         "MODULAR_LIT_TEST": "1",
         "ZERO_AR_DATE": "1",
-    } | GPU_TEST_ENV | runtime_sanitizer_env(preload = False) | get_default_test_env(exec_properties)
+    } | GPU_TEST_ENV | runtime_sanitizer_env(preload = False) | default_test_env.env
 
     extra_data = RUNTIME_SANITIZER_DATA
     default_args = ["--config-prefix=" + name]
@@ -303,7 +307,7 @@ EOF
         ],
         "toolchains": mojo_test_deps + [
             "//bazel/internal:current_gpu_toolchain",
-        ],
+        ] + default_test_env.toolchains,
         "data": data + tools + extra_data + mojo_test_deps + [
             litcfg,
             ":{}_lit_site_cfg_py".format(name),
@@ -315,7 +319,7 @@ EOF
         "env": env_for_available_tools() | default_env | env | mojo_test_env,
         "env_inherit": env_inherit,
         "size": size,
-        "exec_properties": get_default_exec_properties(tags, gpu_constraints) | exec_properties,
+        "exec_properties": all_exec_properties,
         "force_strip": force_strip,
     }
 
@@ -334,11 +338,12 @@ EOF
         data = srcs + extra_data,
         srcs = ["//bazel/internal/llvm-lit:validate_lit_features.py"],
         main = "//bazel/internal/llvm-lit:validate_lit_features.py",
-        args = [native.package_name()] + srcs,
+        args = ["--feature=" + feature for feature in extra_lit_features] +
+               [native.package_name()] + srcs,
         env = default_env | {"RUNS_ON_GPU": str("gpu" in tags)},
         toolchains = [
             "//bazel/internal:current_gpu_toolchain",
-        ],
+        ] + default_test_env.toolchains,
         tags = [
             "no-mypy",
             "validate-lit-features",

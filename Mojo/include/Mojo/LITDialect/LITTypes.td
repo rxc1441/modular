@@ -175,9 +175,6 @@ def LIT_TypeSignatureType : LITType<"TypeSignature", "type_signature",
     static TypeSignatureType remapToSignature(
       function_ref<InFlightDiagnostic()> emitError,
       ParamDeclArrayAttr paramDecls, PogListAttr paramListAttrs);
-
-    /// Bind parameter values to the signature, returning a new one.
-    TypeSignatureType bind(ArrayRef<TypedAttr> values) const;
   }];
 }
 
@@ -205,30 +202,21 @@ def LIT_StructType : LITType<"Struct", "struct", [
   let parameters = (ins
     "SymbolAttr":$value,
     OptionalArrayRefParameter<"TypedAttr">:$paramValues,
-    DefaultValuedParameter<"TypeSignatureType",
-                           "TypeSignatureType::get($_ctxt)">:$signature,
     // Canonical type or null if already canonical.
     OptionalParameter<"StructType">:$canonical
   );
   let assemblyFormat = [{
-    `<` custom<StructTypeBody>($value, $paramValues) ``
-        (`,` $signature^)? `>`
+    `<` custom<StructTypeBody>($value, $paramValues) `>`
   }];
 
   let skipDefaultBuilders = 1;
   let builders = [
     TypeBuilderWithInferredContext<(ins "SymbolRefAttr":$name,
-                                        "TypeSignatureType":$signature)>,
-    TypeBuilderWithInferredContext<(ins "SymbolRefAttr":$name,
-                                        "ArrayRef<TypedAttr>":$paramValues,
-                                        "TypeSignatureType":$signature)>,
+                                        CArg<"ArrayRef<TypedAttr>", "{}">:$paramValues)>,
     // Override the default builder used by the generated parser so we can
     // make sure the canonical field is set right when the elements are changed.
     AttrBuilder<(ins "SymbolAttr":$name,
                      "ArrayRef<TypedAttr>":$paramValues,
-                     // TODO(MOCO-3542), we probably won't be needing the signature here after fully migration.
-                     // the signature should be imposed on the generator itself.
-                     "TypeSignatureType":$signature,
                      "StructType":$canonical)>
   ];
 
@@ -243,16 +231,6 @@ def LIT_StructType : LITType<"Struct", "struct", [
 
     /// Return an alias name if the StructType should be printed with an alias.
     static std::optional<StringRef> getAliasName(SymbolRefAttr symbol);
-
-    /// Bind parameter values to the struct type, returning a new struct type.
-    /// Expects the number of values to match the number of param values. Only
-    /// positions that are currently unbound can be updated.
-    StructType bindAll(ArrayRef<TypedAttr> values) const;
-
-    /// Bind parameter values to the struct type, returning a new struct type.
-    /// Expects the number of values to match the number of unbound parameters
-    /// in the current param values list.
-    StructType bindUnbound(ArrayRef<TypedAttr> values) const;
 
     /// Return the metatype of the type it has one.
     MetaType getMetaType();
@@ -413,8 +391,7 @@ def LIT_MetaType : LITType<"Meta", "meta",
 //===----------------------------------------------------------------------===//
 
 def LIT_OriginType : LITType<"Origin", "origin",
-    [DeclareTypeInterfaceMethods<ParameterTypeInterface,
-                                 ["supportsUnknownValue"]>,
+    [DeclareTypeInterfaceMethods<ParameterTypeInterface>,
      DeclareTypeInterfaceMethods<SugaredTypeInterface>]> {
   let summary = "Origin type";
   let description = [{
@@ -456,6 +433,10 @@ def LIT_OriginType : LITType<"Origin", "origin",
     /// Remove any OriginMutCast and Rebind if present.
     static TypedAttr stripMutCastAndRebind(TypedAttr origin);
 
+    /// Return the base of a field or element projection, or null if `origin`
+    /// is not a projection.
+    static TypedAttr getProjectionBase(TypedAttr origin);
+
     /// Returns true when `wider` is at least as wide as `narrower`, i.e.
     /// `union(wider, mutcast(narrower, wider's mutability))` collapses to
     /// `wider`; this compares origin sets, not mutability.
@@ -468,8 +449,7 @@ def LIT_OriginType : LITType<"Origin", "origin",
 //===----------------------------------------------------------------------===//
 
 def LIT_OriginSetType : LITType<"OriginSet", "origin.set",
-    [DeclareTypeInterfaceMethods<ParameterTypeInterface,
-                                 ["supportsUnknownValue"]>]> {
+    [DeclareTypeInterfaceMethods<ParameterTypeInterface>]> {
   let summary = "a singleton type representing a origin set";
   let description = [{
     The `!lit.origin.set` type is a singleton type that represents a origin
@@ -604,7 +584,7 @@ def LIT_RefPackType : LITType<"RefPack", "ref.pack",
     parser, the "variadic" will be a parametric list of types (e.g.
     `[f32, String]`) that is only expandable after elaboration, and this pack's
     runtime representation is semantically
-    `!kgen.struct<[!lit.ref<f32, lt>, !lit.ref<String, lt>]> isParamPack>`.
+    `!kgen.struct<(!lit.ref<f32, lt>, !lit.ref<String, lt>)>`.
 
     In addition to the variadic, this also takes the origin of the references,
     which indicates mutability of the references.

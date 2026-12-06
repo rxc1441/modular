@@ -30,14 +30,15 @@ from max.nn.common_layers.stacked_quant_moe import (
     StackedExpertParallelMoE,
     StackedQuantizedMoE,
 )
+from max.nn.ep import EPBuffers, combine, dispatch
+from max.nn.ep_config import EPConfig
 from max.nn.kernels import (
     moe_router_group_limited,
     moe_single_group_router_packed,
 )
-from max.nn.legacy.comm.ep import EPBatchManager, EPCommBuffers
 from max.nn.quant_config import QuantConfig
 from max.tensor import Tensor, default_dtype
-from max.tensor.sharding import DeviceMapping, Sharded
+from max.tensor.sharding import DeviceMapping, Replicated, Sharded
 
 from ..model_config import MuseSparkTextConfig
 from .norms import (
@@ -61,10 +62,11 @@ def decode_cond(
     sharded: Callable[[], Sequence[Tensor]],
     whole: Callable[[], Sequence[Tensor]],
     weights: Sequence[Tensor],
+    max_tokens: int = DECODE_MAX_TOKENS,
 ) -> list[Tensor]:
     """Runs ``sharded`` for a decode-sized step, else ``whole``.
 
-    A decode-sized step has at most :data:`DECODE_MAX_TOKENS` tokens.
+    A decode-sized step has at most ``max_tokens`` tokens.
 
     One graph-level cond spans the mesh, so a branch may hold collectives,
     and a captured decode graph holds only its own branch. ``out_specs``
@@ -75,7 +77,7 @@ def decode_cond(
     for w in weights:
         for shard in w.local_shards:
             TensorValue(shard)
-    pred = ops.shape_to_tensor([tokens])[0] <= DECODE_MAX_TOKENS
+    pred = ops.shape_to_tensor([tokens])[0] <= max_tokens
 
     def values(fn: Callable[[], Sequence[Tensor]]) -> list[TensorValue]:
         return [TensorValue(s) for t in fn() for s in t.local_shards]
@@ -133,6 +135,8 @@ class MuseSparkMoEBranch:
     """
 
     moe: MuseSparkEPMoE
+    ep: EPBuffers
+    """The exchange's buffers."""
     x: Tensor
     """The replicated input."""
     rows: Tensor
@@ -156,7 +160,9 @@ class MuseSparkMoEBranch:
         moe = self.moe
         h = moe.pre_expert_norm(moe.pre_expert_proj(self.rows))
         out = moe.post_expert_proj(
-            moe._routed(h, self.router_idx, self.router_weight, self.stacks)
+            moe._routed(
+                h, self.router_idx, self.router_weight, self.ep, self.stacks
+            )
         )
         # The gathered rows are ceil(t/2) + floor(t/2): t again.
         return F.rebind(out.to(self.x.mapping), self.x.shape)
@@ -388,7 +394,7 @@ class MuseSparkEPMoE(StackedExpertParallelMoE):
         self,
         config: MuseSparkTextConfig,
         quant_config: QuantConfig | None,
-        ep_batch_manager: EPBatchManager,
+        ep_config: EPConfig,
     ) -> None:
         super().__init__(
             hidden_dim=config.moe_hidden_size,
@@ -396,29 +402,38 @@ class MuseSparkEPMoE(StackedExpertParallelMoE):
             num_experts_per_token=config.num_experts_per_tok,
             moe_dim=config.moe_intermediate_size,
             quant_config=quant_config,
-            ep_batch_manager=ep_batch_manager,
+            ep_config=ep_config,
         )
         _add_muse_parts(self, config)
 
     def forward(
         self,
         x: Tensor,
-        comm: EPCommBuffers | None = None,
         layer_idx: Tensor | None = None,
+        stacks: ExpertStacks | None = None,
+        *,
+        ep: EPBuffers | None = None,
     ) -> Tensor:
         """Runs the layer on ``x``, each device's own rows.
 
         ``layer_idx`` is the int32 ``[1]`` MoE layer index, one shard per
-        device, required when the EP config counts expert load.
+        device, required when the EP config counts expert load. ``stacks``
+        are expert stacks built outside control flow, as
+        :meth:`ExpertParallelMoE.forward` takes them.
+
+        Raises:
+            ValueError: If not given ``ep``.
         """
-        if comm is not None:
-            self.ep_batch_manager.bind_comm_buffers(comm)
+        if ep is None:
+            raise ValueError("MuseSparkEPMoE.forward needs the ep buffers")
         h = self.pre_expert_norm(self.pre_expert_proj(x))
         return self.post_expert_proj(
-            self._routed(h, *self.gate(x), layer_idx=layer_idx)
+            self._routed(
+                h, *self.gate(x), ep, stacks=stacks, layer_idx=layer_idx
+            )
         )
 
-    def branch(self, x: Tensor) -> MuseSparkMoEBranch:
+    def branch(self, x: Tensor, ep: EPBuffers) -> MuseSparkMoEBranch:
         """Routes each device's own rows of the replicated ``x``."""
         rows = x.to(DeviceMapping(x.mesh, (Sharded(0),)))
         # Routed before the decode cond: an f32 router, or a cast of a value
@@ -426,6 +441,7 @@ class MuseSparkEPMoE(StackedExpertParallelMoE):
         router_idx, router_weight, routing = self.gate.packed(rows)
         return MuseSparkMoEBranch(
             self,
+            ep,
             x,
             rows,
             router_idx,
@@ -439,38 +455,41 @@ class MuseSparkEPMoE(StackedExpertParallelMoE):
         h: Tensor,
         router_idx: Tensor,
         router_weight: Tensor,
+        ep: EPBuffers,
         stacks: ExpertStacks | None = None,
         layer_idx: Tensor | None = None,
     ) -> Tensor:
         """The experts' combined output for each device's pooled rows ``h``."""
-        batch_mgr = self.ep_batch_manager
-        device_ids = [device.id for device in self.mesh.devices]
+        config = self.ep_config
         tokens = list(h.local_shards)
         stacks = stacks or self.expert_stacks()
         input_scales = (
-            [F.broadcast_to(s, [self.num_experts]) for s in stacks.global_scale]
+            Tensor.from_shard_values(
+                [
+                    F.broadcast_to(s, [self.num_experts])
+                    for s in stacks.global_scale
+                ],
+                DeviceMapping(self.mesh, (Replicated(),) * self.mesh.ndim),
+            )
             if stacks.global_scale is not None
             else None
         )
-        dispatched = batch_mgr.ep_dispatch_all(
-            tokens,
-            [ids.cast(DType.int32) for ids in router_idx.local_shards],
-            device_ids,
+        grouped, route = dispatch(
+            config,
+            ep,
+            h,
+            router_idx.cast(DType.int32),
             input_scales=input_scales,
-            layer_idx_per_device=(
-                [TensorValue(shard) for shard in layer_idx.local_shards]
-                if layer_idx is not None
-                else None
-            ),
+            layer_idx=layer_idx,
         )
         total_tokens = F.shape_to_tensor(tokens[0].shape)[0]
         for shard in tokens[1:]:
             total_tokens = total_tokens + F.shape_to_tensor(shard.shape)[0]
         estimated_total_m = (
-            total_tokens * self.num_experts_per_token // len(device_ids)
+            total_tokens * self.num_experts_per_token // self.mesh.num_devices
         ).cast(DType.uint32)
-        payload = EPDispatchPayload.from_dispatch(
-            dispatched, self.quant_config, batch_mgr.config
+        payload = EPDispatchPayload.from_grouped(
+            grouped, self.quant_config, config
         )
         down = self._local_compute(payload, None, estimated_total_m, stacks)
         # The combine reads only the routed rows, which the dispatch packs
@@ -479,13 +498,20 @@ class MuseSparkEPMoE(StackedExpertParallelMoE):
             self._local_expert_rows(out, payload.expert_start[i], i)
             for i, out in enumerate(down)
         ]
-        combined = batch_mgr.ep_combine_all(
-            normed, list(router_weight.local_shards), device_ids
+        combined = combine(
+            config,
+            ep,
+            Tensor.from_shard_values(normed, grouped.tokens.mapping),
+            route,
+            h,
+            router_weight,
         )
         return Tensor.from_shard_values(
             [
                 TensorValue(shard.cast(token.dtype))
-                for shard, token in zip(combined, tokens, strict=True)
+                for shard, token in zip(
+                    combined.local_shards, tokens, strict=True
+                )
             ],
             mapping=h.mapping,
         )
@@ -502,13 +528,14 @@ class MuseSparkEPMoE(StackedExpertParallelMoE):
         self,
         down: Tensor,
         expert_start: Tensor,
-        routed: Tensor,
         restore: Tensor,
         router_weight: Tensor,
         device: int,
+        out_dtype: DType = DType.float32,
     ) -> Tensor:
         # One launch: the norm reads the routed count, so no mask is built.
-        # bf16 halves the all-reduce that sums these over the devices.
+        # bf16 halves the all-reduce that sums these over the devices, so
+        # it is the dtype here whatever ``out_dtype`` asks for.
         norm = self.post_expert_norm
         return routed_rows_rms_norm_finalize(
             down,

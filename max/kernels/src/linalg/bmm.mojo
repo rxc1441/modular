@@ -30,14 +30,17 @@ from linalg.matmul.gpu.amd.blockwise_scaled_fp8_matmul_amd import (
     blockwise_scaled_fp8_matmul_amd_tile as _blockwise_scaled_fp8_matmul_amd_tile,
 )
 from max.algorithm import elementwise, sync_parallelize
-from max.algorithm.functional import _get_start_indices_of_nth_subvolume
+from max.algorithm.functional import (
+    _index_coord,
+    _start_indices_of_nth_element,
+)
 from max.gpu import (
     MAX_THREADS_PER_BLOCK_METADATA,
     WARP_SIZE,
     block_idx,
     global_idx,
 )
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from max.gpu.host.nvidia.tma import TensorMapSwizzle
 from max.gpu.host.info import A100, is_cpu
 from max.gpu.primitives.grid_controls import PDLLevel
@@ -49,11 +52,10 @@ from layout import (
     Idx,
     TensorLayout,
     TileTensor,
-    coord_to_index_list,
     row_major,
 )
 from layout.tma_async import TMATensorTile, create_tensor_tile
-from std.utils.coord import Coord
+from std.utils.coord import Coord, DynamicCoord
 from layout.layout import Layout
 from std.logger import Logger
 from std.memory import dealloc
@@ -61,7 +63,6 @@ from std.memory.alloc import Alignment, Layout as AllocLayout
 from max.runtime.asyncrt import parallelism_level
 from max.runtime.tracing import Trace, TraceLevel, get_safe_task_id, trace_arg
 from max.gpu.host.info import H100, MI355X, _is_sm10x_gpu
-from std.utils.index import IndexList
 from std.utils.numerics import get_accum_type
 from std.utils.static_tuple import StaticTuple
 from .matmul.cpu.apple_accelerate import (
@@ -103,20 +104,32 @@ from .utils_gpu import MatmulConfig, MatmulKernels
 comptime logger = Logger()
 
 
-# Similar to _get_start_indices_of_nth_subvolume but returns only the batch
-# dimensions for matmul, skipping the last 2 dimsnions.
 @inline(.always)
-def _get_batch_dims[
-    rank: Int
-](flat_index: Int, shape: IndexList[rank, ...], out res: type_of(shape)):
-    res = {}
-    var curr_index = flat_index
+def _batch_start_indices[
+    shape_types: TypeList[Trait=CoordLike, ...], //
+](batch: Int, shape: Coord[*shape_types]) -> StaticTuple[
+    Int, Coord[*shape_types].rank
+]:
+    """Returns the start indices of batch `batch` in the uncollapsed `shape`.
 
-    comptime for idx in range(rank - 2):
-        # Count from the back, skipping last two dims.
-        comptime i = rank - idx - 3
-        res[i] = curr_index % shape[i]
-        curr_index //= shape[i]
+    The last two (matrix) indices are zero.
+    """
+    return _start_indices_of_nth_element[
+        Coord[*shape_types].rank, shape_types, False, subvolume_rank=2
+    ](batch, shape)
+
+
+@inline(.always)
+def _nd_output_coord[
+    rank: Int
+](batch_start: StaticTuple[Int, rank], row: Int, col: Int) -> DynamicCoord[
+    .int64, rank
+]:
+    """Returns the uncollapsed output coordinate of `(row, col)` in a batch."""
+    var nd_coords = batch_start
+    nd_coords[rank - 2] = row
+    nd_coords[rank - 1] = col
+    return _index_coord(nd_coords)
 
 
 comptime _slice_types[
@@ -234,19 +247,16 @@ def _batched_matmul_cpu_impl[
     has_compute_fn: Bool,
     saturated_vnni: Bool,
 ](
-    c_tile: TileTensor[mut=True, c_type, address_space=.GENERIC, ...],
-    a_tile: TileTensor[mut=False, a_type, address_space=.GENERIC, ...],
-    b_tile: TileTensor[mut=False, b_type, address_space=.GENERIC, ...],
+    c_tile: TileTensor[mut=True, c_type, address_space=.generic, ...],
+    a_tile: TileTensor[mut=False, a_type, address_space=.generic, ...],
+    b_tile: TileTensor[mut=False, b_type, address_space=.generic, ...],
     epilogue_fn: EpilogueFnType,
     compute_fn: ComputeFnType,
     ctx: Optional[DeviceContext.CPU],
 ) raises:
     comptime assert rank < 5, "max rank for batched matmul is currently 4"
 
-    # Extract shape as IndexList for downstream functions.
-    var c_shape = rebind[IndexList[rank]](
-        coord_to_index_list(c_tile.layout.shape_coord())
-    )
+    var c_shape = c_tile.layout.shape_coord()
 
     # Batched matmul calls for MacOS >= 13.0.0 and a, b, c of type Float32 are
     # directed to the special Apple-specific implementation.
@@ -268,24 +278,22 @@ def _batched_matmul_cpu_impl[
     # Flatten to 3D TileTensor by collapsing batch dimensions.
     var collapsed_batches = 1
     comptime for i in range(rank - 2):
-        collapsed_batches *= c_shape[i]
-    var mat_rows = c_shape[rank - 2]
-    var mat_cols = c_shape[rank - 1]
+        collapsed_batches *= Int(c_shape[i])
+    var mat_rows = Int(c_shape[rank - 2])
+    var mat_cols = Int(c_shape[rank - 1])
 
-    var a_shape = rebind[IndexList[rank]](
-        coord_to_index_list(a_tile.layout.shape_coord())
-    )
-    var b_shape_idx = rebind[IndexList[rank]](
-        coord_to_index_list(b_tile.layout.shape_coord())
-    )
+    var a_shape = a_tile.layout.shape_coord()
+    var b_shape = b_tile.layout.shape_coord()
 
     var c = c_tile.reshape(row_major(collapsed_batches, mat_rows, mat_cols))
     var a = a_tile.reshape(
-        row_major(collapsed_batches, a_shape[rank - 2], a_shape[rank - 1])
+        row_major(
+            collapsed_batches, Int(a_shape[rank - 2]), Int(a_shape[rank - 1])
+        )
     )
     var b = b_tile.reshape(
         row_major(
-            collapsed_batches, b_shape_idx[rank - 2], b_shape_idx[rank - 1]
+            collapsed_batches, Int(b_shape[rank - 2]), Int(b_shape[rank - 1])
         )
     )
     var batch_size: Int = Int(c.dim[0]())
@@ -378,9 +386,7 @@ def _batched_matmul_cpu_impl[
 
             var b_view = b[batch, :, :]
 
-            var batch_coords = _get_start_indices_of_nth_subvolume[2](
-                batch, c_shape
-            )
+            var batch_coords = _batch_start_indices(batch, c_shape)
 
             @inline(.always)
             def epilogue_2d[
@@ -395,12 +401,11 @@ def _batched_matmul_cpu_impl[
                 # the caller provided the elementwise epilogue def over the original
                 # buffer rank, not the collapsed buffer rank
                 # so un-collapse the batch dims here
-                var nd_coords = batch_coords
-                nd_coords[rank - 1] = Int(out_coords[1])
-                nd_coords[rank - 2] = Int(out_coords[0])
-
                 epilogue_fn[c_type, width, alignment=alignment](
-                    Coord(nd_coords), out_val
+                    _nd_output_coord(
+                        batch_coords, Int(out_coords[0]), Int(out_coords[1])
+                    ),
+                    out_val,
                 )
 
             @inline(.always)
@@ -413,12 +418,11 @@ def _batched_matmul_cpu_impl[
                 comptime assert (
                     out_coords.rank == 2
                 ), "the matmul epilogue contract is rank 2"
-                var nd_coords = batch_coords
-                nd_coords[rank - 1] = Int(out_coords[1])
-                nd_coords[rank - 2] = Int(out_coords[0])
-
                 return compute_fn[c_type, width, alignment=alignment](
-                    Coord(nd_coords), out_val
+                    _nd_output_coord(
+                        batch_coords, Int(out_coords[0]), Int(out_coords[1])
+                    ),
+                    out_val,
                 )
 
             var sub_matmul_config = get_partitioned_matmul[
@@ -594,7 +598,7 @@ def _batched_matmul_cpu_impl[
     t"naive_batched_matmul_kernel_{c_type}_{a_type}_{b_type}_{transpose_b}{"_epilogue_fn" if has_epilogue_fn else ""}{"_compute_fn" if has_compute_fn else ""}",
 )
 def naive_batched_matmul_kernel[
-    rank: Int,
+    CShapeTypes: TypeList[Trait=CoordLike, ...],
     c_type: DType,
     a_type: DType,
     b_type: DType,
@@ -609,9 +613,9 @@ def naive_batched_matmul_kernel[
     has_compute_fn: Bool = False,
 ](
     c_tensor: TileTensor[c_type, CTensorType, MutAnyOrigin],  # m
-    a_tensor: TileTensor[a_type, ATensorType, ImmutAnyOrigin],  # m * k
-    b_tensor: TileTensor[b_type, BTensorType, ImmutAnyOrigin],  # 1 * k
-    c_buff_nd_shape: IndexList[rank],
+    a_tensor: TileTensor[a_type, ATensorType, ImmAnyOrigin],  # m * k
+    b_tensor: TileTensor[b_type, BTensorType, ImmAnyOrigin],  # 1 * k
+    c_buff_nd_shape: Coord[*CShapeTypes],
     epilogue_fn: EpilogueFnType,
     compute_fn: ComputeFnType,
 ) -> None:
@@ -620,7 +624,7 @@ def naive_batched_matmul_kernel[
     naive scalar accumulation loop over the contraction dimension.
 
     Parameters:
-        rank: Rank of the original (un-collapsed) output tensor.
+        CShapeTypes: Element types of `c_buff_nd_shape`.
         c_type: Output tensor element dtype.
         a_type: LHS input tensor element dtype.
         b_type: RHS input tensor element dtype.
@@ -680,19 +684,15 @@ def naive_batched_matmul_kernel[
         has_epilogue_fn and has_compute_fn
     ), "pass either epilogue_fn or compute_fn, not both"
     comptime if has_epilogue_fn or has_compute_fn:
-        var nd_corrds = _get_start_indices_of_nth_subvolume[2](
-            z, c_buff_nd_shape
+        var nd_coords = _nd_output_coord(
+            _batch_start_indices(z, c_buff_nd_shape), y, x
         )
-        nd_corrds[rank - 1] = x
-        nd_corrds[rank - 2] = y
         comptime if has_compute_fn:
             c_tensor[z, y, x] = compute_fn[c_type, 1, alignment=1](
-                Coord(nd_corrds), val.cast[c_type]()
+                nd_coords, val.cast[c_type]()
             )
         else:
-            epilogue_fn[c_type, 1, alignment=1](
-                Coord(nd_corrds), val.cast[c_type]()
-            )
+            epilogue_fn[c_type, 1, alignment=1](nd_coords, val.cast[c_type]())
     else:
         c_tensor[z, y, x] = val.cast[c_type]()
 
@@ -706,7 +706,7 @@ def naive_batched_matmul_kernel[
     t"batched_matmul_kernel_gpu_{c_type}_{a_type}_{b_type}_{transpose_b}{"_epilogue_fn" if has_epilogue_fn else ""}{"_compute_fn" if has_compute_fn else ""}",
 )
 def batched_matmul_kernel_gpu[
-    rank: Int,
+    CShapeTypes: TypeList[Trait=CoordLike, ...],
     c_type: DType,
     a_type: DType,
     b_type: DType,
@@ -721,9 +721,9 @@ def batched_matmul_kernel_gpu[
     has_compute_fn: Bool = False,
 ](
     c_tensor: TileTensor[c_type, CTensorType, MutAnyOrigin],  # m
-    a_tensor: TileTensor[a_type, ATensorType, ImmutAnyOrigin],  # m * k
-    b_tensor: TileTensor[b_type, BTensorType, ImmutAnyOrigin],  # 1 * k
-    c_buff_nd_shape: IndexList[rank],
+    a_tensor: TileTensor[a_type, ATensorType, ImmAnyOrigin],  # m * k
+    b_tensor: TileTensor[b_type, BTensorType, ImmAnyOrigin],  # 1 * k
+    c_buff_nd_shape: Coord[*CShapeTypes],
     epilogue_fn: EpilogueFnType,
     compute_fn: ComputeFnType,
 ):
@@ -733,7 +733,7 @@ def batched_matmul_kernel_gpu[
     `AMDMatmul` kernel on AMD hardware.
 
     Parameters:
-        rank: Rank of the original (un-collapsed) output tensor.
+        CShapeTypes: Element types of `c_buff_nd_shape`.
         c_type: Output tensor element dtype.
         a_type: LHS input tensor element dtype.
         b_type: RHS input tensor element dtype.
@@ -806,12 +806,12 @@ def batched_matmul_kernel_gpu[
         comptime assert (
             out_coords.rank == 2
         ), "the matmul epilogue contract is rank 2"
-        var nd_coords = _get_start_indices_of_nth_subvolume[2](
-            block_idx.z, c_buff_nd_shape
+        var nd_coords = _nd_output_coord(
+            _batch_start_indices(block_idx.z, c_buff_nd_shape),
+            Int(out_coords[0]),
+            Int(out_coords[1]),
         )
-        nd_coords[rank - 1] = Int(out_coords[1])
-        nd_coords[rank - 2] = Int(out_coords[0])
-        epilogue_fn[dtype, width, alignment=1](Coord(nd_coords), val)
+        epilogue_fn[dtype, width, alignment=1](nd_coords, val)
 
     @inline(.always)
     def nd_compute_fn[
@@ -823,12 +823,12 @@ def batched_matmul_kernel_gpu[
         comptime assert (
             out_coords.rank == 2
         ), "the matmul epilogue contract is rank 2"
-        var nd_coords = _get_start_indices_of_nth_subvolume[2](
-            block_idx.z, c_buff_nd_shape
+        var nd_coords = _nd_output_coord(
+            _batch_start_indices(block_idx.z, c_buff_nd_shape),
+            Int(out_coords[0]),
+            Int(out_coords[1]),
         )
-        nd_coords[rank - 1] = Int(out_coords[1])
-        nd_coords[rank - 2] = Int(out_coords[0])
-        return compute_fn[dtype, width, alignment=1](Coord(nd_coords), val)
+        return compute_fn[dtype, width, alignment=1](nd_coords, val)
 
     comptime assert not (
         has_epilogue_fn and has_compute_fn
@@ -1031,13 +1031,13 @@ def _batched_matmul_gpu_impl[
                     comptime assert (
                         out_coords.rank == 2
                     ), "the matmul epilogue contract is rank 2"
-                    var batch_coords = IndexList[rank](0)
-
-                    batch_coords[rank - 1] = Int(out_coords[1])
-                    batch_coords[rank - 2] = Int(out_coords[0])
-
                     epilogue_fn[dtype, width, alignment=1](
-                        Coord(batch_coords), val
+                        _nd_output_coord(
+                            StaticTuple[Int, rank](0),
+                            Int(out_coords[0]),
+                            Int(out_coords[1]),
+                        ),
+                        val,
                     )
 
                 _matmul_gpu[transpose_b=transpose_b](
@@ -1054,13 +1054,13 @@ def _batched_matmul_gpu_impl[
                     comptime assert (
                         out_coords.rank == 2
                     ), "the matmul epilogue contract is rank 2"
-                    var batch_coords = IndexList[rank](0)
-
-                    batch_coords[rank - 1] = Int(out_coords[1])
-                    batch_coords[rank - 2] = Int(out_coords[0])
-
                     return compute_fn[dtype, width, alignment=1](
-                        Coord(batch_coords), val
+                        _nd_output_coord(
+                            StaticTuple[Int, rank](0),
+                            Int(out_coords[0]),
+                            Int(out_coords[1]),
+                        ),
+                        val,
                     )
 
                 _matmul_gpu[transpose_b=transpose_b](
@@ -1074,9 +1074,7 @@ def _batched_matmul_gpu_impl[
     comptime a_k = a_tensor_reshaped.LayoutType._shape_types[2].static_value
     comptime c_n = c_tensor_reshaped.LayoutType._shape_types[2].static_value
 
-    var c_shape = rebind[IndexList[rank]](
-        coord_to_index_list(c_buf.layout.shape_coord())
-    )
+    var c_shape = c_buf.layout.shape_coord()
 
     # SM100 (B200+) batched BF16 matmul dispatch
     comptime use_SM100_kernels = ctx.target._has_blackwell_tcgen05()
@@ -1139,14 +1137,13 @@ def _batched_matmul_gpu_impl[
                         width=simd_width,
                         alignment=alignment * size_of[c_type](),
                     ](idx)
-                    var collapsed = coord_to_index_list(idx)
-                    var nd_coords = _get_start_indices_of_nth_subvolume[2](
-                        Int(collapsed[0]), c_shape
+                    var nd_coords = _nd_output_coord(
+                        _batch_start_indices(Int(idx[0]), c_shape),
+                        Int(idx[1]),
+                        Int(idx[2]),
                     )
-                    nd_coords[rank - 1] = collapsed[2]
-                    nd_coords[rank - 2] = collapsed[1]
                     epilogue_fn[c_type, simd_width, alignment=alignment](
-                        Coord(nd_coords), c_val
+                        nd_coords, c_val
                     )
 
                 elementwise[
@@ -1164,18 +1161,17 @@ def _batched_matmul_gpu_impl[
                     var c_val = c_tensor_reshaped.load[
                         width=simd_width, alignment=byte_alignment
                     ](idx)
-                    var collapsed = coord_to_index_list(idx)
-                    var nd_coords = _get_start_indices_of_nth_subvolume[2](
-                        Int(collapsed[0]), c_shape
+                    var nd_coords = _nd_output_coord(
+                        _batch_start_indices(Int(idx[0]), c_shape),
+                        Int(idx[1]),
+                        Int(idx[2]),
                     )
-                    nd_coords[rank - 1] = collapsed[2]
-                    nd_coords[rank - 2] = collapsed[1]
                     c_tensor_reshaped.store[
                         width=simd_width, alignment=byte_alignment
                     ](
                         idx,
                         compute_fn[c_type, simd_width, alignment=alignment](
-                            Coord(nd_coords), c_val
+                            nd_coords, c_val
                         ),
                     )
 
@@ -1200,7 +1196,7 @@ def _batched_matmul_gpu_impl[
         comptime kernels = MatmulKernels[a_type, b_type, c_type, transpose_b]()
 
         comptime batched_matmul_type = batched_matmul_kernel_gpu[
-            rank,
+            type_of(c_shape).Ts,
             c_tensor_reshaped.dtype,
             a_tensor_reshaped.dtype,
             b_tensor_reshaped.dtype,
@@ -1222,10 +1218,12 @@ def _batched_matmul_gpu_impl[
             a_tensor_reshaped.as_imm(),
             b_tensor_reshaped.as_imm(),
             c_shape,
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(grid_dim[0], grid_dim[1], batch_size),
+                block_dim=kernels.ampere_128x128_4.block_dim(),
+                shared_mem_bytes=kernels.ampere_128x128_4.shared_mem_usage(),
+            ),
             host_args=(epilogue_fn, compute_fn),
-            grid_dim=(grid_dim[0], grid_dim[1], batch_size),
-            block_dim=kernels.ampere_128x128_4.block_dim(),
-            shared_mem_bytes=kernels.ampere_128x128_4.shared_mem_usage(),
         )
     elif (
         has_static_NK
@@ -1249,7 +1247,7 @@ def _batched_matmul_gpu_impl[
             )
 
             comptime batched_matmul_type = batched_matmul_kernel_gpu[
-                rank,
+                type_of(c_shape).Ts,
                 c_tensor_reshaped.dtype,
                 a_tensor_reshaped.dtype,
                 b_tensor_reshaped.dtype,
@@ -1269,13 +1267,15 @@ def _batched_matmul_gpu_impl[
                 a_tensor_reshaped.as_imm(),
                 b_tensor_reshaped.as_imm(),
                 c_shape,
-                host_args=(epilogue_fn, compute_fn),
-                grid_dim=(
-                    ceildiv(n, block_n),
-                    ceildiv(m, block_m),
-                    batch_size,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=(
+                        ceildiv(n, block_n),
+                        ceildiv(m, block_m),
+                        batch_size,
+                    ),
+                    block_dim=config.block_dim(),
                 ),
-                block_dim=config.block_dim(),
+                host_args=(epilogue_fn, compute_fn),
             )
 
         if m <= 32:
@@ -1290,7 +1290,7 @@ def _batched_matmul_gpu_impl[
 
         comptime BLOCK_DIM = 16
         comptime bmm = naive_batched_matmul_kernel[
-            rank,
+            type_of(c_shape).Ts,
             c_type,
             a_type,
             b_type,
@@ -1308,13 +1308,15 @@ def _batched_matmul_gpu_impl[
             a_tensor_reshaped.as_imm(),
             b_tensor_reshaped.as_imm(),
             c_shape,
-            host_args=(epilogue_fn, compute_fn),
-            grid_dim=(
-                ceildiv(n, BLOCK_DIM),
-                ceildiv(m, BLOCK_DIM),
-                batch_size,
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(
+                    ceildiv(n, BLOCK_DIM),
+                    ceildiv(m, BLOCK_DIM),
+                    batch_size,
+                ),
+                block_dim=(BLOCK_DIM, BLOCK_DIM, 1),
             ),
-            block_dim=(BLOCK_DIM, BLOCK_DIM, 1),
+            host_args=(epilogue_fn, compute_fn),
         )
 
 
@@ -1326,9 +1328,9 @@ def batched_matmul[
     saturated_vnni: Bool = False,
     pdl_level: PDLLevel = PDLLevel.OVERLAP_AT_BEGINNING,
 ](
-    c_buf: TileTensor[mut=True, address_space=.GENERIC, ...],
-    a_buf: TileTensor[mut=False, address_space=.GENERIC, ...],
-    b_buf: TileTensor[mut=False, address_space=.GENERIC, ...],
+    c_buf: TileTensor[mut=True, address_space=.generic, ...],
+    a_buf: TileTensor[mut=False, address_space=.generic, ...],
+    b_buf: TileTensor[mut=False, address_space=.generic, ...],
     *,
     context: DeviceContext.Optional = DeviceContext.NoneValue,
 ) raises:
@@ -1380,9 +1382,9 @@ def batched_matmul[
     saturated_vnni: Bool = False,
     pdl_level: PDLLevel = PDLLevel.OVERLAP_AT_BEGINNING,
 ](
-    c_buf: TileTensor[mut=True, address_space=.GENERIC, ...],
-    a_buf: TileTensor[mut=False, address_space=.GENERIC, ...],
-    b_buf: TileTensor[mut=False, address_space=.GENERIC, ...],
+    c_buf: TileTensor[mut=True, address_space=.generic, ...],
+    a_buf: TileTensor[mut=False, address_space=.generic, ...],
+    b_buf: TileTensor[mut=False, address_space=.generic, ...],
     epilogue_fn: EpilogueFnType,
     *,
     context: DeviceContext.Optional = DeviceContext.NoneValue,
@@ -1440,9 +1442,9 @@ def batched_matmul[
     saturated_vnni: Bool = False,
     pdl_level: PDLLevel = PDLLevel.OVERLAP_AT_BEGINNING,
 ](
-    c_buf: TileTensor[mut=True, address_space=.GENERIC, ...],
-    a_buf: TileTensor[mut=False, address_space=.GENERIC, ...],
-    b_buf: TileTensor[mut=False, address_space=.GENERIC, ...],
+    c_buf: TileTensor[mut=True, address_space=.generic, ...],
+    a_buf: TileTensor[mut=False, address_space=.generic, ...],
+    b_buf: TileTensor[mut=False, address_space=.generic, ...],
     compute_fn: ComputeFnType,
     *,
     context: DeviceContext.Optional = DeviceContext.NoneValue,
@@ -1503,9 +1505,9 @@ def _batched_matmul[
     saturated_vnni: Bool,
     pdl_level: PDLLevel = PDLLevel(),
 ](
-    c_buf: TileTensor[mut=True, address_space=.GENERIC, ...],
-    a_buf: TileTensor[mut=False, address_space=.GENERIC, ...],
-    b_buf: TileTensor[mut=False, address_space=.GENERIC, ...],
+    c_buf: TileTensor[mut=True, address_space=.generic, ...],
+    a_buf: TileTensor[mut=False, address_space=.generic, ...],
+    b_buf: TileTensor[mut=False, address_space=.generic, ...],
     epilogue_fn: EpilogueFnType,
     compute_fn: ComputeFnType,
     context: DeviceContext.Optional,
@@ -1530,16 +1532,9 @@ def _batched_matmul[
 
     comptime rank = c_buf.rank
 
-    # Build shape IndexLists from TileTensor for tracing.
-    var a_shape = rebind[IndexList[rank]](
-        coord_to_index_list(a_buf.layout.shape_coord())
-    )
-    var b_shape = rebind[IndexList[rank]](
-        coord_to_index_list(b_buf.layout.shape_coord())
-    )
-    var c_shape = rebind[IndexList[rank]](
-        coord_to_index_list(c_buf.layout.shape_coord())
-    )
+    var a_shape = a_buf.layout.shape_coord()
+    var b_shape = b_buf.layout.shape_coord()
+    var c_shape = c_buf.layout.shape_coord()
 
     @inline(.always)
     def description_fn() {var a_shape, var b_shape, var c_shape, imm} -> String:
@@ -1584,7 +1579,7 @@ def batched_matmul_shape[
     rank: Int
 ](
     a_buff: TileTensor[mut=False, ...], b_buff: TileTensor[mut=False, ...]
-) raises -> IndexList[rank]:
+) raises -> DynamicCoord[.int, rank]:
     """
     Compute the output shape of a `batch_matmul` operation, and assert the
     inputs are compatible.
@@ -1618,10 +1613,10 @@ def batched_matmul_shape[
     if foundMismatch:
         raise Error("[batch_matmul] inputs batch dimensions must match")
 
-    var output_shape = rebind[IndexList[rank]](
-        coord_to_index_list(a_buff.layout.shape_coord())
-    )
-    output_shape[rank - 1] = Int(b_buff.dim[rank - 1]())
+    var output_shape = DynamicCoord[.int, rank]()
+    comptime for i in range(rank - 1):
+        output_shape.replace_dynamic[i](Int(a_buff.dim[i]()))
+    output_shape.replace_dynamic[rank - 1](Int(b_buff.dim[rank - 1]()))
 
     return output_shape
 
@@ -1674,7 +1669,7 @@ def _bmm_sm100_blockwise_scaled_fp8_kernel[
         a_scales_tile_shape,
         a_scales_desc_shape,
     ],
-    b_scales_tensor: TileTensor[b_scales_type, b_scales_layout, ImmutAnyOrigin],
+    b_scales_tensor: TileTensor[b_scales_type, b_scales_layout, ImmAnyOrigin],
     num_iters: Int32,
     epilogue_fn: EpilogueFnType,
 ):
@@ -2044,10 +2039,12 @@ def _bmm_sm100_blockwise_scaled_fp8_impl[
         a_scales_tma_op,
         b_scales_,
         Int32(ceildiv(K, BK)),
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(ceildiv(N, BN), ceildiv(M, BM), batch_size),
+            block_dim=(block_dim),
+            shared_mem_bytes=smem_use,
+        ),
         host_args=(epilogue_fn,),
-        grid_dim=(ceildiv(N, BN), ceildiv(M, BM), batch_size),
-        block_dim=(block_dim),
-        shared_mem_bytes=smem_use,
     )
 
 
@@ -2086,10 +2083,10 @@ def blockwise_scaled_fp8_matmul_amd_batched_kernel[
     K: Int,
 ](
     c: TileTensor[c_type, c_layout, MutAnyOrigin],
-    a: TileTensor[a_type, a_layout, ImmutAnyOrigin],
-    b: TileTensor[b_type, b_layout, ImmutAnyOrigin],
-    a_scales: TileTensor[a_scales_type, a_scale_layout, ImmutAnyOrigin],
-    b_scales: TileTensor[b_scales_type, b_scale_layout, ImmutAnyOrigin],
+    a: TileTensor[a_type, a_layout, ImmAnyOrigin],
+    b: TileTensor[b_type, b_layout, ImmAnyOrigin],
+    a_scales: TileTensor[a_scales_type, a_scale_layout, ImmAnyOrigin],
+    b_scales: TileTensor[b_scales_type, b_scale_layout, ImmAnyOrigin],
 ):
     """One launch for the whole batch of a blockwise-scaled FP8 dense matmul.
 
@@ -2298,11 +2295,11 @@ def blockwise_scaled_fp8_matmul_amd_batched[
     ), "AMD tiled batched dispatch requires static trailing N (c) and K (a)"
 
     # GENERIC address space, matching the kernel's parameter types.
-    var c = c_.address_space_cast[.GENERIC]()
-    var a = a_.address_space_cast[.GENERIC]()
-    var b = b_.address_space_cast[.GENERIC]()
-    var a_scales = a_scales_.address_space_cast[.GENERIC]()
-    var b_scales = b_scales_.address_space_cast[.GENERIC]()
+    var c = c_.address_space_cast[.generic]()
+    var a = a_.address_space_cast[.generic]()
+    var b = b_.address_space_cast[.generic]()
+    var a_scales = a_scales_.address_space_cast[.generic]()
+    var b_scales = b_scales_.address_space_cast[.generic]()
 
     var batch_size = Int(c.dim(0))
     var M = Int(c.dim(1))
@@ -2361,8 +2358,10 @@ def blockwise_scaled_fp8_matmul_amd_batched[
         b,
         a_scales,
         b_scales,
-        grid_dim=(ceildiv(N, BN), ceildiv(M, BM), batch_size),
-        block_dim=(num_threads, 1, 1),
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(ceildiv(N, BN), ceildiv(M, BM), batch_size),
+            block_dim=(num_threads, 1, 1),
+        ),
     )
 
     # The whole batch is one kernel launch (grid.z = batch); that is the
@@ -2458,11 +2457,11 @@ def _batched_matmul_dynamic_scaled_fp8_amd_tiled[
     # ---- per-batch fallback for shapes the AMD tiled kernel cannot tile -----
 
     # Require GENERIC address space, matching the tiled/naive kernels.
-    var c = c_.address_space_cast[.GENERIC]()
-    var a = a_.address_space_cast[.GENERIC]()
-    var b = b_.address_space_cast[.GENERIC]()
-    var a_scales = a_scales_.address_space_cast[.GENERIC]()
-    var b_scales = b_scales_.address_space_cast[.GENERIC]()
+    var c = c_.address_space_cast[.generic]()
+    var a = a_.address_space_cast[.generic]()
+    var b = b_.address_space_cast[.generic]()
+    var a_scales = a_scales_.address_space_cast[.generic]()
+    var b_scales = b_scales_.address_space_cast[.generic]()
 
     comptime assert c.flat_rank == 3
     comptime assert a.flat_rank == 3
@@ -2609,11 +2608,11 @@ def batched_matmul_dynamic_scaled_fp8_naive[
                 1, BLOCK_SCALE_N, BLOCK_SCALE_K
             ),
         ](
-            c[batch, :, :].address_space_cast[.GENERIC](),
-            a[batch, :, :].address_space_cast[.GENERIC](),
-            b[batch, :, :].address_space_cast[.GENERIC](),
-            a_scales[batch, :, :].address_space_cast[.GENERIC](),
-            b_scales[batch, :, :].address_space_cast[.GENERIC](),
+            c[batch, :, :].address_space_cast[.generic](),
+            a[batch, :, :].address_space_cast[.generic](),
+            b[batch, :, :].address_space_cast[.generic](),
+            a_scales[batch, :, :].address_space_cast[.generic](),
+            b_scales[batch, :, :].address_space_cast[.generic](),
             ctx,
         )
         dispatches += 1

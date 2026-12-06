@@ -25,6 +25,7 @@
 #include "MojoUtils.h"
 #include "ParserBase.h"
 #include "ParserEvaluationContext.h"
+#include "ParserProfiler.h"
 #include "Support/LogicalResult.h"
 #include "Traits.h"
 
@@ -34,6 +35,7 @@
 
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/SaveAndRestore.h"
 
 #include <deque>
 
@@ -79,7 +81,10 @@ DeclResolver::DiagnosticDeclContextChanger::~DiagnosticDeclContextChanger() {
 //     bar()
 //   foo()
 
-DeclResolver::DeclResolver(SharedState &state) : SharedStateUser(state) {}
+DeclResolver::DeclResolver(SharedState &state) : SharedStateUser(state) {
+  if (isParserStatsEnabled())
+    profiler = std::make_unique<ParserProfiler>(state);
+}
 
 DeclResolver::~DeclResolver() {
   // Run the destructors on all the ASTDecl objects to make sure any
@@ -1623,9 +1628,16 @@ LogicalResult DeclResolver::resolve(ASTDecl &decl, DeclResolvedness howResolved,
     return failure();
   }
 
+  // Lazily resolved declarations, such as stdlib methods, need a fresh budget.
+  // Otherwise an expression just under the limit makes them report the error.
+  llvm::SaveAndRestore depth(shared.exprNestingDepth, 0u);
+  llvm::SaveAndRestore diagnosed(shared.exprTooDeepDiagnosed, false);
+
   // Handle decls that are loaded from bytecode. These decls are not parsed like
   // decls originating from source files.
   if (decl.loadedFromBytecode) {
+    ParserProfiler::Scope profile(profiler.get(), decl,
+                                  ParserActivity::Bytecode);
     if (failed(shared.resolveDeclFromBytecode(decl, howResolved)))
       decl.setErroneous();
     else if (howResolved == DeclResolvedness::body)
@@ -1637,6 +1649,10 @@ LogicalResult DeclResolver::resolve(ASTDecl &decl, DeclResolvedness howResolved,
 
   // If the signature hasn't been parsed, do so.
   if (decl.resolvedness < DeclResolvedness::signature) {
+    ParserProfiler::Scope profile(profiler.get(), decl,
+                                  decl.getCursor().isInvalid()
+                                      ? ParserActivity::SyntheticSignature
+                                      : ParserActivity::Signature);
     if (decl.getCursor().isInvalid()) {
       if (failed(decl.resolveSyntheticSignature()))
         decl.setErroneous();
@@ -1659,14 +1675,22 @@ LogicalResult DeclResolver::resolve(ASTDecl &decl, DeclResolvedness howResolved,
   // If the declaration hasn't been fully parsed and we need to, do so.
   if (decl.resolvedness < DeclResolvedness::body &&
       howResolved == DeclResolvedness::body) {
+    // A deferred source module has no cursor until it materializes, but its
+    // body still comes from source.
+    ParserProfiler::Scope profile(profiler.get(), decl,
+                                  decl.getCursor().isInvalid() &&
+                                          !isa<FileModuleASTDecl>(decl)
+                                      ? ParserActivity::SyntheticBody
+                                      : ParserActivity::Body);
     auto checkEndOfBodyCursor = [&](Lexer &lexer) {
       // If the final parse of the declaration didn't match the initial
       // parse, report an error about unrecognized tokens at end of
       // declaration.
       if (!decl.isMatchingEndCursor(lexer.getCursor()) && !decl.isErroneous()) {
         if (lexer.getToken().isAny(Token::kw_def, Token::kw_struct,
-                                   Token::kw___enum, Token::kw_trait,
-                                   Token::kw_class, Token::kw_var)) {
+                                   Token::kw___enum, Token::kw___union,
+                                   Token::kw_trait, Token::kw_class,
+                                   Token::kw_var)) {
           lexer.emitTokenError(
               "definition isn't on its own line at the correct "
               "indentation");
@@ -1709,8 +1733,19 @@ LogicalResult DeclResolver::resolve(ASTDecl &decl, DeclResolvedness howResolved,
       completeModuleScope(decl);
   }
 
-  // If decl is busted, then return failure.
   declsCurrentlyProcessing.pop();
+  // A check can resolve more structs, which can hold back more checks, so each
+  // check leaves the queue before it runs.
+  while (!checksWaitingForStructs.empty() &&
+         llvm::none_of(declsCurrentlyProcessing.stack,
+                       llvm::IsaPred<StructASTDecl>)) {
+    llvm::unique_function<void()> check =
+        std::move(checksWaitingForStructs.front());
+    checksWaitingForStructs.pop_front();
+    check();
+  }
+
+  // If decl is busted, then return failure.
   return success(!decl.isErroneous());
 }
 
@@ -2323,8 +2358,14 @@ StringAttr DeclResolver::getMangledName(StringAttr baseName, ASTDecl &container,
 
     // Add suffix to disambiguate overloadable conventions.
     switch (convention) {
+    case ArgConvention::Unresolved:
+      llvm_unreachable("unresolved convention in a resolved signature");
     case ArgConvention::OwnedReg:
       llvm_unreachable("not used by the parser");
+    case ArgConvention::PackImmMem:
+    case ArgConvention::PackMut:
+    case ArgConvention::PackOwnedMem:
+      llvm_unreachable("pack arguments are mangled above");
     case ArgConvention::OwnedMem:
     case ArgConvention::DeinitMem:
       mangledName += '$';

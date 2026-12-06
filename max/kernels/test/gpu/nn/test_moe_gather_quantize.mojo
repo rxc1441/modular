@@ -41,7 +41,7 @@ envelopes.
 """
 
 from std.atomic import Atomic, Ordering
-from std.memory import bitcast, unsafe_stack_allocation
+from std.memory import bitcast
 from std.random import random_float64, random_ui64, seed
 from std.utils.numerics import inf, nan
 from std.sys import align_of
@@ -66,6 +66,7 @@ from std.utils import StaticTuple
 import max.gpu.primitives.warp as warp
 
 from linalg.block_scaled_quantization import (
+    moe_cast_window_bf16,
     moe_gather_quantize_mx_amd,
     moe_sort_gather_quantize_fused_supported,
     moe_sort_gather_quantize_mx_amd,
@@ -551,15 +552,17 @@ def _moe_sort_broken_rank_kernel[
     var wid = warp_id()
     var nw = block_dim.x // WARP_SIZE
 
-    var hist = unsafe_stack_allocation[
-        NUM_EXPERTS, UInt32, address_space=.SHARED
-    ]()
-    var part = unsafe_stack_allocation[
-        MAX_QUERIES * MAX_WARPS, UInt32, address_space=.SHARED
-    ]()
-    var result = unsafe_stack_allocation[
-        MAX_QUERIES, UInt32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var hist_storage = Array[UInt32, NUM_EXPERTS](uninitialized=True)
+    var hist = hist_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var part_storage = Array[UInt32, MAX_QUERIES * MAX_WARPS](
+        uninitialized=True
+    )
+    var part = part_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var result_storage = Array[UInt32, MAX_QUERIES](uninitialized=True)
+    var result = result_storage.unsafe_ptr()
 
     with PDL[overlap_at_beginning=True]():
         var e_i = UInt32(topk_ids.unsafe_offset(i).unsafe_load())
@@ -624,7 +627,7 @@ def _moe_sort_broken_rank_kernel[
             if j0 < n:
                 comptime for l in range(4):
                     _ = Atomic[UInt32, scope="workgroup"].fetch_add[
-                        ordering=Ordering.RELAXED
+                        ordering=.relaxed
                     ](hist.unsafe_offset(Int(keys[l]) >> 16), UInt32(1))
             var local_max = UInt32(0)
             for x in range(tid, NUM_EXPERTS, SORT_BLOCK_THREADS):
@@ -954,6 +957,531 @@ def run_sort_case[
     _ = cand_stats_h
     _ = cand_q_h
     _ = cand_s_h
+
+
+@inline(.always)
+def _bf16_rne(x: Float32) -> Scalar[.bfloat16]:
+    """Rounds an fp32 to bf16, nearest-even, as the graph's `.cast` does.
+
+    A NaN narrows to its own top mantissa bits with the quiet bit set, which is
+    what the hardware conversion writes: adding the rounding bias to a NaN
+    would carry into the exponent and could even flip the sign.
+    """
+    var bits = UInt32(bitcast[.uint32](x))
+    if (bits & UInt32(0x7F800000)) == UInt32(0x7F800000) and (
+        bits & UInt32(0x007FFFFF)
+    ) != UInt32(0):
+        return bitcast[.bfloat16](UInt16((bits >> 16) | UInt32(0x0040)))
+    var lsb = (bits >> 16) & UInt32(1)
+    var rounded = bits + UInt32(0x7FFF) + lsb
+    return bitcast[.bfloat16](UInt16(rounded >> 16))
+
+
+@inline(.always)
+def _window_probe(v: Scalar[.bfloat16], col: Int) -> Float32:
+    """The fp32 the window column carries: rounding ties plus the cast's edges.
+
+    Every fourth column is a round-to-nearest-even tie (see
+    `_rounding_probe`); one column in 256 instead carries a value the
+    narrowing has to decide specially -- infinity, negative infinity, NaNs
+    whose payload and sign must survive, the smallest subnormal, or the
+    largest finite fp32, which overflows to infinity.
+    """
+    if col % 256 == 0:
+        return inf[.float32]()
+    if col % 256 == 32:
+        return bitcast[.float32](UInt32(0x7FABCDEF))
+    if col % 256 == 64:
+        return -inf[.float32]()
+    if col % 256 == 96:
+        return bitcast[.float32](UInt32(0xFF800001))
+    if col % 256 == 128:
+        return nan[.float32]()
+    if col % 256 == 192:
+        return bitcast[.float32](UInt32(1))
+    if col % 256 == 255:
+        return bitcast[.float32](UInt32(0x7F7FFFFF))
+    return _rounding_probe(v, col)
+
+
+@inline(.always)
+def _bf16_neighbour(v: Scalar[.bfloat16], up: Bool) -> Scalar[.bfloat16]:
+    """The next bf16 value above (or below) `v`, in magnitude."""
+    var bits = UInt16(bitcast[.uint16](v))
+    var magnitude = bits & UInt16(0x7FFF)
+    if magnitude == UInt16(0x7FFF):
+        return v
+    if up:
+        return bitcast[.bfloat16](bits + UInt16(1))
+    return bitcast[.bfloat16](bits - UInt16(1))
+
+
+@inline(.always)
+def _rounding_probe(v: Scalar[.bfloat16], col: Int) -> Float32:
+    """An fp32 value that needs rounding to become a bf16, cycling the cases.
+
+    Every fourth column takes one of: the value itself (a control that must
+    round to itself), the exact midpoint to the neighbour above, the midpoint
+    to the neighbour below (both are round-to-nearest-EVEN ties, so they land
+    on whichever side has an even mantissa), and a quarter step, which is not
+    a tie and must round back to `v`. A kernel that truncates, or that rounds
+    half away from zero, gets one of these wrong.
+    """
+    var base = v.cast[.float32]()
+    if col % 4 == 0:
+        return base
+    # A zero has no smaller magnitude to step to: its predecessor's bit
+    # pattern is a NaN, which is not what this probe is testing.
+    if (UInt16(bitcast[.uint16](v)) & UInt16(0x7FFF)) == UInt16(0):
+        return base
+    var other = _bf16_neighbour(v, up=col % 4 == 1).cast[.float32]()
+    if col % 4 == 3:
+        return base + (other - base) / Float32(4.0)
+    return (base + other) / Float32(2.0)
+
+
+@inline(.always)
+def _nan() -> Float32:
+    """A quiet NaN: the poison the wide row's pad columns carry."""
+    return bitcast[.float32](UInt32(0x7FC00000))
+
+
+def run_sort_fp32_wide_case[
+    num_experts: Int = NUM_EXPERTS, num_cols: Int = LATENT, topk: Int = TOPK
+](num_tokens: Int, spread: String, ctx: DeviceContext) raises:
+    """The same rows read as `float32` out of a wider buffer.
+
+    The graph used to round the merged entry GEMM's fp32 latent to bfloat16
+    in its own launch. The kernel now rounds each value itself, so feeding
+    it those fp32 columns -- the latent leading a wider row, exactly as
+    that GEMM writes them -- must produce byte-identical payloads and
+    scales to the bf16 input.
+    """
+    comptime scale_cols = num_cols // SF
+    # The merged entry GEMM's shared gate/up and router columns follow the
+    # latent; the quantize must not read them, so they are poison: NaN turns
+    # any over-read into a NaN payload or block scale instead of a value that
+    # happens to match.
+    comptime pad_cols = 64
+    comptime wide_cols = num_cols + pad_cols
+    var slots = num_tokens * topk
+    var topk_h = gen_topk_ids[num_experts, topk](spread, num_tokens, 7)
+    var latent_h = gen_latent[num_cols](num_tokens, 11)
+    # The wide row carries fp32 values that NEED the in-kernel rounding,
+    # including round-to-nearest-even ties, and `expect_h` is what the graph's
+    # own `.cast(DType.bfloat16)` would write for them -- the reference reads
+    # that, so a kernel that truncates or rounds ties the wrong way fails.
+    var expect_h = ctx.enqueue_create_host_buffer[.bfloat16](
+        num_tokens * num_cols
+    )
+    var wide_h = List[Scalar[.float32]]()
+    for row in range(num_tokens):
+        for col in range(wide_cols):
+            if col < num_cols:
+                var probe = _rounding_probe(latent_h[row * num_cols + col], col)
+                wide_h.append(probe)
+                expect_h[row * num_cols + col] = _bf16_rne(probe)
+            else:
+                wide_h.append(_nan())
+
+    var topk_d = ctx.enqueue_create_buffer[.int32](slots)
+    var expect_d = ctx.enqueue_create_buffer[.bfloat16](num_tokens * num_cols)
+    var wide_d = ctx.enqueue_create_buffer[.float32](num_tokens * wide_cols)
+    var ref_order_d = ctx.enqueue_create_buffer[.uint32](slots)
+    var ref_start_d = ctx.enqueue_create_buffer[.uint32](num_experts + 1)
+    var ref_restore_d = ctx.enqueue_create_buffer[.uint32](slots)
+    var ref_ids_d = ctx.enqueue_create_buffer[.int32](num_experts)
+    var ref_stats_d = ctx.enqueue_create_buffer[.uint32](2)
+    var ref_q_d = ctx.enqueue_create_buffer[.float8_e4m3fn](slots * num_cols)
+    var ref_s_d = ctx.enqueue_create_buffer[.float8_e8m0fnu](slots * scale_cols)
+    var cand_order_d = ctx.enqueue_create_buffer[.uint32](slots)
+    var cand_start_d = ctx.enqueue_create_buffer[.uint32](num_experts + 1)
+    var cand_restore_d = ctx.enqueue_create_buffer[.uint32](slots)
+    var cand_ids_d = ctx.enqueue_create_buffer[.int32](num_experts)
+    var cand_stats_d = ctx.enqueue_create_buffer[.uint32](2)
+    var cand_q_d = ctx.enqueue_create_buffer[.float8_e4m3fn](slots * num_cols)
+    var cand_s_d = ctx.enqueue_create_buffer[.float8_e8m0fnu](
+        slots * scale_cols
+    )
+
+    ctx.enqueue_copy(topk_d, topk_h)
+    ctx.enqueue_copy(expect_d, expect_h)
+    ctx.enqueue_copy(wide_d, wide_h)
+
+    var topk_tt = TileTensor(topk_d, row_major(slots))
+    var expect_tt = TileTensor(expect_d, row_major(num_tokens, num_cols))
+    var wide_tt = TileTensor(wide_d, row_major(num_tokens, wide_cols))
+    var ref_order_tt = TileTensor(ref_order_d, row_major(slots))
+    var ref_start_tt = TileTensor(ref_start_d, row_major(num_experts + 1))
+    var ref_restore_tt = TileTensor(ref_restore_d, row_major(slots))
+    var ref_ids_tt = TileTensor(ref_ids_d, row_major(num_experts))
+    var ref_stats_tt = TileTensor(ref_stats_d, row_major(2))
+    var ref_q_tt = TileTensor(ref_q_d, row_major(slots, num_cols))
+    var ref_s_tt = TileTensor(ref_s_d, row_major(slots, scale_cols))
+    var cand_order_tt = TileTensor(cand_order_d, row_major(slots))
+    var cand_start_tt = TileTensor(cand_start_d, row_major(num_experts + 1))
+    var cand_restore_tt = TileTensor(cand_restore_d, row_major(slots))
+    var cand_ids_tt = TileTensor(cand_ids_d, row_major(num_experts))
+    var cand_stats_tt = TileTensor(cand_stats_d, row_major(2))
+    var cand_q_tt = TileTensor(cand_q_d, row_major(slots, num_cols))
+    var cand_s_tt = TileTensor(cand_s_d, row_major(slots, scale_cols))
+
+    # The reference reads the bf16 rows the graph's cast writes.
+    moe_sort_gather_quantize_mx_amd[num_experts=num_experts, num_cols=num_cols](
+        ctx,
+        ref_q_tt,
+        ref_s_tt,
+        expect_tt,
+        ref_order_tt,
+        ref_start_tt,
+        ref_restore_tt,
+        ref_ids_tt,
+        ref_stats_tt,
+        topk_tt,
+        topk,
+    )
+    # The candidate reads the wide fp32 columns and rounds them itself.
+    moe_sort_gather_quantize_mx_amd[num_experts=num_experts, num_cols=num_cols](
+        ctx,
+        cand_q_tt,
+        cand_s_tt,
+        wide_tt,
+        cand_order_tt,
+        cand_start_tt,
+        cand_restore_tt,
+        cand_ids_tt,
+        cand_stats_tt,
+        topk_tt,
+        topk,
+    )
+
+    var ref_order_h = ctx.enqueue_create_host_buffer[.uint32](slots)
+    var ref_q_h = ctx.enqueue_create_host_buffer[.float8_e4m3fn](
+        slots * num_cols
+    )
+    var ref_s_h = ctx.enqueue_create_host_buffer[.float8_e8m0fnu](
+        slots * scale_cols
+    )
+    var cand_order_h = ctx.enqueue_create_host_buffer[.uint32](slots)
+    var cand_q_h = ctx.enqueue_create_host_buffer[.float8_e4m3fn](
+        slots * num_cols
+    )
+    var cand_s_h = ctx.enqueue_create_host_buffer[.float8_e8m0fnu](
+        slots * scale_cols
+    )
+    ctx.enqueue_copy(ref_order_h, ref_order_d)
+    ctx.enqueue_copy(ref_q_h, ref_q_d)
+    ctx.enqueue_copy(ref_s_h, ref_s_d)
+    ctx.enqueue_copy(cand_order_h, cand_order_d)
+    ctx.enqueue_copy(cand_q_h, cand_q_d)
+    ctx.enqueue_copy(cand_s_h, cand_s_d)
+    ctx.synchronize()
+
+    check_sort_bytes_per_source[topk, num_cols](
+        ref_order_h, ref_q_h, ref_s_h, cand_order_h, cand_q_h, cand_s_h, slots
+    )
+    print(
+        "ok sortfused fp32-wide M=",
+        num_tokens,
+        " K=",
+        wide_cols,
+        " spread=",
+        spread,
+        sep="",
+    )
+
+    # The other two arms that take the same `num_cols` window -- the
+    # fan-out gather+quantize and the source-major scatter+quantize, both
+    # prefill-sized -- must round the wide fp32 columns the same way. They
+    # read `token_expert_order` / `restore_token_order`, so the sort above
+    # supplies the two orders and both arms are run twice: once over the
+    # bf16 rows the graph's cast writes, once over the fp32 window.
+    var gather_ref_q = ctx.enqueue_create_buffer[.float8_e4m3fn](
+        slots * num_cols
+    )
+    var gather_ref_s = ctx.enqueue_create_buffer[.float8_e8m0fnu](
+        slots * scale_cols
+    )
+    var gather_cand_q = ctx.enqueue_create_buffer[.float8_e4m3fn](
+        slots * num_cols
+    )
+    var gather_cand_s = ctx.enqueue_create_buffer[.float8_e8m0fnu](
+        slots * scale_cols
+    )
+    var scatter_ref_q = ctx.enqueue_create_buffer[.float8_e4m3fn](
+        slots * num_cols
+    )
+    var scatter_ref_s = ctx.enqueue_create_buffer[.float8_e8m0fnu](
+        slots * scale_cols
+    )
+    var scatter_cand_q = ctx.enqueue_create_buffer[.float8_e4m3fn](
+        slots * num_cols
+    )
+    var scatter_cand_s = ctx.enqueue_create_buffer[.float8_e8m0fnu](
+        slots * scale_cols
+    )
+    moe_gather_quantize_mx_amd(
+        ctx,
+        TileTensor(gather_ref_q, row_major(slots, num_cols)),
+        TileTensor(gather_ref_s, row_major(slots, scale_cols)),
+        expect_tt,
+        ref_order_tt,
+        topk,
+    )
+    moe_gather_quantize_mx_amd(
+        ctx,
+        TileTensor(gather_cand_q, row_major(slots, num_cols)),
+        TileTensor(gather_cand_s, row_major(slots, scale_cols)),
+        wide_tt,
+        ref_order_tt,
+        topk,
+    )
+    moe_source_scatter_quantize_mx_amd[num_cols=num_cols](
+        ctx,
+        TileTensor(scatter_ref_q, row_major(slots, num_cols)),
+        TileTensor(scatter_ref_s, row_major(slots, scale_cols)),
+        expect_tt,
+        ref_restore_tt,
+        topk,
+    )
+    moe_source_scatter_quantize_mx_amd[num_cols=num_cols](
+        ctx,
+        TileTensor(scatter_cand_q, row_major(slots, num_cols)),
+        TileTensor(scatter_cand_s, row_major(slots, scale_cols)),
+        wide_tt,
+        ref_restore_tt,
+        topk,
+    )
+    for arm in range(2):
+        var ref_q_buf = gather_ref_q if arm == 0 else scatter_ref_q
+        var ref_s_buf = gather_ref_s if arm == 0 else scatter_ref_s
+        var cand_q_buf = gather_cand_q if arm == 0 else scatter_cand_q
+        var cand_s_buf = gather_cand_s if arm == 0 else scatter_cand_s
+        var ref_q_h = ctx.enqueue_create_host_buffer[.float8_e4m3fn](
+            slots * num_cols
+        )
+        var ref_s_h = ctx.enqueue_create_host_buffer[.float8_e8m0fnu](
+            slots * scale_cols
+        )
+        var cand_q_h = ctx.enqueue_create_host_buffer[.float8_e4m3fn](
+            slots * num_cols
+        )
+        var cand_s_h = ctx.enqueue_create_host_buffer[.float8_e8m0fnu](
+            slots * scale_cols
+        )
+        ctx.enqueue_copy(ref_q_h, ref_q_buf)
+        ctx.enqueue_copy(ref_s_h, ref_s_buf)
+        ctx.enqueue_copy(cand_q_h, cand_q_buf)
+        ctx.enqueue_copy(cand_s_h, cand_s_buf)
+        ctx.synchronize()
+        for p in range(slots * num_cols):
+            # Compare the stored bytes: the fp8 scalars do not lower to a
+            # float compare.
+            assert_equal(
+                bitcast[.uint8](cand_q_h[p]),
+                bitcast[.uint8](ref_q_h[p]),
+                String(
+                    t"the fp32 window's payload differs from the graph cast's"
+                    t" in arm {arm} at {p}"
+                ),
+            )
+        for p in range(slots * scale_cols):
+            assert_equal(
+                bitcast[.uint8](cand_s_h[p]),
+                bitcast[.uint8](ref_s_h[p]),
+                String(
+                    t"the fp32 window's scales differ from the graph cast's"
+                    t" in arm {arm} at {p}"
+                ),
+            )
+    print(
+        "ok fp32-wide arms M=",
+        num_tokens,
+        " K=",
+        wide_cols,
+        " spread=",
+        spread,
+        sep="",
+    )
+
+    _ = ref_start_d
+    _ = ref_restore_d
+    _ = ref_ids_d
+    _ = ref_stats_d
+    _ = cand_start_d
+    _ = cand_restore_d
+    _ = cand_ids_d
+    _ = cand_stats_d
+
+
+def run_cast_window_case[
+    num_experts: Int = NUM_EXPERTS,
+    num_cols: Int = LATENT,
+    topk: Int = TOPK,
+    window_cols: Int = 1536,
+](num_tokens: Int, spread: String, ctx: DeviceContext) raises:
+    """The shared expert's trailing window, narrowed by the same launch.
+
+    The merged entry GEMM writes the latent, the shared experts' gate/up and
+    the router logits as one float32 row, and the exit collective reads the
+    gate/up half at the model dtype. The sort-fused kernel rounds that
+    trailing window while it walks the same rows, so the standalone cast
+    launch is gone; the arm that does not serve the shape
+    (`moe_cast_window_bf16`) must write the same bytes.
+
+    The window columns carry round-to-nearest-even ties, so a truncating or
+    wrong-tie-direction narrowing fails, and both window buffers start as
+    poison, so an unwritten element fails too.
+
+    `window_cols` defaults to the production width, 2 * 6144 / TP8: 3
+    wavefronts of the fused kernel's window writers (192 = 1536 // 8
+    threads). A window wider than one pass of an arm's writers takes its
+    multi-pass loop -- the fused kernel's CTA covers `num_cols` window
+    columns and the standalone cast's 256 threads cover 2048 -- which TP2
+    production reaches (window 6144 > latent 3584).
+    """
+    comptime scale_cols = num_cols // SF
+    comptime poison_cols = 32
+    comptime wide_cols = num_cols + window_cols + poison_cols
+    var slots = num_tokens * topk
+    var topk_h = gen_topk_ids[num_experts, topk](spread, num_tokens, 7)
+    var latent_h = gen_latent[num_cols](num_tokens, 11)
+    # The row the merged GEMM writes: the latent, then the window, then NaN
+    # poison no arm may read.
+    var wide_h = List[Scalar[.float32]]()
+    var expect_h = ctx.enqueue_create_host_buffer[.bfloat16](
+        num_tokens * window_cols
+    )
+    for row in range(num_tokens):
+        for col in range(wide_cols):
+            if col < num_cols:
+                wide_h.append(
+                    _rounding_probe(latent_h[row * num_cols + col], col)
+                )
+            elif col < num_cols + window_cols:
+                # The probe's base value wraps within the row: a window
+                # wider than the latent must not read past it.
+                var probe = _window_probe(
+                    latent_h[row * num_cols + (col - num_cols) % num_cols],
+                    col,
+                )
+                wide_h.append(probe)
+                expect_h[row * window_cols + col - num_cols] = _bf16_rne(probe)
+            else:
+                wide_h.append(_nan())
+
+    var topk_d = ctx.enqueue_create_buffer[.int32](slots)
+    var wide_d = ctx.enqueue_create_buffer[.float32](num_tokens * wide_cols)
+    var order_d = ctx.enqueue_create_buffer[.uint32](slots)
+    var start_d = ctx.enqueue_create_buffer[.uint32](num_experts + 1)
+    var restore_d = ctx.enqueue_create_buffer[.uint32](slots)
+    var ids_d = ctx.enqueue_create_buffer[.int32](num_experts)
+    var stats_d = ctx.enqueue_create_buffer[.uint32](2)
+    var q_d = ctx.enqueue_create_buffer[.float8_e4m3fn](slots * num_cols)
+    var s_d = ctx.enqueue_create_buffer[.float8_e8m0fnu](slots * scale_cols)
+    var fused_window_d = ctx.enqueue_create_buffer[.bfloat16](
+        num_tokens * window_cols
+    )
+    var fallback_window_d = ctx.enqueue_create_buffer[.bfloat16](
+        num_tokens * window_cols
+    )
+
+    var wide_tt = TileTensor(wide_d, row_major(num_tokens, wide_cols))
+    var topk_tt = TileTensor(topk_d, row_major(slots))
+    var order_tt = TileTensor(order_d, row_major(slots))
+    var start_tt = TileTensor(start_d, row_major(num_experts + 1))
+    var restore_tt = TileTensor(restore_d, row_major(slots))
+    var ids_tt = TileTensor(ids_d, row_major(num_experts))
+    var stats_tt = TileTensor(stats_d, row_major(2))
+    var q_tt = TileTensor(q_d, row_major(slots, num_cols))
+    var s_tt = TileTensor(s_d, row_major(slots, scale_cols))
+    var fused_window_tt = TileTensor(
+        fused_window_d, row_major(num_tokens, window_cols)
+    )
+    var fallback_window_tt = TileTensor(
+        fallback_window_d, row_major(num_tokens, window_cols)
+    )
+
+    var poison_h = ctx.enqueue_create_host_buffer[.bfloat16](
+        num_tokens * window_cols
+    )
+    for p in range(num_tokens * window_cols):
+        poison_h[p] = bitcast[.bfloat16](UInt16(0xABCD))
+
+    ctx.enqueue_copy(topk_d, topk_h)
+    ctx.enqueue_copy(wide_d, wide_h)
+    ctx.enqueue_copy(fused_window_d, poison_h)
+    ctx.enqueue_copy(fallback_window_d, poison_h)
+
+    # The one-launch arm: sort, gather, quantize and the window narrowing.
+    moe_sort_gather_quantize_mx_amd[
+        num_experts=num_experts, num_cols=num_cols, cast_cols=window_cols
+    ](
+        ctx,
+        q_tt,
+        s_tt,
+        wide_tt,
+        order_tt,
+        start_tt,
+        restore_tt,
+        ids_tt,
+        stats_tt,
+        topk_tt,
+        topk,
+        window=fused_window_tt.as_unsafe_any_origin().ptr,
+    )
+    # The arm that serves the shapes the one-launch kernel does not.
+    moe_cast_window_bf16[
+        in_dtype=DType.float32, num_cols=num_cols, cast_cols=window_cols
+    ](ctx, fallback_window_tt, wide_tt)
+
+    var fused_h = ctx.enqueue_create_host_buffer[.bfloat16](
+        num_tokens * window_cols
+    )
+    var fallback_h = ctx.enqueue_create_host_buffer[.bfloat16](
+        num_tokens * window_cols
+    )
+    ctx.enqueue_copy(fused_h, fused_window_d)
+    ctx.enqueue_copy(fallback_h, fallback_window_d)
+    ctx.synchronize()
+
+    for p in range(num_tokens * window_cols):
+        assert_equal(
+            bitcast[.uint16](fused_h[p]),
+            bitcast[.uint16](expect_h[p]),
+            String(
+                t"the fused arm's window differs from the graph cast's at {p}"
+                t" (M={num_tokens}, spread={spread})"
+            ),
+        )
+        assert_equal(
+            bitcast[.uint16](fallback_h[p]),
+            bitcast[.uint16](fused_h[p]),
+            String(
+                t"the standalone window cast differs from the fused arm's at"
+                t" {p} (M={num_tokens}, spread={spread})"
+            ),
+        )
+    print(
+        "ok cast-window M=",
+        num_tokens,
+        " lat=",
+        num_cols,
+        " window=",
+        window_cols,
+        " spread=",
+        spread,
+        sep="",
+    )
+
+    _ = order_d
+    _ = start_d
+    _ = restore_d
+    _ = ids_d
+    _ = stats_d
+    _ = q_d
+    _ = s_d
+    _ = topk_d
 
 
 def run_sort_out_of_range_case[
@@ -2323,6 +2851,25 @@ def main() raises:
         for m in [1, 8, 16, 32, 64]:
             for spread in ["u", "s", "p"]:
                 run_sort_case(m, spread, ctx)
+
+        # The same rows as the merged entry GEMM writes them: fp32, the
+        # latent leading a wider row, so the kernel rounds each value and
+        # the separate bf16 cast launch is gone.
+        for m in [1, 16, 64]:
+            for spread in ["u", "s", "p"]:
+                run_sort_fp32_wide_case(m, spread, ctx)
+
+        # The shared expert's window, narrowed by the routing glue instead of
+        # a pass of its own: both arms must write the graph cast's bytes.
+        # M=28 and M=32 are the K3 verify step's row counts.
+        for m in [1, 16, 28, 32, 64]:
+            for spread in ["u", "s", "p"]:
+                run_cast_window_case(m, spread, ctx)
+        # A window wider than one pass of either arm's writers: 4608 columns
+        # take the fused kernel two passes (its CTA covers `num_cols` window
+        # columns) and the standalone cast three (its 256 threads cover
+        # 2048).
+        run_cast_window_case[window_cols=4608](16, "u", ctx)
 
         # A small latent width shrinks the CTA below one warp, taking the
         # kernel's LDS-atomic fold instead of the warp-shuffle reduce.

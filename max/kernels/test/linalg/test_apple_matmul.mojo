@@ -35,7 +35,7 @@ from linalg.packing import (
 )
 from std.testing import assert_almost_equal, assert_true
 
-from std.utils.index import IndexList
+from std.utils.coord import DynamicCoord
 
 comptime alignment = 64
 comptime some_constant = 20
@@ -111,28 +111,28 @@ def test_matmul[
         mut=True,
         c_type,
         Engine=DefaultEngine[element_width=1],
-        address_space=.GENERIC,
+        address_space=.generic,
         ...,
     ],
     a: TileTensor[
         mut=False,
         a_type,
         Engine=DefaultEngine[element_width=1],
-        address_space=.GENERIC,
+        address_space=.generic,
         ...,
     ],
     b: TileTensor[
         mut=False,
         b_type,
         Engine=DefaultEngine[element_width=1],
-        address_space=.GENERIC,
+        address_space=.generic,
         ...,
     ],
     bp: TileTensor[
         mut=True,
         b_type,
         Engine=DefaultEngine[element_width=1],
-        address_space=.GENERIC,
+        address_space=.generic,
         ...,
     ],
     m: Int,
@@ -262,7 +262,7 @@ def test_matmul[
         row_major(n, k) if transpose_b else row_major(k, n),
     )
 
-    var padded_n_k: IndexList[2]
+    var padded_n_k: DynamicCoord[.int, 2]
     if kernel_type_m != 0:
         padded_n_k = _pack_matmul_b_shape_func_impl[
             a_type,
@@ -449,19 +449,19 @@ def test_batched_matmul[
 ](
     c: TileTensor[
         mut=True,
-        address_space=.GENERIC,
+        address_space=.generic,
         Engine=DefaultEngine[element_width=1],
         ...,
     ],
     a: TileTensor[
         mut=True,
-        address_space=.GENERIC,
+        address_space=.generic,
         Engine=DefaultEngine[element_width=1],
         ...,
     ],
     b: TileTensor[
         mut=True,
-        address_space=.GENERIC,
+        address_space=.generic,
         Engine=DefaultEngine[element_width=1],
         ...,
     ],

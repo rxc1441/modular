@@ -21,6 +21,7 @@
 #include "Mojo/LITDialect/LITDialect.h"
 #include "Mojo/LITDialect/LITOps.h"
 #include "Mojo/LITDialect/LITUtils.h"
+#include "Mojo/LITDialect/OriginTrackable.h"
 #include "Mojo/POPDialect/POPAttrs.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -55,10 +56,10 @@ void LITDialect::registerTypes() {
   // leaves and are not registered. Neither is LITStructAttr: it is usually a
   // small constant such as `DType.int` or `1` in `SIMD[DType.int, 1]`, where a
   // label costs more than it saves. Any operator nested inside one is still
-  // labeled at its own level. Field references (OriginFieldAttr,
-  // StructExtractAttr) are excluded like other references, and
-  // OriginMutCastAttr is elided by the pretty printer, so a label on it would
-  // mark nothing visible.
+  // labeled at its own level. Field and element references (OriginFieldAttr,
+  // OriginElementAttr, and StructExtractAttr) are excluded like other
+  // references. OriginMutCastAttr is elided by the pretty printer, so a label
+  // on it would mark nothing visible.
   dialect->registerNonTrivialParamAttrs<
       UnpackedAttr, OriginUnionAttr, OriginEqAttr, InteriorOriginAttr,
       OriginSubtreeAttr, OriginSetAttr, OriginSetUnionAttr, RefPackAttr>();
@@ -70,10 +71,7 @@ void LITDialect::registerTypes() {
         SmallVector<TypedAttr> values;
         if (failed(parseStructTypeParams(p, values)))
           return failure();
-
-        // FIXME: Shouldn't just work with fully bound types.
-        auto typeSig = TypeSignatureType::get(p.getContext());
-        return StructType::get(symbol, values, typeSig);
+        return StructType::get(symbol, values);
       });
 }
 
@@ -136,50 +134,6 @@ TypeSignatureType TypeSignatureType::get(MLIRContext *context) {
 
 StringAttr TypeSignatureType::getParamName(size_t idx) const {
   return getParamListAttrs().getName(idx);
-}
-
-/// Bind parameter values to the signature, returning a new one.
-TypeSignatureType TypeSignatureType::bind(ArrayRef<TypedAttr> values) const {
-  assert(values.size() == getParamTypes().size() &&
-         "expected full value set with UnboundAttrs for missing ones");
-
-  PogListAttr paramListAttr = getParamListAttrs();
-
-  SmallVector<Type> newParamTypes;
-  SmallVector<PogMetadataAttr> newPogs;
-
-  bool hasVarArg = false;
-  ParameterEvaluator evaluator;
-  for (auto [i, val, type, pogAttr] :
-       llvm::enumerate(values, getParamTypes(), paramListAttr.getPogs())) {
-    // If the current value is bound and we have a specified value, use it.
-    if (!::isa<UnboundAttr>(val)) {
-      evaluator.appendIndexBinding(val);
-      continue;
-    }
-
-    // Otherwise it is still unbound, maintain it as such.
-    newParamTypes.push_back(evaluator.getReboundType(type));
-    newPogs.push_back(
-        cast<PogMetadataAttr>(evaluator.getReboundAttribute(pogAttr)));
-    hasVarArg |= pogAttr.isAnyVarArg();
-
-    evaluator.appendIndexBinding(
-        ParamIndexRefAttr::get(newParamTypes.size() - 1, newParamTypes.back()));
-  }
-  ArgConvention origVariadicConvention =
-      hasVarArg ? paramListAttr.getOrigVariadicConvention()
-                : ArgConvention::ByRefError;
-
-  SmallVector<ConstraintAttr> newBodyConstraints;
-  for (ConstraintAttr constraint : paramListAttr.getBodyConstraints()) {
-    newBodyConstraints.push_back(
-        cast<ConstraintAttr>(evaluator.getReboundAttribute(constraint)));
-  }
-
-  auto paramListAttrs = PogListAttr::get(
-      getContext(), newPogs, newBodyConstraints, origVariadicConvention);
-  return TypeSignatureType::get(getContext(), newParamTypes, paramListAttrs);
 }
 
 //===----------------------------------------------------------------------===//
@@ -287,8 +241,7 @@ LogicalResult LIT::StructType::printValue(AsmPrinter &p, TypedAttr value,
 }
 
 LIT::StructType LIT::StructType::get(SymbolRefAttr name,
-                                     ArrayRef<TypedAttr> paramValues,
-                                     TypeSignatureType signature) {
+                                     ArrayRef<TypedAttr> paramValues) {
   auto nameSym = SymbolAttr::get(name);
 
   // If this struct type has sugar, we compute a canonical version of it to cut
@@ -301,32 +254,25 @@ LIT::StructType LIT::StructType::get(SymbolRefAttr name,
     anyDifferent |= canParams.back() != param;
   }
 
-  // This is canonical if all the parameters and signature are canonical. The
-  // SymbolRefAttr is always canonical.
+  // This is canonical if all the parameters are canonical. The SymbolRefAttr is
+  // always canonical.
   StructType canonical;
   if (anyDifferent) {
-    canonical = Base::get(name.getContext(), nameSym, canParams, signature,
+    canonical = Base::get(name.getContext(), nameSym, canParams,
                           /*canonical*/ StructType());
   }
 
-  return Base::get(name.getContext(), nameSym, paramValues, signature,
-                   canonical);
+  return Base::get(name.getContext(), nameSym, paramValues, canonical);
 }
 
 LIT::StructType LIT::StructType::get(MLIRContext *context, SymbolAttr name,
                                      ArrayRef<TypedAttr> paramValues,
-                                     TypeSignatureType signature,
                                      StructType canonical) {
   // This method gets called by client doing general structural replacements,
   // e.g. a parameter with an arbitrary attribute.  This can turn canonical
   // forms to non-canonical and visa-versa, so always recompute the canonical
   // pointer.
-  return get(name.getValue(), paramValues, signature);
-}
-
-LIT::StructType LIT::StructType::get(SymbolRefAttr name,
-                                     TypeSignatureType signature) {
-  return get(name, {}, signature);
+  return get(name.getValue(), paramValues);
 }
 
 SymbolRefAttr LIT::StructType::getSymbol() const {
@@ -366,8 +312,6 @@ LIT::StructType::verifySymbolUses(SymTabEvaluationContext &evaluationContext,
   evaluator.setEvaluationContext(&evaluationContext);
   SmallVector<ParamDeclAttr, 8> specializedDecls;
   for (ParamDeclAttr decl : decl.getInputParams()) {
-    // TODO(MOCO-3542): Remove once partially bound references are gone.
-    decl = ParamDeclAttr::get(decl.getName(), getCanonicalType(decl.getType()));
     specializedDecls.push_back(
         ::cast<ParamDeclAttr>(evaluator.getReboundAttribute(decl)));
   }
@@ -453,51 +397,6 @@ StringAttr LIT::StructType::getName() {
   return symbol.getNestedReferences().back().getAttr();
 }
 
-LIT::StructType LIT::StructType::bindAll(ArrayRef<TypedAttr> values) const {
-  assert(getParamValues().size() == values.size() && "expected full value set");
-
-  // The AnyStruct will have all of the parameters specified, e.g. something
-  // like:
-  // StructMetaType[Int : AnyType, UnboundAttr : I8, 42 : Int, UnboundAttr: F32]
-  // but the TypeSignatureType will just have [I8, F32].  The input value
-  // bindings must line up where they are already specified, but can further
-  // refine the SignatureType.  See what to pass down to it.
-
-  SmallVector<TypedAttr> newSignatureBindings;
-  bool hadNewBinding = false;
-  for (auto [cur, val] : llvm::zip(getParamValues(), values)) {
-    // If the current value is bound, maintain it.
-    if (!::isa<UnboundAttr>(cur)) {
-      assert(cur == val && "cannot change bound parameter value");
-    } else {
-      hadNewBinding |= !::isa<UnboundAttr>(val);
-      // Otherwise, propagate it into the TypeSignatureType.
-      newSignatureBindings.push_back(val);
-    }
-  }
-
-  // If we're refining our signature because we have new bindings, return an
-  // AnyStruct with the updated signature and values.
-  if (!hadNewBinding)
-    return *this;
-
-  auto newSig = getSignature().bind(newSignatureBindings);
-  return LIT::StructType::get(getSymbol(), values, newSig);
-}
-
-LIT::StructType LIT::StructType::bindUnbound(ArrayRef<TypedAttr> values) const {
-  SmallVector<TypedAttr> bindings;
-  auto it = values.begin();
-  for (TypedAttr value : getParamValues()) {
-    if (::isa<UnboundAttr>(value))
-      bindings.push_back(*it++);
-    else
-      bindings.push_back(value);
-  }
-  assert(it == values.end() && "expected all bindings to be consumed");
-  return bindAll(bindings);
-}
-
 /// We don't sugar always_inline builtin calls to things that produce a literal,
 /// we want things like "x+1" to fold to "5" when x is substituted with 4.
 std::optional<SugarKind>
@@ -540,7 +439,7 @@ LIT::StructType::canElideSugarFor(TypedAttr attr) const {
 
     // Aggressively desugar address spaces with known values.
     if (typeName == "AddressSpace") {
-      // We never need to sugar AddressSpace.GENERIC since AstPrinter knows
+      // We never need to sugar AddressSpace.generic since AstPrinter knows
       // about this.  We special case this because it is so common and would
       // otherwise massively bloat the IR of all pointers and references.
       if (auto addrElt =
@@ -563,12 +462,11 @@ LIT::StructType::canElideSugarFor(TypedAttr attr) const {
   return {};
 }
 
-Type LIT::StructType::getCachedCanonicalType(Type type) const {
+Type LIT::StructType::getCachedCanonicalType() const {
   // Struct type has a canonical type cache to cut recursive walks.
-  auto structType = cast<LIT::StructType>(type);
-  if (auto can = structType.getCanonical())
+  if (auto can = getCanonical())
     return can;
-  return structType;
+  return *this;
 }
 
 SymbolRefAttr LIT::StructType::getSymbolRef() const {
@@ -581,8 +479,7 @@ SymbolRefAttr LIT::StructType::getSymbolRef() const {
 
 static OptionalParseResult parseTypeValue(AsmParser &p, TypedAttr &value,
                                           Type metatype) {
-  auto typeParser = [metatype](AsmParser &p,
-                               Type &typeValue) -> OptionalParseResult {
+  auto typeParser = [](AsmParser &p, Type &typeValue) -> OptionalParseResult {
     SymbolRefAttr symbol;
     OptionalParseResult result = p.parseOptionalAttribute(symbol);
     if (result.has_value()) {
@@ -591,12 +488,7 @@ static OptionalParseResult parseTypeValue(AsmParser &p, TypedAttr &value,
       SmallVector<TypedAttr> values;
       if (parseParameterValues(p, values))
         return failure();
-      TypeSignatureType typeSig;
-      if (auto anyStruct = dyn_cast<StructMetaType>(metatype))
-        typeSig = anyStruct.getSignature();
-      else
-        typeSig = TypeSignatureType::get(p.getContext());
-      typeValue = LIT::StructType::get(symbol, values, typeSig);
+      typeValue = LIT::StructType::get(symbol, values);
     } else {
       result = parseOptionalKGENType(p, typeValue);
     }
@@ -947,6 +839,14 @@ OptionalParseResult OriginType::parseValue(AsmParser &p,
         continue;
       }
       if (succeeded(p.parseOptionalLSquare())) {
+        if (succeeded(p.parseOptionalKeyword("idx"))) {
+          TypedAttr index;
+          if (parseParamValue(p, index, p.getBuilder().getIndexType()) ||
+              p.parseRSquare())
+            return failure();
+          result = OriginElementAttr::get(result, index);
+          continue;
+        }
         TypedAttr userName;
         if (failed(parseStringParam(p, userName)) || p.parseRSquare())
           return failure();
@@ -1089,6 +989,16 @@ LogicalResult OriginType::printValue(AsmPrinter &p, TypedAttr value,
     return success();
   }
 
+  // Print element access with x[idx <index-param>] notation.
+  if (auto element = ::dyn_cast<OriginElementAttr>(value)) {
+    if (failed(printValue(p, element.getBase(), printer)))
+      return failure();
+    p << "[idx ";
+    printer.printParamValue(p, element.getIndex());
+    p << "]";
+    return success();
+  }
+
   // Print interior access with x[<string-param>] notation.
   if (auto interior = ::dyn_cast<InteriorOriginAttr>(value)) {
     if (failed(printValue(p, interior.getBase(), printer)))
@@ -1148,15 +1058,37 @@ TypedAttr OriginType::stripMutCastAndRebind(TypedAttr origin) {
   return origin;
 }
 
+/// Return the base of a field or element projection.
+TypedAttr OriginType::getProjectionBase(TypedAttr origin) {
+  if (auto field = dyn_cast<OriginFieldAttr>(origin))
+    return field.getBase();
+  if (auto element = dyn_cast<OriginElementAttr>(origin))
+    return element.getBase();
+  return {};
+}
+
+/// Returns true when `wider` is at least as wide as `narrower`, i.e.
+/// `union(wider, mutcast(narrower, wider's mutability))` collapses to
+/// `wider`; this compares origin sets, not mutability.
 bool OriginType::covers(TypedAttr wider, TypedAttr narrower) {
-  wider = getCanonicalAttr(wider);
-  narrower = getCanonicalAttr(narrower);
-  auto widerType = dyn_cast<OriginType>(wider.getType());
+  // An enclosing origin covers projections derived from it.
+  if (isSpecializedOriginWithin(narrower, wider))
+    return true;
+
+  // A member of a union is covered by it. Check this before canonicalizing,
+  // which walks the whole union and is O(N^2) across the N upcasts of a large
+  // variadic call.
+  if (auto widerUnion = dyn_cast<OriginUnionAttr>(wider))
+    if (narrower.getType() == wider.getType() &&
+        llvm::is_contained(widerUnion.getOperands(), narrower))
+      return true;
+
+  auto widerType = sugarDynCast<OriginType>(wider.getType());
   if (!widerType)
     return false;
   auto originUnion = OriginUnionAttr::get(
       {wider, OriginMutCastAttr::get(narrower, widerType)}, widerType);
-  return wider == originUnion;
+  return isEqualCanon(wider, originUnion);
 }
 
 std::optional<SugarKind> OriginType::canElideSugarFor(TypedAttr attr) const {
@@ -1179,9 +1111,7 @@ std::optional<SugarKind> OriginType::canElideSugarFor(TypedAttr attr) const {
   return {};
 }
 
-Type OriginType::getCachedCanonicalType(Type type) const { return {}; }
-
-bool OriginType::supportsUnknownValue() const { return false; }
+Type OriginType::getCachedCanonicalType() const { return {}; }
 
 //===----------------------------------------------------------------------===//
 // OriginSetType
@@ -1208,8 +1138,6 @@ LogicalResult OriginSetType::printValue(AsmPrinter &p, TypedAttr value,
   }
   return failure();
 }
-
-bool OriginSetType::supportsUnknownValue() const { return false; }
 
 //===----------------------------------------------------------------------===//
 // RefType
@@ -1399,10 +1327,13 @@ static OptionalParseResult parseOptionalLITFuncType(AsmParser &p,
   } else {
     captureOrigins = OriginSetAttr::get({}, originSet);
   }
-  bool isNestedOriginsReadOnly =
-      succeeded(p.parseOptionalKeyword("no_nested_origin_exclusivity"));
   bool definesInteriorOrigins =
       succeeded(p.parseOptionalKeyword("defines_interior_origins"));
+  NestedOriginAccess nestedOriginAccess = NestedOriginAccess::Unrestricted;
+  if (succeeded(p.parseOptionalKeyword("no_nested_origin_exclusivity")))
+    nestedOriginAccess = NestedOriginAccess::ReadOnly;
+  else if (succeeded(p.parseOptionalKeyword("no_nested_origin_access")))
+    nestedOriginAccess = NestedOriginAccess::ReadNone;
 
   SmallVector<StringAttr> argNames;
   SmallVector<TypedAttr> defaultValues;
@@ -1448,6 +1379,11 @@ static OptionalParseResult parseOptionalLITFuncType(AsmParser &p,
   if (failed(*result))
     return failure();
 
+  SmallVector<OriginAccessSetAttr> accessSets;
+  if (OptionalParseResult result = parseOptionalOriginAccessSets(p, accessSets);
+      result.has_value() && failed(*result))
+    return failure();
+
   SmallVector<PassingKind> argPassingKinds;
   passingKindParser.populatePassingKinds(argPassingKinds);
 
@@ -1455,9 +1391,9 @@ static OptionalParseResult parseOptionalLITFuncType(AsmParser &p,
   auto pogList = PogListAttr::get(ctx, argNames, argPassingKinds, argVariadics,
                                   defaultValues, origVariadicConvention,
                                   /*bodyConstraints=*/{});
-  auto metadata = FnMetaOriginDataAttr::get(ctx, numOriginDecls, captureOrigins,
-                                            isNestedOriginsReadOnly,
-                                            definesInteriorOrigins);
+  auto metadata = FnOriginMetadataAttr::get(ctx, numOriginDecls, captureOrigins,
+                                            definesInteriorOrigins,
+                                            nestedOriginAccess, accessSets);
   signature =
       FuncType::getChecked([&] { return p.emitError(startLoc); }, functionType,
                            argConventions, effects, metadata, pogList);
@@ -1534,38 +1470,40 @@ void LITDialect::printType(Type type, DialectAsmPrinter &p) const {
 //===----------------------------------------------------------------------===//
 
 TypedAttr FuncType::getCaptureOrigins() {
-  return ::cast<FnMetaOriginDataAttr>(getMetadata()).getCaptureOrigins();
-}
-
-bool FuncType::getIsNestedOriginsReadOnly() {
-  return ::cast<FnMetaOriginDataAttr>(getMetadata())
-      .getIsNestedOriginsReadOnly();
+  return ::cast<FnOriginMetadataAttr>(getMetadata()).getCaptureOrigins();
 }
 
 bool FuncType::getDefinesInteriorOrigins() {
-  return ::cast<FnMetaOriginDataAttr>(getMetadata())
+  return ::cast<FnOriginMetadataAttr>(getMetadata())
       .getDefinesInteriorOrigins();
 }
 
 size_t FuncType::getNumImplicitOriginDecls() {
-  return ::cast<FnMetaOriginDataAttr>(getMetadata())
+  return ::cast<FnOriginMetadataAttr>(getMetadata())
       .getNumImplicitOriginDecls();
 }
 
 Type FuncType::getUserResultType() {
   // If this function has a byref_result, return the reference element type.
-  if (hasMemoryOnlyResult())
-    return ::cast<RefType>(getArguments().back()).getElementType();
+  if (hasMemoryOnlyResult()) {
+    if (auto refType = ::dyn_cast<RefType>(getArguments().back()))
+      return refType.getElementType();
+    assert(isa<UnresolvedType>(getArguments().back()));
+    return getArguments().back();
+  }
   return getResultType();
 }
 
 Type FuncType::getUserThrownType() {
-  if (!isThrows())
+  if (!isThrows() && !getFnEffects().isUnresolved())
     return {};
   auto numArgs = getArgConventions().size();
   assert(getArgConventions()[numArgs - 2] == ArgConvention::ByRefError &&
          "byref_error must be the second to last argument");
-  return ::cast<RefType>(getArguments()[numArgs - 2]).getElementType();
+
+  auto errRefType = ::dyn_cast<RefType>(getArguments()[numArgs - 2]);
+  return errRefType ? errRefType.getElementType()
+                    : cast<UnresolvedType>(getArguments()[numArgs - 2]);
 }
 
 FunctionType FuncType::substituteImplicitOriginsIntoValues(
@@ -1604,10 +1542,12 @@ FunctionType FuncType::substituteImplicitOriginsIntoValues(
 }
 
 FuncType FuncType::getWithCaptureOrigins(TypedAttr origins) {
+  auto metadata = ::cast<FnOriginMetadataAttr>(getMetadata());
   return getWithMetadata(
-      FnMetaOriginDataAttr::get(getContext(), getNumImplicitOriginDecls(),
-                                origins, getIsNestedOriginsReadOnly(),
-                                getDefinesInteriorOrigins()),
+      FnOriginMetadataAttr::get(getContext(), getNumImplicitOriginDecls(),
+                                origins, getDefinesInteriorOrigins(),
+                                metadata.getNestedOriginAccess(),
+                                metadata.getAccessSets()),
       getArgListAttrs());
 }
 
@@ -1677,6 +1617,12 @@ FuncType FnTypeGeneratorType::getBody() {
 
 PogListAttr FnTypeGeneratorType::getParamListAttrs() {
   return ::cast<PogListAttr>(GeneratorType::getParamListAttrs());
+}
+
+bool FnTypeGeneratorType::hasUnresolvedEntry() {
+  return Type(*this)
+      .walk([](UnresolvedType) { return WalkResult::interrupt(); })
+      .wasInterrupted();
 }
 
 FnTypeGeneratorType
@@ -1788,42 +1734,16 @@ SymbolRefAttr StructMetaType::getSymbol() const {
   return getType().getValue().getValue();
 }
 
-TypeSignatureType StructMetaType::getSignature() const {
-  return getType().getSignature();
-}
-
 ArrayRef<TypedAttr> StructMetaType::getParamValues() const {
   return getType().getParamValues();
-}
-
-StructMetaType StructMetaType::bindAll(ArrayRef<TypedAttr> values) const {
-  return StructMetaType::get(getType().bindAll(values));
-}
-
-StructMetaType StructMetaType::bindUnbound(ArrayRef<TypedAttr> values) const {
-  return StructMetaType::get(getType().bindUnbound(values));
 }
 
 SymbolRefAttr StructMetaMetaType::getSymbol() const {
   return getType().getSymbol();
 }
 
-TypeSignatureType StructMetaMetaType::getSignature() const {
-  return getType().getSignature();
-}
-
 ArrayRef<TypedAttr> StructMetaMetaType::getParamValues() const {
   return getType().getParamValues();
-}
-
-StructMetaMetaType
-StructMetaMetaType::bindAll(ArrayRef<TypedAttr> values) const {
-  return StructMetaMetaType::get(getType().bindAll(values));
-}
-
-StructMetaMetaType
-StructMetaMetaType::bindUnbound(ArrayRef<TypedAttr> values) const {
-  return StructMetaMetaType::get(getType().bindUnbound(values));
 }
 
 //===----------------------------------------------------------------------===//

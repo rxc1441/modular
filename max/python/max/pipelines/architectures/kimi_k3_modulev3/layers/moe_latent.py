@@ -14,7 +14,6 @@
 
 It runs BF16, or AMD CDNA4 MXFP4 W4A8 under tensor parallelism; expert
 parallelism runs BF16 only.
-Mirrors ``kimi_k3/layers/moe_latent.py``'s ``KimiK3LatentMoE``.
 :func:`expert_parallel_latent_moe` rejects an MXFP4 layer: expert
 parallelism's quantized dispatch needs its own transport kernels, a
 separate piece of work.
@@ -24,10 +23,6 @@ the W4A8 arm below is what actually runs the real model on this hardware
 (AMD CDNA4 / MI355X). See ``lossy_mxfp4_activations_available`` for why
 the alternatives (BF16 dequant, W4A4) aren't built here instead.
 
-Its AMD W4A8 validation (``validate_amd_tp_w4a8``, ``validate_amd_packed_k``)
-is copied from ``kimi_k3.layers.moe_latent`` rather than imported, so this
-port has no build dependency on V2.
-
 ``tensor_parallel_latent_moe`` shards the per-expert FFN width and the
 latent exit's input dim across the ``tp`` mesh axis. Unlike the other
 sharded layers, this block returns a complete value:
@@ -36,7 +31,7 @@ the expert output before the norm, then reduces the exit's and the shared
 branch's partial sums together.
 
 ``expert_parallel_latent_moe`` gives each device whole experts instead,
-exchanging tokens through :mod:`ep` (mirroring ``minimax_m3_modulev3/ep.py``).
+exchanging tokens through :mod:`max.nn.ep`.
 It dispatches the LATENT activations, not the hidden state, since that is
 what the experts actually consume. The block needs no allreduce under
 expert parallelism: the combine already returns final, correctly-ordered,
@@ -50,12 +45,11 @@ BEFORE the gate sees anything, at the full ``hidden_size``, while experts run
 at the narrower ``routed_expert_hidden_size`` latent) without also starving
 the gate of the width it needs. This block instead calls the same shared
 primitives ``QuantizedMoE`` itself calls (``moe_create_indices``,
-``grouped_matmul_ragged``, ``moe_finalize``) directly, the same way K3's V2
-``KimiK3LatentMoE`` does against ``max.graph.ops`` -- reusing the kernel-level
-infrastructure without reusing the monolithic orchestration class.
+``grouped_matmul_ragged``, ``moe_finalize``) directly, reusing the
+kernel-level infrastructure without reusing the monolithic orchestration
+class.
 
-Three non-obvious things this mirrors exactly from the V2 implementation and
-the official reference (``modeling_kimi_linear.py:776-832``):
+Three non-obvious things this mirrors exactly from the official reference (``modeling_kimi_linear.py:776-832``):
 
 * ``routed_expert_down_proj`` [latent, hidden] is the ENTRY (hidden -> latent)
   and ``routed_expert_up_proj`` [hidden, latent] is the EXIT (latent ->
@@ -75,11 +69,18 @@ from __future__ import annotations
 from max import functional as F
 from max.driver import CPU
 from max.dtype import DType
-from max.graph import BufferType, DeviceRef, Graph, TensorValue, ops
+from max.graph import (
+    BufferType,
+    DeviceRef,
+    Graph,
+    TensorType,
+    TensorValue,
+    ops,
+)
+from max.graph.dim import StaticDim
 from max.nn import Linear, Module
 from max.nn._graph_ops import (
     amd_mega_ffn_workspace_words,
-    grouped_dynamic_block_scaled_matmul_amd,
     grouped_ffn_block_scaled_amd,
     moe_sort_gather_quantize_dynamic_block_scaled,
     quantize_dynamic_block_scaled,
@@ -88,8 +89,10 @@ from max.nn._graph_ops import (
 from max.nn.activation import GatedActivation
 from max.nn.common_layers._sharding import shard_and_stack
 from max.nn.common_layers.mesh_axis import EP, TP
+from max.nn.ep import EPBuffers, combine, dispatch
 from max.nn.ep_config import EPConfig
 from max.nn.kernels import (
+    grouped_dynamic_block_scaled_matmul_amd,
     grouped_matmul_ragged,
     moe_create_indices,
     moe_finalize,
@@ -107,7 +110,6 @@ from max.tensor.sharding import (
     Partial,
 )
 
-from . import ep
 from .amd_w4a8_validation import validate_amd_packed_k, validate_amd_tp_w4a8
 from .mlp import (
     KimiK3DenseMLP,
@@ -119,11 +121,11 @@ from .moe_router import make_kimi_k3_moe_router
 from .tensor_parallel import check_divisible
 
 # Scale-factor block width for MXFP4/MXFP8: one E8M0 scale per this many
-# elements along the contraction axis. Matches V2's ``_MXFP8_GROUP``.
+# elements along the contraction axis.
 _SF_VECTOR_SIZE = 32
 
-# Per-device K-granule the AMD block-scaled GEMM tiles at; matches V2's
-# ``_AMD_K_GRANULE``. ``validate_amd_packed_k`` checks against this.
+# Per-device K-granule the AMD block-scaled GEMM tiles at.
+# ``validate_amd_packed_k`` checks against this.
 _AMD_K_GRANULE = 128
 
 # Fallback per-expert token cap; serving passes
@@ -154,13 +156,13 @@ def _amd_moe_usage_stats(
     """The host ``[max_tokens_per_expert, num_active_experts]`` pair.
 
     The AMD grouped GEMM reads it.
-    Direct port of V2's ``_host_usage_stats``: ``moe_create_indices`` leaves
+    ``moe_create_indices`` leaves
     its own usage stats on device, while the AMD kernel reads element 0 and 1
     of a HOST ``uint32`` pair, so the bound is computed host-side here. A
     bound too small for this step's real token count silently drops an
-    expert's tail rows rather than erroring -- see that V2 docstring for the
-    real incident (98% of one kernel's launched workgroups were dead grid
-    rows from an unbounded per-expert cap, 47% of decode kernel time).
+    expert's tail rows rather than erroring. An unbounded per-expert cap once
+    left 98% of one kernel's launched workgroups as dead grid rows (47% of
+    decode kernel time).
 
     ``rows`` is the minimum of the static per-expert budget and this step's
     real token count, since no expert can hold more rows than the batch has
@@ -191,7 +193,7 @@ def _quantize_mxfp8(activations: Tensor) -> tuple[TensorValue, TensorValue]:
     """BF16 activations -> (E4M3 values, E8M0 scales), row-major.
 
     MXFP8 is purely block scaled (no per-tensor factor), so ``tensor_sf``
-    stays the identity; matches V2's ``_amd_w4a8_matmul``'s quantize call.
+    stays the identity.
     """
     return quantize_dynamic_block_scaled(
         TensorValue(activations),
@@ -206,7 +208,12 @@ quantize_mxfp8 = F.functional(_quantize_mxfp8)
 
 
 def _moe_sort_gather_quantize_mxfp8(
-    latent: Tensor, flat_idx: Tensor, topk: int, num_experts: int
+    activations: Tensor,
+    flat_idx: Tensor,
+    topk: int,
+    num_experts: int,
+    cols: int,
+    cast_cols: int = 0,
 ) -> tuple[TensorValue, ...]:
     """The fused expert sort + fan-out gather + MXFP8 quantize.
 
@@ -219,50 +226,106 @@ def _moe_sort_gather_quantize_mxfp8(
     ``expert_ids`` and the usage stats stay byte-identical to
     ``moe_create_indices``'s; the order is a valid grouping whose
     intra-expert positions were never load-bearing.
+
+    ``activations`` may be wider than ``cols``: the merged entry GEMM writes
+    the latent as the leading columns of one fp32 result, so the op reads
+    that window in place rather than a contiguous copy of it, and it rounds
+    through bfloat16 itself. The ``cast_cols`` columns that follow ``cols``
+    -- the shared expert's gate/up -- are rounded to bfloat16 in the same
+    launch and returned as the eighth output, so the exit collective's
+    activation needs no cast pass of its own.
     """
     return moe_sort_gather_quantize_dynamic_block_scaled(
-        TensorValue(latent),
+        TensorValue(activations),
         TensorValue(flat_idx),
         sf_vector_size=_SF_VECTOR_SIZE,
         topk=topk,
         num_experts=num_experts,
+        cols=cols,
+        cast_cols=cast_cols,
     )
 
 
 moe_sort_gather_quantize_mxfp8 = F.functional(_moe_sort_gather_quantize_mxfp8)
 
 
-def _amd_w4a8_grouped_matmul(
-    activations: Tensor,
-    weight: Tensor,
-    a_scales: Tensor,
-    b_scales: Tensor,
-    expert_start_indices: Tensor,
-    expert_ids: Tensor,
-    usage_stats: Tensor,
+def _moe_exit_act_concat(
+    latent: TensorValue,
+    gate_up: TensorValue,
     *,
-    out_dtype: DType,
+    beta: float,
+    linear_beta: float | None,
 ) -> TensorValue:
-    """E4M3 activations against packed-MXFP4 weights, row-major (no preshuffle).
+    """The exit GEMM's ``[normed latent | shared SiTU-and-mul]``, one launch.
 
-    Direct port of V2's ``_amd_w4a8_matmul`` call, without its
-    ``preshuffled_b`` option -- an unmeasured optimization this first
-    MXFP4 commit doesn't add yet.
+    Runs the shared expert's SiTU-and-mul straight into the concatenation's
+    own destination beside the normed latent, so the elementwise and the
+    concat that produced this activation as two launches are one kernel.
+
+    Args:
+        latent: ``[T, latent_cols]`` normed latent, this device's slice.
+        gate_up: ``[T, 2 * half_cols]`` shared gate/up projection, gate
+            half first.
+        beta: ``config.activation_situ_beta``.
+        linear_beta: ``config.activation_situ_linear_beta``, or ``None`` for
+            no up-half saturation.
+
+    Returns:
+        ``[T, latent_cols + half_cols]`` in ``latent``'s dtype.
     """
-    return grouped_dynamic_block_scaled_matmul_amd(
-        TensorValue(activations),
-        TensorValue(weight),
-        TensorValue(a_scales),
-        TensorValue(b_scales),
-        TensorValue(expert_start_indices),
-        TensorValue(expert_ids),
-        TensorValue(usage_stats),
-        out_type=out_dtype,
-        preshuffled_b=False,
+    if latent.rank != 2 or gate_up.rank != 2:
+        raise ValueError("the exit activation's inputs must be rank 2")
+    if latent.dtype != gate_up.dtype:
+        raise ValueError("the exit activation's inputs must share a dtype")
+    latent_dim, gate_dim = latent.shape[1], gate_up.shape[1]
+    if not isinstance(latent_dim, StaticDim) or not isinstance(
+        gate_dim, StaticDim
+    ):
+        raise ValueError(
+            "the exit activation needs static latent and gate/up widths"
+        )
+    # `Dim` is not an `int`: narrow each to one before the arithmetic.
+    latent_cols = int(latent_dim)
+    gate_cols = int(gate_dim)
+    if gate_cols % 2 != 0:
+        raise ValueError("the exit activation's gate/up width must be even")
+    half_cols = gate_cols // 2
+    # One thread per 8-element vector, packed: the kernel branches on which
+    # side of `latent_cols` a vector sits, so the boundary and both halves
+    # are whole vectors.
+    vector_width = 8
+    simd_width = (
+        vector_width
+        if latent_cols % vector_width == 0 and half_cols % vector_width == 0
+        else 1
     )
+    result = ops.custom(
+        "moe.exit.act.concat",
+        device=latent.device,
+        values=[
+            latent,
+            gate_up,
+            ops.constant(beta, DType.float32, device=DeviceRef.CPU()),
+            ops.constant(
+                linear_beta if linear_beta is not None else 0.0,
+                DType.float32,
+                device=DeviceRef.CPU(),
+            ),
+        ],
+        out_types=[
+            TensorType(
+                dtype=latent.dtype,
+                shape=[latent.shape[0], latent_cols + half_cols],
+                device=latent.device,
+            )
+        ],
+        parameters={"simd_width": simd_width},
+    )
+    return result[0].tensor
 
 
-amd_w4a8_grouped_matmul = F.functional(_amd_w4a8_grouped_matmul)
+moe_exit_act_concat = F.functional(_moe_exit_act_concat)
+
 
 stack_mega_ffn_b = F.functional(stack_a8w4_mega_ffn_b)
 
@@ -385,9 +448,8 @@ class KimiK3LatentMoE(Module[..., Tensor]):
 
     Single-device, tensor-parallel after :func:`tensor_parallel_latent_moe`,
     or expert-parallel after :func:`expert_parallel_latent_moe` shards it.
-    Expert-parallel runs through :meth:`expert_parallel_forward` instead of
-    :meth:`forward`, since its exchange needs an ``ep_config``/``ep_buffers``
-    pair ``forward``'s plain-Tensor signature has no room for.
+    Expert-parallel, built with an ``ep_config``, it runs
+    :meth:`expert_parallel_forward` over the exchange's buffers.
     """
 
     def __init__(
@@ -410,6 +472,7 @@ class KimiK3LatentMoE(Module[..., Tensor]):
         amd_w4a8: bool | None = None,
         max_tokens_per_expert: int = _DEFAULT_MAX_TOKENS_PER_EXPERT,
         amd_mega_ffn: bool = True,
+        ep_config: EPConfig | None = None,
     ) -> None:
         """Builds the latent MoE block.
 
@@ -447,8 +510,11 @@ class KimiK3LatentMoE(Module[..., Tensor]):
                 at decode and prefill, its weights preshuffled at model init,
                 rather than as the grouped-matmul chain. Builds without the
                 closed-source kernels keep the chain.
+            ep_config: The routed experts' exchange setup, sized for the
+                latent width, under expert parallelism.
         """
         super().__init__()
+        self.ep_config = ep_config
         self.latent_size = latent_size
         self.num_experts = num_experts
         self.num_experts_per_token = num_experts_per_token
@@ -533,10 +599,9 @@ class KimiK3LatentMoE(Module[..., Tensor]):
         """Stacks every expert's ``leaf`` and places it on the layer's mesh.
 
         Under tensor parallelism each device's gate/up holds, per expert, its
-        slice of the gate rows followed by its slice of the up rows (the
-        weight adapter's ``interleave_for_tp`` layout), and its down holds a
-        slice of the FFN (K) axis, so both split along the FFN width. Under
-        expert parallelism each device holds whole experts.
+        slice of the gate rows followed by its slice of the up rows, and its
+        down holds a slice of the FFN (K) axis, so both split along the FFN
+        width. Under expert parallelism each device holds whole experts.
 
         The MegaFFN's weights land in its preshuffled layout, each device's
         stack written from the host's per-expert buffers with no temporary
@@ -591,33 +656,34 @@ class KimiK3LatentMoE(Module[..., Tensor]):
     def forward(
         self,
         hidden_states: Tensor,
-        *,
-        ep_config: EPConfig | None = None,
-        ep_buffers: ep.EPBuffers | None = None,
+        ep: EPBuffers | None = None,
     ) -> Tensor:
         """Runs the block over ``hidden_states``.
 
         Args:
             hidden_states: ``[T, hidden_size]``.
-            ep_config: This block's expert-parallel exchange setup. Given
-                with ``ep_buffers``, it routes to
-                :meth:`expert_parallel_forward` instead of running this
-                method's own body.
-            ep_buffers: The exchange's graph buffers.
+            ep: The exchange's buffers, under expert parallelism.
 
         Returns:
             ``[T, hidden_size]``, replicated.
         """
-        if ep_config is not None:
-            assert ep_buffers is not None
-            return self.expert_parallel_forward(
-                hidden_states, ep_config, ep_buffers
-            )
+        if ep is not None:
+            return self.expert_parallel_forward(hidden_states, ep)
 
         mesh = self.routed_expert_down_proj.weight.mesh
         sharded = TP in mesh.axis_names and mesh.axis_size(TP) > 1
+        # The merged entry's shared gate/up window, when this rank computed
+        # one: TP=1 runs the shared expert on its own, so there is nothing to
+        # narrow.
+        shared_gate_up: Tensor | None = None
         if sharded:
-            shared_gate_up, latent, logits = self._merged_entry(hidden_states)
+            # `latent` comes back in the merged GEMM's own dtype, which is
+            # fp32 when the router rode it (its logits keep their fp32
+            # accumulation). The W4A8 quantize below rounds it through
+            # bfloat16 itself, so only the ragged path pays that cast.
+            entry, shared_gate_up, latent, logits = self._merged_entry(
+                hidden_states
+            )
             topk_idx, topk_weight = (
                 self.gate(hidden_states)
                 if logits is None
@@ -626,6 +692,9 @@ class KimiK3LatentMoE(Module[..., Tensor]):
         else:
             topk_idx, topk_weight = self.gate(hidden_states)
             latent = self.routed_expert_down_proj(hidden_states)
+            # At TP=1 nothing merges: the entry projection is its own GEMM
+            # and the latent is all of its result.
+            entry = latent
 
         flat_idx = F.cast(F.reshape(topk_idx, [-1]), DType.int32)
 
@@ -653,11 +722,21 @@ class KimiK3LatentMoE(Module[..., Tensor]):
                 expert_usage_stats,
                 quantized,
                 act_scales,
+                shared_gate_up,
             ) = moe_sort_gather_quantize_mxfp8(
-                latent,
+                entry,
                 flat_idx,
                 self.num_experts_per_token,
                 self.num_experts,
+                cols=int(latent.shape[1]),
+                # The window is this device's column shard of the shared
+                # gate/up, so its kernel-visible width is the sharded one
+                # (the tensor's own shape reports the unreduced width).
+                cast_cols=(
+                    0
+                    if not isinstance(shared_gate_up, Tensor)
+                    else int(shared_gate_up.shape[1]) // mesh.axis_size(TP)
+                ),
             )
             usage_stats = amd_moe_usage_stats(
                 expert_ids, latent, self.max_tokens_per_expert
@@ -670,6 +749,7 @@ class KimiK3LatentMoE(Module[..., Tensor]):
                 expert_usage_stats,
                 quantized,
                 act_scales,
+                shared_gate_up,
             ) = (
                 replicated(token_expert_order),
                 replicated(expert_start_indices),
@@ -678,6 +758,16 @@ class KimiK3LatentMoE(Module[..., Tensor]):
                 replicated(expert_usage_stats),
                 replicated(quantized),
                 replicated(act_scales),
+                # The exit collective takes it where the producer had it:
+                # this device's column shard of the shared gate/up. An empty
+                # window (TP=1, no merged entry) is never read.
+                (
+                    shared_gate_up.rebind_mapping(
+                        NamedMapping(mesh, (None, TP))
+                    )
+                    if shared_gate_up.shape[1] != 0
+                    else replicated(shared_gate_up)
+                ),
             )
             if self.amd_mega_ffn:
                 expert_out = amd_w4a8_ffn(
@@ -697,7 +787,7 @@ class KimiK3LatentMoE(Module[..., Tensor]):
                 )
             else:
                 gate_up = ffn_sharded(
-                    amd_w4a8_grouped_matmul(
+                    grouped_dynamic_block_scaled_matmul_amd(
                         quantized,
                         self.experts_gate_up_proj,
                         act_scales,
@@ -705,7 +795,7 @@ class KimiK3LatentMoE(Module[..., Tensor]):
                         expert_start_indices,
                         expert_ids,
                         usage_stats,
-                        out_dtype=self.dtype,
+                        out_type=self.dtype,
                     )
                 )
                 # SiTU hands back BF16, so the down projection re-quantizes
@@ -721,7 +811,7 @@ class KimiK3LatentMoE(Module[..., Tensor]):
                     ffn_sharded(quantized),
                     ffn_sharded(act_scales),
                 )
-                expert_out = amd_w4a8_grouped_matmul(
+                expert_out = grouped_dynamic_block_scaled_matmul_amd(
                     quantized,
                     self.experts_down_proj,
                     act_scales,
@@ -729,7 +819,7 @@ class KimiK3LatentMoE(Module[..., Tensor]):
                     expert_start_indices,
                     expert_ids,
                     usage_stats,
-                    out_dtype=self.dtype,
+                    out_type=self.dtype,
                 )
             # `experts_down_proj` is split on its K (FFN) axis, so this is a
             # PARTIAL sum over the latent axis, same as the dense row-parallel
@@ -738,6 +828,11 @@ class KimiK3LatentMoE(Module[..., Tensor]):
                 DeviceMapping(mesh, (Partial(),))
             )
         else:
+            # The ragged grouped GEMM reads bfloat16 expert inputs, so the
+            # fp32 latent the merged entry GEMM hands back needs the cast the
+            # W4A8 quantize does itself.
+            if latent.dtype != self.routed_expert_down_proj.weight.dtype:
+                latent = latent.cast(self.routed_expert_down_proj.weight.dtype)
             (
                 token_expert_order,
                 expert_start_indices,
@@ -775,13 +870,43 @@ class KimiK3LatentMoE(Module[..., Tensor]):
             )
 
         # The weight multiply and the unpermute both happen here, IN THE
-        # LATENT, before the norm and before the exit projection.
+        # LATENT, before the norm and before the exit projection. The model
+        # dtype, not `latent.dtype`: the merged entry GEMM writes float32
+        # whenever the router rides it, and `combined` must stay bfloat16 so
+        # the exit matches every other path byte for byte -- the fused
+        # `allreduce_rms_norm` runs on float32 partials too, so this is about
+        # parity, not about which kernels can run.
         combined = moe_finalize(
-            expert_out, restore_token_order, topk_weight, latent.dtype
+            expert_out,
+            restore_token_order,
+            topk_weight,
+            self.routed_expert_down_proj.weight.dtype,
         )
+        if sharded and self.amd_tp_w4a8:
+            # AMD W4A8 reduces, norms, slices and activates the exit in one
+            # collective launch: each device writes its own bf16 column shard
+            # of the normed latent beside its SiTU-and-mul'd shared half --
+            # the exit GEMM's activation. The norm's attributes are
+            # `routed_expert_norm`'s defaults (weight_offset 0.0,
+            # multiply_before_cast False), the only form the kernel
+            # implements.
+            assert isinstance(shared_gate_up, Tensor)
+            act = F.allreduce_rms_norm_exit_concat(
+                combined,
+                shared_gate_up,
+                self.routed_expert_norm.weight,
+                epsilon=self.routed_expert_norm.eps,
+                beta=self.beta,
+                linear_beta=(
+                    self.linear_beta if self.linear_beta is not None else 0.0
+                ),
+                mesh_axis=TP,
+            ).rebind_mapping(NamedMapping(combined.mesh, (None, TP)))
+            return F.allreduce_sum(act @ self._exit_weight().T, mesh_axis=TP)
         if sharded:
-            # The norm rides the allreduce in one collective launch. The
-            # attributes mirror `routed_expert_norm` exactly:
+            # The norm rides the allreduce in one collective launch:
+            # `F.allreduce_rms_norm` fuses it into the collective's epilogue.
+            # The attributes mirror `routed_expert_norm` exactly:
             # `RMSNorm.forward` is `ops.rms_norm` with its defaults
             # (weight_offset 0.0, multiply_before_cast False).
             normed = F.allreduce_rms_norm(
@@ -801,64 +926,85 @@ class KimiK3LatentMoE(Module[..., Tensor]):
                 hidden_states
             )
 
-        # The exit is row-parallel, and the shared expert's down projection
-        # sums over the same rows: both write a [T, hidden] partial sum that
-        # a single allreduce then reduces. So they run as ONE GEMM whose K is
-        # the local latent slice followed by the local shared activation, and
-        # whose weight is the two input-axis slices side by side. The concat
-        # reads parameters only, so it runs once at model initialization.
-        weight = F.concat(
-            [
-                self.routed_expert_up_proj.weight,
-                self.shared_experts.down_proj.weight,
-            ],
-            axis=-1,
-        )
+        assert isinstance(shared_gate_up, Tensor)
+        weight = self._exit_weight()
         dtype = weight.dtype
+        latent_slice = normed.to(NamedMapping(mesh, (None, TP))).cast(dtype)
         act = F.concat(
             [
-                normed.to(NamedMapping(mesh, (None, TP))).cast(dtype),
+                latent_slice,
                 self.shared_experts.situ_and_mul(shared_gate_up).cast(dtype),
             ],
             axis=-1,
         )
         return F.allreduce_sum(act @ weight.T, mesh_axis=TP)
 
+    def _exit_weight(self) -> Tensor:
+        """The TP exit's ``[hidden, latent / N + half]`` merged weight shard.
+
+        The exit is row-parallel, and the shared expert's down projection
+        sums over the same rows: both write a ``[T, hidden]`` partial sum
+        that a single allreduce then reduces. So they run as ONE GEMM whose
+        K is the local latent slice followed by the local shared activation,
+        and whose weight is the two input-axis slices side by side.
+        """
+        return F.concat(
+            [
+                self.routed_expert_up_proj.weight,
+                self.shared_experts.down_proj.weight,
+            ],
+            axis=-1,
+        )
+
     def _merged_entry(
         self, hidden_states: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor | None]:
-        """Runs the shared gate/up, the routed entry and the router as ONE GEMM.
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
+        """Runs the routed entry, the shared gate/up and the router as ONE GEMM.
 
         All three read the same ``hidden_states``, and at decode row counts
         each GEMM alone is too narrow to fill the GPU. Every device's merged
-        weight is its own gate/up rows followed by the whole replicated
-        entry and router weights, so the merged weight is TP-sharded with
-        those two repeated in every shard, and the split below acts per
-        device too. The concat reads parameters only, so it runs once at
-        model initialization.
+        weight is the whole replicated entry's rows, then its own gate/up
+        rows, then the whole replicated router's, so the merged weight is
+        TP-sharded with the two replicated parts repeated in every shard, and
+        the split below acts per device too. The concat reads parameters
+        only, so it runs once at model initialization.
+
+        The latent leads the merged result, so a consumer that quantizes it
+        reads the leading columns of the one GEMM output in place instead of
+        a contiguous copy of them.
 
         The router joins only when its weight has the others' dtype, as a
         checkpoint loads it. The GEMM then writes fp32, so the router logits
-        keep their fp32 accumulation, and the gate/up and latent round to the
-        weight dtype once, as their own GEMMs would.
+        keep their fp32 accumulation, and the gate/up rounds to the weight
+        dtype once, as its own GEMM would. The latent comes back in the
+        GEMM's dtype, un-rounded: a caller that needs bfloat16 rounds it
+        (the W4A8 quantize does that itself, inside its gather kernel).
 
         Returns:
-            The shared expert's ``gate_up_proj`` output, sharded as
-            ``gate_up_proj`` itself returns it, the replicated latent, and the
-            replicated fp32 router logits, or ``None`` when the router did not
-            join.
+            The one GEMM's output, the shared expert's gate/up output,
+            sharded as its own GEMM returns it, the
+            replicated latent in the GEMM's output dtype (the leading
+            slice of that output), and the replicated fp32 router logits,
+            or ``None`` when the router did not join. The shared gate/up
+            slice keeps the GEMM's dtype; the W4A8 routing-glue op narrows
+            it.
         """
         entry = self.routed_expert_down_proj.weight
         router = self.gate.gate_score.weight
         mesh = entry.mesh
         dtype = entry.dtype
         tp_size = mesh.axis_size(TP)
-        weights = [self.shared_experts.gate_up_proj.weight, entry]
-        widths = [
-            2 * self.shared_experts.intermediate_size,
-            tp_size * self.latent_size,
+        weights = [
+            entry,
+            self.shared_experts.gate_proj.weight,
+            self.shared_experts.up_proj.weight,
         ]
-        if router.dtype == dtype:
+        widths = [
+            tp_size * self.latent_size,
+            2 * self.shared_experts.intermediate_size,
+        ]
+        router_joins = router.dtype == dtype
+        if router_joins:
             weights.append(router)
             widths.append(tp_size * self.num_experts)
         weight = F.call_on_mesh(
@@ -869,47 +1015,47 @@ class KimiK3LatentMoE(Module[..., Tensor]):
         out = F.matmul(
             hidden_states.cast(dtype),
             weight.T,
-            out_dtype=DType.float32 if len(weights) == 3 else dtype,
+            out_dtype=DType.float32 if router_joins else dtype,
         )
-        shared_gate_up, latent, *logits = out.split(widths, axis=-1)
+        latent, shared_gate_up, *logits = out.split(widths, axis=-1)
         replicated = NamedMapping(mesh, (None, None))
+        # The AMD W4A8 path's routing-glue op rounds the window while it walks
+        # the same rows, so only the other exits pay a cast here.
         return (
-            shared_gate_up.cast(dtype),
-            latent.cast(dtype).rebind_mapping(replicated),
+            out,
+            shared_gate_up if self.amd_tp_w4a8 else shared_gate_up.cast(dtype),
+            latent.rebind_mapping(replicated),
             logits[0].rebind_mapping(replicated) if logits else None,
         )
 
     def expert_parallel_forward(
-        self,
-        hidden_states: Tensor,
-        ep_config: EPConfig,
-        ep_buffers: ep.EPBuffers,
+        self, hidden_states: Tensor, ep: EPBuffers
     ) -> Tensor:
         """The expert-parallel forward; see :func:`expert_parallel_latent_moe`.
 
         Args:
             hidden_states: ``[T, hidden_size]``, replicated across the mesh.
-            ep_config: Sized for this block's latent width -- see
-                :func:`expert_parallel_latent_moe`.
-            ep_buffers: This block's own dispatch/combine exchange buffers.
+            ep: The exchange's buffers.
 
         Returns:
             ``[T, hidden_size]``, replicated, placed as ``hidden_states``
             was.
         """
+        assert self.ep_config is not None
         topk_idx, topk_weight = self.gate(hidden_states)
         latent = self.routed_expert_down_proj(hidden_states)
 
-        received, src_info = ep.dispatch(
-            ep_config, ep_buffers, latent, F.cast(topk_idx, DType.int32)
+        received, route = dispatch(
+            self.ep_config, ep, latent, F.cast(topk_idx, DType.int32)
         )
-        usage = ep.grouped_matmul_bounds(ep_config)
+        bounds = received.bounds
+        assert isinstance(bounds, Tensor), "a BF16 dispatch has bounds"
         gate_up = grouped_matmul_ragged(
             received.tokens,
             self.experts_gate_up_proj,
-            received.start,
-            received.ids,
-            usage,
+            received.expert_start,
+            received.expert_ids,
+            bounds,
         )
         activated = kimi_situ_and_mul(
             gate_up, self.beta, self.linear_beta, self.moe_intermediate_size
@@ -917,16 +1063,16 @@ class KimiK3LatentMoE(Module[..., Tensor]):
         expert_out = grouped_matmul_ragged(
             activated,
             self.experts_down_proj,
-            received.start,
-            received.ids,
-            usage,
+            received.expert_start,
+            received.expert_ids,
+            bounds,
         )
 
         # The combine already restores token order and applies
         # `topk_weight`, so unlike `forward`, there is no `moe_finalize`
         # here -- the result is the complete, weighted-combined latent.
-        combined = ep.combine(
-            ep_config, ep_buffers, expert_out, src_info, latent, topk_weight
+        combined = combine(
+            self.ep_config, ep, expert_out, route, latent, topk_weight
         )
         normed = self.routed_expert_norm(combined)
         routed = self.routed_expert_up_proj(normed)
@@ -957,8 +1103,7 @@ def tensor_parallel_latent_moe(
         # The down weight is packed two values per byte along the expert FFN
         # axis and carries one E8M0 scale per 32 of those values, so a shard
         # boundary that is not a multiple of 32 would split a scale block and
-        # silently rescale the wrong elements -- same check V2 runs before
-        # sharding, via the same shared helper.
+        # silently rescale the wrong elements.
         validate_amd_packed_k(
             latent_size=layer.latent_size,
             per_device_ffn=layer.moe_intermediate_size // tp_size,
@@ -976,9 +1121,10 @@ def tensor_parallel_latent_moe(
     # layer widths.
     merged = (
         (
-            layer.shared_experts.gate_up_proj,
-            2 * layer.shared_experts.intermediate_size,
+            layer.shared_experts.gate_proj,
+            layer.shared_experts.intermediate_size,
         ),
+        (layer.shared_experts.up_proj, layer.shared_experts.intermediate_size),
         (layer.routed_expert_down_proj, layer.latent_size),
         (layer.gate.gate_score, layer.num_experts),
     )
@@ -991,7 +1137,8 @@ def tensor_parallel_latent_moe(
         int(linear.weight.shape[0]) == rows for linear, rows in merged
     ), "the merged entry GEMM's N must be the shared gate/up, latent and router"
     assert (
-        layer.shared_experts.gate_up_proj.weight.dtype
+        layer.shared_experts.gate_proj.weight.dtype
+        == layer.shared_experts.up_proj.weight.dtype
         == layer.routed_expert_down_proj.weight.dtype
     ), "the merged entry GEMM needs one dtype for the gate/up and the entry"
     layer.routed_expert_up_proj.weight = layer.routed_expert_up_proj.weight.to(

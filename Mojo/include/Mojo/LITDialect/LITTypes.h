@@ -103,8 +103,8 @@ public:
   }
 
   /// Get the signature metadata.
-  FnMetaOriginDataAttr getFnMetaOriginData() {
-    return cast<FnMetaOriginDataAttr>(
+  FnOriginMetadataAttr getFnOriginMetadata() {
+    return cast<FnOriginMetadataAttr>(
         getBodyFnType().getMetadataAttr().getMetadata());
   }
 
@@ -120,11 +120,6 @@ public:
 
   /// Get the origin set of the capture lifetimes.
   TypedAttr getCaptureOrigins() { return getBodyFnType().getCaptureOrigins(); }
-
-  /// Get whether nested lifetimes are excluded from exclusivity checking.
-  bool getIsNestedOriginsReadOnly() {
-    return getBodyFnType().getIsNestedOriginsReadOnly();
-  }
 
   /// Get whether the function establishes new interior origins.
   bool getDefinesInteriorOrigins() {
@@ -200,6 +195,10 @@ public:
   PogListAttr getParamListAttrs();
 
   FuncType getBody();
+
+  /// Return true if a `!lit.unresolved` type occurs anywhere in this
+  /// signature, including nested positions.
+  bool hasUnresolvedEntry();
 
   /// Reconstruct the generator using a list of named input parameters; these
   /// are prepended to the current signature and references are remapped to
@@ -358,18 +357,7 @@ public:
   StructMetaType(Base base) : Base(base) {}
 
   SymbolRefAttr getSymbol() const;
-  TypeSignatureType getSignature() const;
   ArrayRef<TypedAttr> getParamValues() const;
-
-  /// Bind parameter values to the metatype, returning a new metatype.
-  /// Expects the number of values to match the number of param values. Only
-  /// positions that are currently unbound can be updated.
-  StructMetaType bindAll(ArrayRef<TypedAttr> values) const;
-
-  /// Bind parameter values to the metatype, returning a new metatype.
-  /// Expects the number of values to match the number of unbound parameters
-  /// in the current param values list.
-  StructMetaType bindUnbound(ArrayRef<TypedAttr> values) const;
 };
 
 class StructMetaMetaType : public MetaTypeOf<StructMetaType> {
@@ -383,18 +371,7 @@ public:
 
   StructMetaMetaType(Base base) : Base(base) {}
   SymbolRefAttr getSymbol() const;
-  TypeSignatureType getSignature() const;
   ArrayRef<TypedAttr> getParamValues() const;
-
-  /// Bind parameter values to the metatype, returning a new metatype.
-  /// Expects the number of values to match the number of param values. Only
-  /// positions that are currently unbound can be updated.
-  StructMetaMetaType bindAll(ArrayRef<TypedAttr> values) const;
-
-  /// Bind parameter values to the metatype, returning a new metatype.
-  /// Expects the number of values to match the number of unbound parameters
-  /// in the current param values list.
-  StructMetaMetaType bindUnbound(ArrayRef<TypedAttr> values) const;
 };
 
 class AnyTraitType : public MetaTypeOf<TraitType> {

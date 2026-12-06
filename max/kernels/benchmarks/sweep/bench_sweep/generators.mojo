@@ -30,7 +30,7 @@ from std.random import rand
 from std.sys import get_defined_int
 
 from max.gpu import block_dim, block_idx, grid_dim, thread_idx
-from max.gpu.host import DeviceAttribute, DeviceBuffer, DeviceContext
+from max.gpu.host import DeviceBuffer, DeviceContext
 
 from .backend import device_fill_supported
 
@@ -62,12 +62,9 @@ def _launch_dims(ctx: DeviceContext, n: Int) -> Tuple[Int, Int]:
     try:
         block = min(
             block,
-            ctx.device().get_attribute(DeviceAttribute.MAX_THREADS_PER_BLOCK),
+            ctx.device().max_threads_per_block(),
         )
-        max_grid = (
-            ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
-            * _BLOCKS_PER_SM
-        )
+        max_grid = ctx.device().multiprocessor_count() * _BLOCKS_PER_SM
     except:
         pass
     return (block, max(1, min(ceildiv(n, block), max_grid)))
@@ -522,7 +519,7 @@ def distinct_stride(m: Int, window: Int, count: Int) -> Int:
 
 @inline(.always)
 def sparse_slot(
-    lut: Pointer[UInt32, ImmutAnyOrigin],
+    lut: Pointer[UInt32, ImmAnyOrigin],
     lut_cols: Int,
     page_size: Int,
     pad_invalid: Bool,
@@ -559,7 +556,7 @@ def sparse_slot(
 
 def _sparse_indices_kernel(
     dst: Pointer[Int32, MutAnyOrigin],
-    lut: Pointer[UInt32, ImmutAnyOrigin],
+    lut: Pointer[UInt32, ImmAnyOrigin],
     lut_cols: Int64,
     page_size: Int64,
     pad_invalid: Int64,
@@ -750,7 +747,7 @@ def linear_grade_host(n: Int, lo: Int, hi: Int) -> List[UInt32]:
 
 @inline(.always)
 def lut_view_at(
-    src: Pointer[UInt32, ImmutAnyOrigin],
+    src: Pointer[UInt32, ImmAnyOrigin],
     src_cols: Int,
     cols: Int,
     used_cols: Int,
@@ -770,7 +767,7 @@ def lut_view_at(
 
 def _fill_lut_view_kernel(
     dst: Pointer[UInt32, MutAnyOrigin],
-    src: Pointer[UInt32, ImmutAnyOrigin],
+    src: Pointer[UInt32, ImmAnyOrigin],
     n: Int64,
     src_cols: Int64,
     cols: Int64,

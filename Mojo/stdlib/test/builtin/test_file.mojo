@@ -11,6 +11,9 @@
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
 
+from std.collections.string import UTF8Error
+from std.ffi import c_int
+from std.io import IOError, IOErrorKind
 from std.os import remove
 from std.pathlib import Path, _dir_of_current_file
 from std.subprocess import run
@@ -26,6 +29,7 @@ from std.testing import (
     assert_raises,
     assert_true,
 )
+from test_utils.mmap import ZeroedMmap
 
 comptime DUMMY_FILE_SIZE: Int = 954
 
@@ -282,6 +286,60 @@ def test_file_read_to_address() raises:
         assert_equal(f.read(buffer_1000), 0)
 
 
+comptime OVER_INT_MAX = Int(c_int.max) + 1
+"""More bytes than macOS will read or write in a single call."""
+
+
+def test_file_read_over_int_max() raises:
+    """Test reading into a buffer of more than `c_int.max` bytes."""
+    var temp_file = Path(gettempdir().value()) / "test_file_read_over_int_max"
+    with open(temp_file, "w") as f:
+        f.write("hello")
+
+    var mapping = ZeroedMmap[mut=True](OVER_INT_MAX)
+    var buffer = mapping.as_bytes()
+    with open(temp_file, "r") as f:
+        assert_equal(f.read(buffer), 5)
+    assert_equal(String(from_utf8_lossy=buffer[:5]), "hello")
+
+
+def test_file_write_over_int_max() raises:
+    """Test writing more than `c_int.max` bytes."""
+    var mapping = ZeroedMmap(OVER_INT_MAX)
+    var bytes = mapping.as_bytes()
+    with open(Path.devnull(), "w") as f:
+        var written = f.write_once(bytes)
+        assert_true(written > 0)
+        assert_true(written <= Int(c_int.max))
+        f.write_all(bytes)
+        f.write_bytes(bytes)
+        f._write(bytes.unsafe_ptr(), len(bytes))
+
+
+def test_read_then_decode_handles_each_error_type() raises:
+    var temp_file = Path(gettempdir().value()) / "test_read_then_decode"
+    with open(temp_file, "w") as f:
+        f.write_all([Byte(ord("a")), 0xFF])
+    try:
+        _ = String(from_utf8=open(temp_file, "r").read_bytes())
+    except IOError as error:
+        raise Error("unexpected IOError: ", error)
+    except UTF8Error as error:
+        assert_equal(error, UTF8Error(valid_up_to=1))
+    else:
+        raise Error("decoded invalid UTF-8 without an error")
+
+    remove(temp_file)
+    try:
+        _ = String(from_utf8=open(temp_file, "r").read_bytes())
+    except IOError as error:
+        assert_equal(error.kind(), IOErrorKind.not_found)
+    except UTF8Error as error:
+        raise Error("unexpected UTF8Error: ", error)
+    else:
+        raise Error("read a removed file without an error")
+
+
 def test_file_seek() raises:
     import std.os
 
@@ -312,13 +370,10 @@ def test_file_seek() raises:
         assert_equal(pos, 945)
         assert_equal(f.read(7), "rhoncus")
 
-        try:
+        with assert_raises(
+            check=lambda (e: IOError) -> Bool: e.kind() == .invalid_input
+        ):
             _ = f.seek(-12)
-        except e:
-            comptime expected_msg = "Failed to seek"
-            assert_equal(
-                String(e)[byte = : expected_msg.byte_length()], expected_msg
-            )
 
 
 def test_file_open_nodir() raises:
@@ -712,8 +767,9 @@ def test_optional_file_handle_uses_niche() raises:
 
     var temp_file = Path(gettempdir().value()) / "test_file_optional_niche"
     var maybe: Optional[FileHandle] = open(temp_file, "w")
-    assert_true(maybe)
-    maybe.value().write("niche")
+    guard case .some(ref handle) = maybe else:
+        raise Error("expected an open file handle")
+    handle.write("niche")
     maybe = None
     assert_false(maybe)
 
@@ -725,17 +781,20 @@ def test_file_invalid_mode() raises:
     """Test that invalid file mode strings raise proper error."""
     var temp_file = Path(gettempdir().value()) / "test_file_invalid_mode"
 
+    def is_invalid_input(e: IOError) -> Bool:
+        return e.kind() == .invalid_input
+
     # Test various invalid mode strings
-    with assert_raises(contains="invalid mode:"):
+    with assert_raises(check=is_invalid_input):
         _ = open(temp_file, "x")
 
-    with assert_raises(contains="invalid mode:"):
+    with assert_raises(check=is_invalid_input):
         _ = open(temp_file, "rb")
 
-    with assert_raises(contains="invalid mode:"):
+    with assert_raises(check=is_invalid_input):
         _ = open(temp_file, "w+")
 
-    with assert_raises(contains="invalid mode:"):
+    with assert_raises(check=is_invalid_input):
         _ = open(temp_file, "")
 
 
@@ -753,7 +812,9 @@ def test_file_read_nonexistent() raises:
         pass
 
     # Should raise error when file doesn't exist
-    with assert_raises(contains="No such file or directory"):
+    with assert_raises(
+        check=lambda (e: IOError) -> Bool: e.kind() == .not_found
+    ):
         _ = open(nonexistent_file, "r")
 
 

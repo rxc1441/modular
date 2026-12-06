@@ -32,7 +32,7 @@ expression, so the state it lands is bit-identical to replaying with
 """
 
 from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, block_idx, thread_idx
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from std.math import ceildiv, fma
 from std.sys import size_of
 from std.utils.static_tuple import StaticTuple
@@ -50,9 +50,9 @@ comptime _BLOCK_THREADS = 128
 def _layer_pointer[
     dtype: DType, N: Int
 ](
-    pointers: StaticTuple[ImmPointer[Scalar[dtype], ImmutAnyOrigin], N],
+    pointers: StaticTuple[ImmPointer[Scalar[dtype], ImmAnyOrigin], N],
     layer: Int,
-) -> ImmPointer[Scalar[dtype], ImmutAnyOrigin]:
+) -> ImmPointer[Scalar[dtype], ImmAnyOrigin]:
     """Returns `pointers[layer]` without indexing the tuple at run time.
 
     A run-time index into a kernel-argument tuple copies the whole tuple to
@@ -88,14 +88,10 @@ def mamba2_replay_fold_gpu[
     Engine: TensorEngine,
     dt_softplus: Bool = True,
 ](
-    projected: StaticTuple[
-        ImmPointer[Scalar[dtype], ImmutAnyOrigin], NUM_LAYERS
-    ],
-    convolved: StaticTuple[
-        ImmPointer[Scalar[dtype], ImmutAnyOrigin], NUM_LAYERS
-    ],
-    A: StaticTuple[ImmPointer[Scalar[dtype], ImmutAnyOrigin], NUM_LAYERS],
-    dt_bias: StaticTuple[ImmPointer[Scalar[dtype], ImmutAnyOrigin], NUM_LAYERS],
+    projected: StaticTuple[ImmPointer[Scalar[dtype], ImmAnyOrigin], NUM_LAYERS],
+    convolved: StaticTuple[ImmPointer[Scalar[dtype], ImmAnyOrigin], NUM_LAYERS],
+    A: StaticTuple[ImmPointer[Scalar[dtype], ImmAnyOrigin], NUM_LAYERS],
+    dt_bias: StaticTuple[ImmPointer[Scalar[dtype], ImmAnyOrigin], NUM_LAYERS],
     projected_stride: Int32,
     convolved_stride: Int32,
     ngroups: Int32,
@@ -326,14 +322,10 @@ def mamba2_replay_fold_launch[
     //,
     dt_softplus: Bool = True,
 ](
-    projected: StaticTuple[
-        ImmPointer[Scalar[dtype], ImmutAnyOrigin], NUM_LAYERS
-    ],
-    convolved: StaticTuple[
-        ImmPointer[Scalar[dtype], ImmutAnyOrigin], NUM_LAYERS
-    ],
-    A: StaticTuple[ImmPointer[Scalar[dtype], ImmutAnyOrigin], NUM_LAYERS],
-    dt_bias: StaticTuple[ImmPointer[Scalar[dtype], ImmutAnyOrigin], NUM_LAYERS],
+    projected: StaticTuple[ImmPointer[Scalar[dtype], ImmAnyOrigin], NUM_LAYERS],
+    convolved: StaticTuple[ImmPointer[Scalar[dtype], ImmAnyOrigin], NUM_LAYERS],
+    A: StaticTuple[ImmPointer[Scalar[dtype], ImmAnyOrigin], NUM_LAYERS],
+    dt_bias: StaticTuple[ImmPointer[Scalar[dtype], ImmAnyOrigin], NUM_LAYERS],
     projected_stride: Int,
     convolved_stride: Int,
     ngroups: Int,
@@ -391,6 +383,7 @@ def mamba2_replay_fold_launch[
     var width = Int(conv_pool.dim[2]()) + 1
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def launch[DSTATE: Int, CONV_WIDTH: Int]() raises {imm}:
         # The token-serial scan's tile, which the fold reproduces exactly.
         comptime WIDE = DSTATE == 128 and ctx.target.is_nvidia_gpu()
@@ -446,12 +439,14 @@ def mamba2_replay_fold_launch[
             replay_bounds,
             merged_offsets,
             verify_width,
-            grid_dim=(
-                batch * NUM_LAYERS * (nheads + conv_blocks) * head_chunks,
-                1,
-                1,
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(
+                    batch * NUM_LAYERS * (nheads + conv_blocks) * head_chunks,
+                    1,
+                    1,
+                ),
+                block_dim=(DSTATE_SPLIT, ROWS, 1),
             ),
-            block_dim=(DSTATE_SPLIT, ROWS, 1),
         )
 
     @inline(.always)

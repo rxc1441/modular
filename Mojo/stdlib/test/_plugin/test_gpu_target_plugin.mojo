@@ -89,7 +89,7 @@ comptime _nvptx_foreign_payload_target = CompilationTarget[
 
 
 struct _GPUHooks[target: CompilationTarget](PluginHooks):
-    comptime device_kind = TargetDeviceKind.gpu
+    comptime device_kind = TargetDeviceKind.gpu()
 
 
 struct _NPUHooks[target: CompilationTarget](PluginHooks):
@@ -100,7 +100,7 @@ struct _FourthGPUPlugin(StdPlugin):
     """A GPU plugin for a vendor the stdlib doesn't name."""
 
     comptime name: __mlir_type.`!kgen.string` = _get_kgen_string["fourth"]()
-    comptime HookFor[target: CompilationTarget] = _GPUHooks[target]
+    comptime HookFor = _GPUHooks[_]
 
 
 # A triple the stdlib doesn't recognize as a GPU, carrying a GPU plugin.
@@ -117,7 +117,7 @@ struct _NonGPUAcceleratorPlugin(StdPlugin):
     """A plugin for an accelerator that is not a SIMT GPU."""
 
     comptime name: __mlir_type.`!kgen.string` = _get_kgen_string["npu"]()
-    comptime HookFor[target: CompilationTarget] = _NPUHooks[target]
+    comptime HookFor = _NPUHooks[_]
 
 
 comptime _npu_target = CompilationTarget[
@@ -187,10 +187,10 @@ def test_gpu_plugin_hooks() raises:
     comptime assert hip.sleep_fn
     comptime assert not _host_target.stdlib_plugin.sleep_fn
 
-    comptime assert cuda.prefetch_fn[.GENERIC, PrefetchOptions()]
-    comptime assert not hip.prefetch_fn[.GENERIC, PrefetchOptions()]
+    comptime assert cuda.prefetch_fn[.generic, PrefetchOptions()]
+    comptime assert not hip.prefetch_fn[.generic, PrefetchOptions()]
     comptime assert _metal_m1_target.stdlib_plugin.prefetch_fn[
-        .GENERIC, PrefetchOptions()
+        .generic, PrefetchOptions()
     ]
 
     comptime assert cuda.atomic_float_minmax_via_int
@@ -293,6 +293,8 @@ def test_plugin_for_target_specializes_on_target() raises:
     assert_true(_h100_target.stdlib_plugin._handles_debug_assert)
     assert_true(_mi300x_target.stdlib_plugin._handles_debug_assert)
     assert_false(_host_target.stdlib_plugin._handles_debug_assert)
+    assert_true(_host_target.stdlib_plugin.supports_assertions)
+    assert_true(_h100_target.stdlib_plugin.supports_assertions)
 
 
 def main() raises:

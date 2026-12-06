@@ -34,13 +34,6 @@ using namespace M;
 
 namespace M::MOGG {
 
-void EmitMojoState::emitOutputStoreFusionDefsOnce() {
-  if (emittedOutputStoreFusionArgDefs)
-    return;
-  structDefsBuilder.verbatim(MojoValue(kOutputStoreFusionDefs.str()));
-  emittedOutputStoreFusionArgDefs = true;
-}
-
 #define EMITS_MOJO_EXTERNALLY(OpTy)                                            \
   LogicalResult emitMojo(OpTy op, EmitMojoState &state);
 #define EMIT_MOJO_EXTERNALLY(OpTy)                                             \
@@ -90,7 +83,7 @@ EMITS_MOJO_EXTERNALLY(KGEN::ParamConstantOp);
 LogicalResult EmitMojoState::lowerOpToMojo(Operation *op) {
   if (auto emitMojoInterface = dyn_cast<MOGG::EmitsMojoInterface>(op)) {
     if (enableOpTraceComments)
-      builder.comment(llvm::formatv("Emitting Mojo for: {0}", op->getName()));
+      file->comment(llvm::formatv("Emitting Mojo for: {0}", op->getName()));
 
     if (emitMojoInterface.emitMojo(*this).failed()) {
       return emitMojoInterface->emitError()
@@ -144,28 +137,6 @@ LogicalResult EmitMojoState::lowerOpToMojo(Operation *op) {
             "a supported 'index' or 'pop' dialect operation either";
 }
 
-MojoValue EmitMojoState::getShapeAsIndexListMojoValue(MOSH::ShapeAttr shapeAttr,
-                                                      ValueRange dynamicDims) {
-  SmallVector<MojoValue> mojoDims;
-  unsigned nextDymDim = 0;
-  for (TypedAttr dim : shapeAttr.getValues()) {
-    if (auto staticDim = MOSH::ShapeAttr::getStaticDim(dim)) {
-      mojoDims.push_back(*staticDim);
-    } else {
-      ASSERT_STREAM(nextDymDim < dynamicDims.size(),
-                    "Missing dynamic dimension");
-      mojoDims.push_back(getMojoValueFor(dynamicDims[nextDymDim++]));
-    }
-  }
-  if (mojoDims.empty())
-    mojoDims.push_back(MojoValue(static_cast<int64_t>(1)));
-
-  MojoValue rankParam =
-      MojoValue(shapeAttr.getRank() == 0 ? 1 : shapeAttr.getRank());
-
-  return MojoValue(kStructIndexList)({rankParam}, mojoDims);
-}
-
 MojoValue EmitMojoState::getShapeAsCoordMojoValue(MOSH::ShapeAttr shapeAttr,
                                                   ValueRange dynamicDims) {
   SmallVector<MojoValue> coordElems;
@@ -178,17 +149,16 @@ MojoValue EmitMojoState::getShapeAsCoordMojoValue(MOSH::ShapeAttr shapeAttr,
       // layout machinery rebinds to.
       ASSERT_STREAM(nextDynDim < dynamicDims.size(),
                     "Missing dynamic dimension");
-      MojoValue scalarInt =
-          MojoValue(kStructScalar)[MojoValue(kStructDType).get(kEnumDTypeInt)];
+      MojoValue scalarInt = kStructScalar[kStructDType.get(kEnumDTypeInt)];
       coordElems.push_back(
-          scalarInt({}, {getMojoValueFor(dynamicDims[nextDynDim++])}));
+          scalarInt({getMojoValueFor(dynamicDims[nextDynDim++])}));
     }
   }
   // Rank-0 tensors are represented as rank-1 with a single static `1`.
   if (coordElems.empty())
     coordElems.push_back(getComptimeIdx(1));
 
-  return MojoValue(kStructCoord)({}, coordElems);
+  return kStructCoord(coordElems);
 }
 
 void EmitMojoState::addDebugPrintTensorSpecs(const MojoValue &tensorValue,
@@ -200,14 +170,13 @@ void EmitMojoState::addDebugPrintTensorSpecs(const MojoValue &tensorValue,
 
   // We check if all indices are 0 to only print once.
   ManagedTensorSliceRef mts(tensorValue);
-  builder.if_(MojoValue(kFnAllZeros)({}, indicesValue), [&]() {
-    builder.call(
-        kFnPrint, {},
-        {MojoValue(isInput ? kParameterInput : kParameterOutput).quote(),
-         MojoValue("#" + std::to_string(operandIndex) + ":").quote(),
-         MojoValue("shape =").quote(), mts.staticShapeTuple(),
-         MojoValue("strides =").quote(), mts.staticStridesTuple(),
-         MojoValue("alignment =").quote(), mts.alignment()});
+  file->if_(kFnAllZeros(indicesValue), [&]() {
+    file->call(kFnPrint, {},
+               {MojoValue(isInput ? kParameterInput : kParameterOutput).quote(),
+                MojoValue("#" + std::to_string(operandIndex) + ":").quote(),
+                MojoValue("shape =").quote(), mts.staticShapeTuple(),
+                MojoValue("strides =").quote(), mts.staticStridesTuple(),
+                MojoValue("alignment =").quote(), mts.alignment()});
   });
 }
 
@@ -219,44 +188,16 @@ void EmitMojoState::addDebugPrintLambdaParam(MOGG::BindLambdaKind lambdaKind,
     return;
 
   // We check if all indices are 0 to only print once.
-  builder.if_(MojoValue(kFnAllZeros)({}, indicesValue), [&]() {
-    builder.call(kFnPrint, {},
-                 {
-                     MojoValue(stringifyBindLambdaKind(lambdaKind)).quote(),
-                     MojoValue("width =").quote(),
-                     widthParam,
-                     MojoValue("alignment =").quote(),
-                     alignmentParam,
-                 });
+  file->if_(kFnAllZeros(indicesValue), [&]() {
+    file->call(kFnPrint, {},
+               {
+                   MojoValue(stringifyBindLambdaKind(lambdaKind)).quote(),
+                   MojoValue("width =").quote(),
+                   widthParam,
+                   MojoValue("alignment =").quote(),
+                   alignmentParam,
+               });
   });
 }
 
-MojoValue EmitMojoState::mlirOpaqueTypeToMojoType(MO::OpaqueType opaqueType) {
-  // ImportPackagesPass already rewrote the symbol to a qualified Mojo name.
-  return MojoValue(opaqueType.getSymbol().getValue());
-}
-
-SmallVector<MojoValue>
-EmitMojoState::getOpaqueTypeParameters(MO::OpaqueType opaqueType) {
-  SmallVector<MojoValue> params;
-  DictionaryAttr paramDict = opaqueType.getParameters();
-  if (!paramDict || paramDict.empty())
-    return params;
-
-  for (NamedAttribute param : paramDict) {
-    // Emit named parameters like SIMDPair[S0=4, S1=8].
-    StringRef name = param.getName().getValue();
-    std::string valueStr;
-    if (auto intAttr = dyn_cast<IntegerAttr>(param.getValue())) {
-      // getInt() asserts signless or index; this may be signed (e.g. si32).
-      valueStr = std::to_string(intAttr.getValue().getSExtValue());
-    } else {
-      // Fallback: use the attribute's string representation.
-      llvm::raw_string_ostream ss(valueStr);
-      param.getValue().print(ss);
-    }
-    params.push_back(MojoValue(name.str() + "=" + valueStr));
-  }
-  return params;
-}
 } // namespace M::MOGG

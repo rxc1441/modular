@@ -47,10 +47,12 @@ from max.pipelines.lib.pipeline_variants.spec_decode_pipeline_model import (
     _share_target_slots,
     _SpecDecodeModuleV3PipelineModel,
     _SpecDecodeModuleV3VisionCachePipelineModel,
+    _SpecDecodeVisionCachePipelineModel,
     _takes_images,
     spec_decode_architecture,
 )
 from max.pipelines.lib.role_contracts import DecoderInputs, DecoderOutputs
+from max.pipelines.lib.vision_encoder_cache import vision_encoding
 from max.pipelines.modeling.types import InputModality, PipelineTask
 from max.pipelines.speculative import spec_adapters
 from max.pipelines.speculative.spec_input_types import SpecDecodeInputTypeSpec
@@ -330,13 +332,12 @@ def test_a_registered_vision_target_pairs_through_the_vision_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A registered target with a VISION module encodes a pairing's images
-    through the pipeline's vision cache, where its draft takes them too."""
+    through the pipeline's vision cache, whatever its draft takes."""
     _calls(monkeypatch, _VISION_TARGET.name)
-    draft = _draft(InputModality.TEXT, InputModality.IMAGE)
+    draft = _draft(InputModality.TEXT)
     target = replace(_VISION_TARGET, checkpoint_drafts={"mtp": "ToyDraft"})
-    assert _takes_images(target, draft)
-    assert not _takes_images(target, _draft(InputModality.TEXT))
-    assert not _takes_images(_DECODER, draft)
+    assert _takes_images(target)
+    assert not _takes_images(_DECODER)
 
     def find(name: str, prefer_module_v3: bool = False) -> Any:
         return draft if name == "ToyDraft" else target
@@ -404,6 +405,7 @@ def test_the_pairing_binds_a_registered_targets_compiled_vision(
     batching._pairing = SimpleNamespace(target=_VISION_TARGET)
     batching._takes_images = True
     batching._prepares_batches = False
+    batching._constant_inputs = None
     model._batch_processor = batching
     session = object()
 
@@ -489,3 +491,22 @@ def test_a_draft_shares_the_slot_a_registered_target_wraps() -> None:
     _share_target_slots(modules)
     assert draft.embed_tokens is target.model.language_model.embed_tokens
     assert modules.weights["draft.embed_tokens.weight"] is weight
+
+
+@pytest.mark.parametrize(
+    "model_cls",
+    [
+        _SpecDecodeVisionCachePipelineModel,
+        _SpecDecodeModuleV3VisionCachePipelineModel,
+    ],
+)
+@pytest.mark.parametrize("takes_images", [False, True])
+def test_vision_cache_encoding_follows_the_finalized_pairing(
+    model_cls: type[_SpecDecodeVisionCachePipelineModel], takes_images: bool
+) -> None:
+    model = model_cls.__new__(model_cls)
+    batching = _BatchProcessor.__new__(_BatchProcessor)
+    batching._takes_images = takes_images
+    model._batch_processor = batching
+
+    assert vision_encoding(model) is (model if takes_images else None)

@@ -87,7 +87,7 @@ kgen.generator @dtype_params() {
 
 #target = #kgen.target<triple="", arch="", features="", data_layout="", simd_bit_width=128> : !kgen.target
 
-// expected-error @below {{get_sizeof should return index}}
+// expected-error @below {{get_sizeof should return !kgen.scalar<index>}}
 "someop"() {a = #kgen.param.expr<get_sizeof, #kgen.type<i32> : !kgen.type, #target> : !kgen.dtype} : () -> ()
 
 // -----
@@ -104,7 +104,7 @@ kgen.generator @dtype_params() {
 
 #target = #kgen.target<triple="", arch="", features="", data_layout="", simd_bit_width=128> : !kgen.target
 
-// expected-error @below {{get_alignof should return index}}
+// expected-error @below {{get_alignof should return !kgen.scalar<index>}}
 "someop"() {a = #kgen.param.expr<get_alignof, #kgen.type<i32> : !kgen.type, #target> : !kgen.dtype} : () -> ()
 
 // -----
@@ -315,6 +315,34 @@ kgen.func @invalid(%arg0: !kgen.pointer<index> byref_result, %arg1: index) -> !k
 
 // -----
 
+// expected-error @below {{element #1 of pack argument #0 should be a `!kgen.pointer` but got: 'index'}}
+kgen.func @invalid(%arg0: !kgen.pointer<struct<(pointer<index>, index)>> pack_mut) {
+  hlcf.unreachable
+}
+
+// -----
+
+// expected-error @below {{element #0 of pack argument #0 should be a `!kgen.pointer` but got: '!kgen.struct<(pointer<none>)>'}}
+kgen.func @invalid(%arg0: !kgen.pointer<struct<(struct<(pointer<none>)>)>> pack_imm_mem) {
+  hlcf.unreachable
+}
+
+// -----
+
+// expected-error @below {{argument #0 with convention 'pack_imm_mem' in func type should be a `!kgen.pointer`}}
+kgen.func @invalid(%arg0: !kgen.struct<(pointer<index>)> pack_imm_mem) {
+  hlcf.unreachable
+}
+
+// -----
+
+// expected-error @below {{func type cannot have more than one pack argument}}
+kgen.func @invalid(%arg0: !kgen.pointer<struct<(pointer<index>)>> pack_imm_mem, %arg1: !kgen.pointer<struct<(pointer<index>)>> pack_mut) {
+  hlcf.unreachable
+}
+
+// -----
+
 kgen.generator @kernel() {
   hlcf.return
 }
@@ -426,7 +454,7 @@ kgen.func @illegal_applied_struct_param_length(%arg0: !kgen.struct_inst<"Bar"[el
 kgen.generator @bind_params_discharged_mask_size() {
   // expected-error @+2 {{bind_params discharged mask has size 1 but the generator has 2 body constraints}}
   kgen.param.declare bad: index =
-    <#kgen.bind_params<:!lit.generator<<index, {<true, loc("bind_params":3:1)>, <true, loc("bind_params":3:2)>}>index> ?, 1 | "1">>
+    <#kgen.bind_params<:!lit.generator<<index, {<true, loc("bind_params":3:1)>, <true, loc("bind_params":3:2)>}>index> *?, 1 | "1">>
   hlcf.return
 }
 

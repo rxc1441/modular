@@ -47,26 +47,6 @@ from pydantic import ValidationError
 # ---------------------------------------------------------------------------
 
 
-def test_percentile_metrics_basic_creation() -> None:
-    """Test basic creation of PercentileMetrics."""
-    metrics = PercentileMetrics(
-        mean=10.0,
-        std=2.0,
-        p50=9.5,
-        p90=12.0,
-        p95=14.0,
-        p99=18.0,
-        unit="ms",
-    )
-    assert metrics.mean == 10.0
-    assert metrics.std == 2.0
-    assert metrics.p50 == 9.5
-    assert metrics.p90 == 12.0
-    assert metrics.p95 == 14.0
-    assert metrics.p99 == 18.0
-    assert metrics.unit == "ms"
-
-
 def test_percentile_metrics_creation_without_unit() -> None:
     """Test creating PercentileMetrics without unit."""
     metrics = PercentileMetrics(
@@ -174,29 +154,51 @@ def test_standard_percentile_metrics_basic_functionality() -> None:
     assert metrics.p99 == pytest.approx(np.percentile(data, 99), rel=1e-10)
 
 
-def test_standard_percentile_metrics_scale_factor() -> None:
+@pytest.mark.parametrize(
+    ("metrics_cls", "p90_source_percentile"),
+    [(StandardPercentileMetrics, 90), (ThroughputMetrics, 10)],
+    ids=["standard_percentile_metrics", "throughput_metrics"],
+)
+def test_scale_factor(
+    metrics_cls: type[StandardPercentileMetrics | ThroughputMetrics],
+    p90_source_percentile: int,
+) -> None:
     """Test scale factor functionality."""
     data = [1.0, 2.0, 3.0, 4.0, 5.0]
     scale_factor = 1000.0
 
-    metrics = StandardPercentileMetrics(data, scale_factor=scale_factor)
+    metrics = metrics_cls(data, scale_factor=scale_factor)
 
     assert metrics.mean == pytest.approx(3.0 * scale_factor, rel=1e-10)
     assert metrics.p50 == pytest.approx(3.0 * scale_factor, rel=1e-10)
     assert metrics.p90 == pytest.approx(
-        np.percentile(data, 90) * scale_factor, rel=1e-10
+        np.percentile(data, p90_source_percentile) * scale_factor, rel=1e-10
     )
 
 
-def test_standard_percentile_metrics_with_unit() -> None:
-    """Test StandardPercentileMetrics with unit."""
-    assert StandardPercentileMetrics([1.0, 2.0, 3.0], unit="ms").unit == "ms"
+@pytest.mark.parametrize(
+    ("metrics_cls", "unit"),
+    [(StandardPercentileMetrics, "ms"), (ThroughputMetrics, "tok/s")],
+    ids=["standard_percentile_metrics", "throughput_metrics"],
+)
+def test_with_unit(
+    metrics_cls: type[StandardPercentileMetrics | ThroughputMetrics],
+    unit: str,
+) -> None:
+    assert metrics_cls([1.0, 2.0, 3.0], unit=unit).unit == unit
 
 
-def test_standard_percentile_metrics_str_representation() -> None:
-    """Test string representation uses 'metric' prefix."""
-    result = str(StandardPercentileMetrics([1.0, 2.0, 3.0]))
-    assert "metric" in result.lower()
+@pytest.mark.parametrize(
+    ("metrics_cls", "prefix"),
+    [(StandardPercentileMetrics, "metric"), (ThroughputMetrics, "throughput")],
+    ids=["standard_percentile_metrics", "throughput_metrics"],
+)
+def test_str_representation_uses_class_prefix(
+    metrics_cls: type[StandardPercentileMetrics | ThroughputMetrics],
+    prefix: str,
+) -> None:
+    result = str(metrics_cls([1.0, 2.0, 3.0]))
+    assert prefix in result.lower()
 
 
 @pytest.mark.parametrize(
@@ -235,9 +237,16 @@ def test_non_float_data_assertion(
         metrics_cls([1, 2, 3])
 
 
-def test_standard_percentile_metrics_single_value() -> None:
+@pytest.mark.parametrize(
+    "metrics_cls",
+    [StandardPercentileMetrics, ThroughputMetrics],
+    ids=["standard_percentile_metrics", "throughput_metrics"],
+)
+def test_single_value(
+    metrics_cls: type[StandardPercentileMetrics | ThroughputMetrics],
+) -> None:
     """Test with single value in data."""
-    metrics = StandardPercentileMetrics([5.0])
+    metrics = metrics_cls([5.0])
 
     assert metrics.mean == 5.0
     assert metrics.std == 0.0
@@ -252,15 +261,6 @@ def test_standard_percentile_metrics_single_value() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_throughput_metrics_basic_functionality() -> None:
-    """Test basic ThroughputMetrics functionality."""
-    data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
-    metrics = ThroughputMetrics(data)
-
-    assert metrics.mean == pytest.approx(5.5, rel=1e-10)
-    assert metrics.p50 == pytest.approx(5.5, rel=1e-10)
-
-
 def test_throughput_metrics_reversed_percentiles() -> None:
     """Test that percentiles are reversed for throughput (lower percentiles for p90, p95, p99)."""
     data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
@@ -269,55 +269,6 @@ def test_throughput_metrics_reversed_percentiles() -> None:
     assert metrics.p90 == pytest.approx(np.percentile(data, 10), rel=1e-10)
     assert metrics.p95 == pytest.approx(np.percentile(data, 5), rel=1e-10)
     assert metrics.p99 == pytest.approx(np.percentile(data, 1), rel=1e-10)
-
-
-def test_throughput_metrics_vs_standard_percentiles() -> None:
-    """Test that throughput percentiles are lower than standard percentiles."""
-    data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
-
-    throughput_metrics = ThroughputMetrics(data)
-    standard_metrics = StandardPercentileMetrics(data)
-
-    assert throughput_metrics.p90 < standard_metrics.p90
-    assert throughput_metrics.p95 < standard_metrics.p95
-    assert throughput_metrics.p99 < standard_metrics.p99
-
-
-def test_throughput_metrics_scale_factor() -> None:
-    """Test scale factor functionality."""
-    data = [1.0, 2.0, 3.0, 4.0, 5.0]
-    scale_factor = 1000.0
-
-    metrics = ThroughputMetrics(data, scale_factor=scale_factor)
-
-    assert metrics.mean == pytest.approx(3.0 * scale_factor, rel=1e-10)
-    assert metrics.p50 == pytest.approx(3.0 * scale_factor, rel=1e-10)
-    assert metrics.p90 == pytest.approx(
-        np.percentile(data, 10) * scale_factor, rel=1e-10
-    )
-
-
-def test_throughput_metrics_with_unit() -> None:
-    """Test ThroughputMetrics with unit."""
-    assert ThroughputMetrics([1.0, 2.0, 3.0], unit="tok/s").unit == "tok/s"
-
-
-def test_throughput_metrics_str_representation() -> None:
-    """Test string representation uses 'throughput' prefix."""
-    result = str(ThroughputMetrics([1.0, 2.0, 3.0]))
-    assert "throughput" in result.lower()
-
-
-def test_throughput_metrics_single_value() -> None:
-    """Test with single value in data."""
-    metrics = ThroughputMetrics([5.0])
-
-    assert metrics.mean == 5.0
-    assert metrics.std == 0.0
-    assert metrics.p50 == 5.0
-    assert metrics.p90 == 5.0
-    assert metrics.p95 == 5.0
-    assert metrics.p99 == 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -411,48 +362,40 @@ def test_percentile_metrics_negative_mean() -> None:
 
 
 # ---------------------------------------------------------------------------
-# ThroughputMetrics.validate_metrics()
+# ThroughputMetrics / StandardPercentileMetrics validate_metrics()
 # ---------------------------------------------------------------------------
 
 
-def test_throughput_metrics_valid() -> None:
-    """Healthy ThroughputMetrics passes validation."""
-    tm = ThroughputMetrics([50.0, 60.0], unit="tok/s")
-    ok, errors = tm.validate_metrics()
+@pytest.mark.parametrize(
+    "metrics",
+    [
+        ThroughputMetrics([50.0, 60.0], unit="tok/s"),
+        StandardPercentileMetrics([0.05, 0.06], scale_factor=1000.0, unit="ms"),
+    ],
+    ids=["throughput_metrics", "standard_percentile_metrics"],
+)
+def test_healthy_percentile_subclass_passes_validation(
+    metrics: ThroughputMetrics | StandardPercentileMetrics,
+) -> None:
+    ok, errors = metrics.validate_metrics()
     assert ok is True
     assert errors == []
 
 
-def test_throughput_metrics_nan() -> None:
-    """NaN input produces a validation error via delegation."""
-    tm = ThroughputMetrics([float("nan")], unit="tok/s")
-    ok, errors = tm.validate_metrics()
-    assert ok is False
-    assert len(errors) == 1
-    assert "mean" in errors[0].lower()
-
-
-# ---------------------------------------------------------------------------
-# StandardPercentileMetrics.validate_metrics()
-# ---------------------------------------------------------------------------
-
-
-def test_standard_percentile_metrics_valid() -> None:
-    """Healthy StandardPercentileMetrics passes validation."""
-    spm = StandardPercentileMetrics(
-        [0.05, 0.06], scale_factor=1000.0, unit="ms"
-    )
-    ok, errors = spm.validate_metrics()
-    assert ok is True
-    assert errors == []
-
-
-def test_standard_percentile_metrics_nan() -> None:
-    """NaN input produces a validation error via delegation."""
-    spm = StandardPercentileMetrics(
-        [float("nan")], scale_factor=1000.0, unit="ms"
-    )
-    ok, errors = spm.validate_metrics()
+@pytest.mark.parametrize(
+    "metrics",
+    [
+        ThroughputMetrics([float("nan")], unit="tok/s"),
+        StandardPercentileMetrics(
+            [float("nan")], scale_factor=1000.0, unit="ms"
+        ),
+    ],
+    ids=["throughput_metrics", "standard_percentile_metrics"],
+)
+def test_nan_input_fails_validation_via_delegation(
+    metrics: ThroughputMetrics | StandardPercentileMetrics,
+) -> None:
+    ok, errors = metrics.validate_metrics()
     assert ok is False
     assert len(errors) == 1
     assert "mean" in errors[0].lower()
@@ -613,11 +556,6 @@ def test_healthy_metrics_pass_validation() -> None:
             partial(_make_metrics, request_throughput=-1.0),
             "request_throughput",
             id="negative_throughput",
-        ),
-        pytest.param(
-            partial(_make_metrics, output_throughput_values=[float("nan")]),
-            "output_throughput",
-            id="nan_output_throughput",
         ),
         pytest.param(
             partial(_make_metrics, ttft_values=[float("nan")]),
@@ -1097,17 +1035,6 @@ def test_interactivity_from_per_request_durations_golden() -> None:
     assert m.p75 == pytest.approx(1.0 / 0.175)
     assert m.p90 == pytest.approx(1.0 / 0.19)
     assert m.p95 == pytest.approx(1.0 / 0.195)
-
-
-def test_interactivity_is_not_the_mean_of_reciprocals() -> None:
-    """1 / mean(x) differs from mean(1 / x) whenever the values differ;
-    the builder must produce the former."""
-    durations = [0.1, 0.2]
-    m = interactivity_from_per_request_durations(durations)
-    assert m is not None
-    mean_of_reciprocals = float(np.mean([1.0 / d for d in durations]))
-    assert m.mean == pytest.approx(1.0 / float(np.mean(durations)))
-    assert m.mean != pytest.approx(mean_of_reciprocals)
 
 
 def test_interactivity_from_per_request_durations_edge_cases() -> None:

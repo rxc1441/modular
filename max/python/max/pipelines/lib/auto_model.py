@@ -41,6 +41,7 @@ from transformers import AutoTokenizer as _HFAutoTokenizer
 from transformers import BatchEncoding, PreTrainedTokenizerBase
 
 from . import memory_ledger
+from .arch_lookup import ArchitectureTaskMismatch, SupportedArchitecture
 from .config import PipelineArgs, PipelineConfig
 from .generate import (
     GenerateIterator,
@@ -132,18 +133,38 @@ def _build_config(
         )
     pipeline_config = PipelineConfig.from_args(pipeline_args)
     _check_supported(pipeline_config, "AutoModel")
-    # The registry falls back to an architecture of another task, such as
-    # embeddings, and fails partway through building it.
-    arch = PIPELINE_REGISTRY.architecture_for_config(
-        pipeline_config, task=PipelineTask.TEXT_GENERATION
-    )
+    _text_generation_architecture(pipeline_config, model_path)
+    return pipeline_config, False
+
+
+def _text_generation_architecture(
+    pipeline_config: PipelineConfig, model_path: str
+) -> SupportedArchitecture | None:
+    """Returns the architecture the config runs for text generation.
+
+    Raises:
+        ValueError: If the checkpoint's architecture serves another task,
+            such as embeddings.
+    """
+    try:
+        arch = PIPELINE_REGISTRY.architecture_for_config(
+            pipeline_config, task=PipelineTask.TEXT_GENERATION
+        )
+    except ArchitectureTaskMismatch as error:
+        # The config resolved, but the checkpoint's architecture serves
+        # another task, such as embeddings.
+        raise ValueError(
+            "AutoModel runs text and image generation models, and "
+            f"{model_path} loads {error.name} for "
+            f"{error.registered_task.value.replace('_', ' ')}."
+        ) from error
     if arch is not None and arch.task != PipelineTask.TEXT_GENERATION:
         raise ValueError(
             "AutoModel runs text and image generation models, and "
             f"{model_path} loads {arch.name} for "
             f"{arch.task.value.replace('_', ' ')}."
         )
-    return pipeline_config, False
+    return arch
 
 
 @dataclasses.dataclass(frozen=True)
@@ -162,10 +183,12 @@ def _resolve(
     devices: str | None,
     device_graph_capture: bool,
     prefer_module_v3: bool,
+    eager: bool,
     config_overrides: Mapping[str, object],
 ) -> _ResolvedModel:
     """Checks :class:`AutoModel`'s arguments and resolves its config."""
     config_overrides = dict(config_overrides)
+    config_overrides["eager"] = eager
     if devices is not None:
         if "device_specs" in config_overrides:
             raise TypeError("Pass devices or device_specs, not both.")
@@ -321,6 +344,11 @@ class AutoModel:
             ``enable_overlap_scheduler=True`` is also passed.
         prefer_module_v3: Loads the architecture's ModuleV3 version, built
             with ``max.nn``, where it has one.
+        eager: Runs the decoder op by op instead of compiling it, so
+            ``pdb`` and ``print`` inside a module's ``forward()`` show real
+            values on every step. Each step is much slower, so use it for
+            debugging. It needs a ModuleV3 text generation architecture, on one
+            device or one device per data-parallel replica.
         **config_overrides: Flat :class:`~max.pipelines.lib.PipelineArgs`
             field names, such as ``device_specs`` or
             ``enable_prefix_caching``. They win over the debug defaults.
@@ -336,7 +364,11 @@ class AutoModel:
             ``device_graph_capture=True`` builds a pipeline that
             cannot capture graphs, or if an image generation model gets
             ``device_graph_capture=True`` or a ``max_batch_size`` other than
-            1.
+            1, or if ``eager=True`` with a config eager can't run, such as an
+            architecture without a ModuleV3 decoder, a task other than text
+            generation, more devices than eager runs on, device graph
+            capture, the overlap scheduler, LoRA, speculative decoding or
+            expert parallelism.
     """
 
     def __init__(
@@ -347,6 +379,7 @@ class AutoModel:
         devices: str | None = None,
         device_graph_capture: bool = False,
         prefer_module_v3: bool = True,
+        eager: bool = False,
         **config_overrides: object,
     ) -> None:
         self._load(
@@ -356,6 +389,7 @@ class AutoModel:
                 devices,
                 device_graph_capture,
                 prefer_module_v3,
+                eager,
                 config_overrides,
             )
         )

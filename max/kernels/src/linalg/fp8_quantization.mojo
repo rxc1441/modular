@@ -14,10 +14,9 @@
 """Provides FP8 quantization kernels supporting static, dynamic, and blockwise scaling."""
 
 from std.collections.string.string_span import get_static_string
-from std.math import ceildiv
+from std.math import align_up, ceildiv
 from max.gpu.host.info import B200
 from std.math.uutils import ufloordiv
-from std.atomic import Atomic
 from std.sys import simd_width_of
 from std.sys import size_of, get_defined_bool
 import max.gpu.primitives.block as block
@@ -34,7 +33,7 @@ from max.gpu import (
     warp_id,
 )
 from max.gpu.primitives.grid_controls import PDL, pdl_launch_attributes
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, Dim, GridBlockLaunchConfig
 from max.gpu.host.info import GPUInfo, MI355X, _is_sm10x_gpu
 from layout import (
     Coord,
@@ -50,11 +49,15 @@ from max.runtime.tracing import Trace, TraceLevel, trace_arg
 from max.algorithm import elementwise
 from std.utils.coord import Coord, Idx
 from std.utils.index import StaticTuple
-from std.utils.numerics import get_accum_type, max_finite
+from std.utils.numerics import get_accum_type
 
 from .matmul import matmul
 from .matmul.gpu.amd.blockwise_scaled_fp8_matmul_amd import (
     blockwise_scaled_fp8_matmul_amd,
+)
+from .matmul.gpu.blockwise_scaled_fp8_matmul_nvidia import (
+    _nvidia_blockwise_tiled_ok,
+    blockwise_scaled_fp8_matmul_nvidia,
 )
 from .matmul.gpu.sm100_structured.blockwise_fp8.blockwise_fp8_matmul import (
     blockwise_fp8_matmul,
@@ -62,6 +65,13 @@ from .matmul.gpu.sm100_structured.blockwise_fp8.blockwise_fp8_matmul import (
 from .utils import (
     ElementwiseEpilogueFn,
     no_epilogue_fn,
+)
+from .fp4_utils import (
+    MXFP8_SF_DTYPE,
+    MXFP8_SF_VECTOR_SIZE,
+    SF_ATOM_K,
+    SF_ATOM_M,
+    SF_MN_GROUP_SIZE,
 )
 from linalg.matmul.gpu.sm100_structured.structured_kernels.config import (
     MatmulConfig,
@@ -144,71 +154,6 @@ def quantize_static_scaled_fp8[
         shape=(Int(in_tensor.dim[0]()), Int(in_tensor.dim[1]())),
         ctx=context,
     )
-
-
-@__name("fp8_zero_scale_global_kernel")
-def zero_scale_global_kernel(scale_global: MutPointer[Float32, MutAnyOrigin]):
-    """Zeros the global FP8 scale factor in a single thread.
-
-    Writes ``0`` to ``scale_global[0]`` directly rather than using
-    ``enqueue_fill``, which can deadlock under CUDA graph replay when the GPU
-    is already spinning inside a collectives kernel.
-
-    Args:
-        scale_global: Pointer to the single FP32 global scale to zero.
-    """
-    # GENAI-512: Avoid using `enqueue_fill` for this operation as this can
-    # deadlock when using CUDA graphs. The graph node for the async memset
-    # could try to load a CUDA kernel, but if the GPU is spinning inside a
-    # collectives kernel, then the graph replay will deadlock.
-    scale_global[0] = 0
-
-
-@__llvm_metadata(
-    MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(num_threads))
-)
-@__name(
-    t"fp8_max_reduction_scale_{in_dtype}_{out_dtype}_t{num_threads}",
-)
-def max_reduction_scale_kernel[
-    in_dtype: DType,
-    out_dtype: DType,
-    input_layout: TensorLayout,
-    scale_layout: TensorLayout,
-    num_threads: Int,
-](
-    scale_global: TileTensor[mut=True, .float32, scale_layout, MutAnyOrigin],
-    input_tensor: TileTensor[in_dtype, input_layout, MutAnyOrigin],
-):
-    """Per-row strided max-|x| reduction into a global FP8 scale.
-
-    One block scans one row: threads stride across the hidden dimension, reduce
-    to a row-wise max absolute value, then thread 0 atomically updates
-    ``scale_global`` with ``row_max / max_finite[out_dtype]``.
-
-    Args:
-        scale_global: Length-1 FP32 ``TileTensor``; must be zero before launch.
-        input_tensor: Rank-2 input.
-    """
-    comptime fp8_max = Float32(max_finite[out_dtype]())
-    var tid = thread_idx.x
-    var row = block_idx.x
-    var hidden_size = Int(input_tensor.dim[1]())
-
-    var thread_max = Float32(0)
-    with PDL():
-        for e in range(tid, hidden_size, num_threads):
-            var v = abs(
-                input_tensor.load(Coord(row, e)).cast[.float32]()
-            ).reduce_max()
-            thread_max = max(thread_max, v)
-
-        var row_max = block.max[block_size=num_threads, broadcast=True](
-            thread_max
-        )
-
-        if tid == 0:
-            _ = Atomic[Float32].max(scale_global.ptr, row_max / fp8_max)
 
 
 @inline(.always)
@@ -318,11 +263,11 @@ def quantize_tensor_dynamic_scaled_fp8[
                 pdl_level=pdl_level,
             ](
                 wrap,
-                scales.address_space_cast[.GENERIC](),
+                scales.address_space_cast[.generic](),
                 scale_ub.cast[scales_dtype](),
             )
 
-            ctx.enqueue_function(
+            ctx.enqueue_closure(
                 scales_kernel,
                 grid_dim=(num_rows, num_cols // group_size, 1),
                 block_dim=num_threads,
@@ -335,12 +280,12 @@ def quantize_tensor_dynamic_scaled_fp8[
                 num_groups=num_cols // group_size,
                 pdl_level=pdl_level,
             ](
-                scales.address_space_cast[.GENERIC](),
+                scales.address_space_cast[.generic](),
                 scale_ub.cast[scales_dtype](),
                 Int32(num_rows),
             )
 
-            ctx.enqueue_function(
+            ctx.enqueue_closure(
                 reduce_kernel,
                 grid_dim=1,
                 block_dim=num_threads,
@@ -354,11 +299,11 @@ def quantize_tensor_dynamic_scaled_fp8[
                 pdl_level=pdl_level,
             ](
                 wrap,
-                scaled_output.address_space_cast[.GENERIC](),
-                scales.address_space_cast[.GENERIC](),
+                scaled_output.address_space_cast[.generic](),
+                scales.address_space_cast[.generic](),
             )
 
-            ctx.enqueue_function(
+            ctx.enqueue_closure(
                 quant_kernel,
                 grid_dim=(num_rows, num_cols // group_size, 1),
                 block_dim=num_threads,
@@ -372,15 +317,15 @@ def quantize_tensor_dynamic_scaled_fp8[
                 pdl_level=pdl_level,
             ](
                 wrap,
-                scaled_output.address_space_cast[.GENERIC](),
-                scales.address_space_cast[.GENERIC](),
+                scaled_output.address_space_cast[.generic](),
+                scales.address_space_cast[.generic](),
                 scale_ub.cast[scales_dtype](),
                 0.0,
                 None,
                 num_rows,
             )
 
-            ctx.enqueue_function(
+            ctx.enqueue_closure(
                 kernel,
                 grid_dim=(num_rows, num_cols // group_size, 1),
                 block_dim=num_threads,
@@ -404,6 +349,7 @@ def quantize_dynamic_scaled_fp8[
     num_cols: Int,
     pdl_level: PDLLevel = PDLLevel.OVERLAP_AT_BEGINNING,
     row_bounded: Bool = False,
+    pow2_scales: Bool = False,
 ](
     input_fn: InputFnType,
     scaled_output: TileTensor[mut=True, out_dtype, ...],
@@ -421,6 +367,10 @@ def quantize_dynamic_scaled_fp8[
     keep near-zero activation groups on the scale grid the checkpoint was
     trained against. It is only honored on the `float8_e8m0fnu` scale path;
     `0` (the default) leaves the scale unchanged.
+
+    `pow2_scales` derives each scale as the `float8_e8m0fnu` path does and
+    stores it widened to `scales_dtype`, which a consumer that wants float32
+    UE8M0 scales would otherwise get from a separate cast.
 
     When `row_bounded`, `row_limit` points at a device-resident count of live
     rows and the kernel grid-strides over `[0, row_limit)` instead of covering
@@ -454,6 +404,9 @@ def quantize_dynamic_scaled_fp8[
     comptime assert (scales_dtype != .float8_e8m0fnu) or (
         out_dtype == .float8_e4m3fn
     ), "float8_e8m0fnu is only supported for float8_e4m3fn output dtype"
+    comptime assert not pow2_scales or (
+        scales_dtype == .float32 and out_dtype == .float8_e4m3fn
+    ), "pow2_scales widens UE8M0 scales to float32 for float8_e4m3fn output"
 
     comptime group_size = num_cols if group_size_or_per_token == -1 else group_size_or_per_token
     comptime simd_width = 16 if group_size % 16 == 0 else 8 if group_size % 8 == 0 else 4
@@ -512,10 +465,11 @@ def quantize_dynamic_scaled_fp8[
                 simd_width=simd_width,
                 row_bounded=row_bounded,
                 pdl_level=pdl_level,
+                pow2_scales=pow2_scales,
             ](
                 wrap,
-                scaled_output.address_space_cast[.GENERIC](),
-                scales.address_space_cast[.GENERIC](),
+                scaled_output.address_space_cast[.generic](),
+                scales.address_space_cast[.generic](),
                 scale_ub.cast[scales_dtype](),
                 amax_floor,
                 row_limit,
@@ -524,6 +478,7 @@ def quantize_dynamic_scaled_fp8[
 
             comptime num_groups = num_cols // group_size
             var grid_rows = ceildiv(num_rows, rows_per_block)
+            var grid = Dim(grid_rows, num_groups)
             comptime if row_bounded:
                 # Cover the device several times over so a bounded launch still
                 # saturates it, while keeping the decode shape (a few live rows
@@ -540,10 +495,16 @@ def quantize_dynamic_scaled_fp8[
                     ),
                 )
                 grid_rows = min(grid_rows, grid_row_cap)
-
-            ctx.enqueue_function(
+                # The column groups go in grid x and the row blocks in y.
+                # Blocks dispatch in grid order, x fastest, so this starts the
+                # live rows of every group first and leaves the blocks past
+                # the live count, which only read it and exit, to the end.
+                # With the row blocks in x, a group's live blocks would queue
+                # behind every block of the groups before it.
+                grid = Dim(num_groups, grid_rows)
+            ctx.enqueue_closure(
                 kernel,
-                grid_dim=(grid_rows, num_groups, 1),
+                grid_dim=grid,
                 block_dim=num_threads,
                 attributes=pdl_launch_attributes(pdl_level),
             )
@@ -588,6 +549,7 @@ struct _QuantizeFp8Kernel[
     simd_width: Int,
     pdl_level: PDLLevel,
     row_bounded: Bool = False,
+    pow2_scales: Bool = False,
 ](ImplicitlyCopyable, RegisterPassable, def() -> None):
     var input_fn: Self.InputFnType
     var output: TileTensor[
@@ -625,14 +587,18 @@ struct _QuantizeFp8Kernel[
         amax_floor: Float32,
     ) -> Tuple[Scalar[Self.scales_type], Scalar[accum_type]]:
         """Derives a group's scale and its reciprocal from the group max-abs."""
-        comptime fp8_max = Scalar[Self.out_type].MAX_FINITE
+        comptime fp8_max = Scalar[Self.out_type].max_finite
 
-        comptime if Self.scales_type == .float8_e8m0fnu:
-            var scale_factor = max(
-                max(group_max, amax_floor.cast[accum_type]())
-                / fp8_max.cast[accum_type](),
-                Scalar[accum_type](1e-10),
-            ).cast[Self.scales_type]()
+        comptime if Self.scales_type == .float8_e8m0fnu or Self.pow2_scales:
+            var scale_factor = (
+                max(
+                    max(group_max, amax_floor.cast[accum_type]())
+                    / fp8_max.cast[accum_type](),
+                    Scalar[accum_type](1e-10),
+                )
+                .cast[.float8_e8m0fnu]()
+                .cast[Self.scales_type]()
+            )
             var scale_factor_recip = (
                 0.0 if group_max
                 == 0.0 else 1.0 / scale_factor.cast[accum_type]()
@@ -640,6 +606,35 @@ struct _QuantizeFp8Kernel[
             return (scale_factor, scale_factor_recip)
         else:
             return compute_dynamic_fp8_scale[Self.out_type](group_max, scale_ub)
+
+    @staticmethod
+    @inline(.always)
+    def _row_block() -> Int:
+        """Returns this block's row-block index.
+
+        A row-bounded launch puts the column groups in grid x and the row
+        blocks in y (see `quantize_dynamic_scaled_fp8`); an unbounded one the
+        other way around.
+        """
+        comptime if Self.row_bounded:
+            return block_idx.y
+        return block_idx.x
+
+    @staticmethod
+    @inline(.always)
+    def _row_blocks() -> Int:
+        """Returns the number of row blocks in the grid."""
+        comptime if Self.row_bounded:
+            return grid_dim.y
+        return grid_dim.x
+
+    @staticmethod
+    @inline(.always)
+    def _group() -> Int:
+        """Returns this block's column-group index."""
+        comptime if Self.row_bounded:
+            return block_idx.x
+        return block_idx.y
 
     @inline(.always)
     def _quantize_warp_groups(self):
@@ -671,7 +666,7 @@ struct _QuantizeFp8Kernel[
         var scale_ub = self.scale_ub
         var amax_floor = self.amax_floor
 
-        var group_idx = block_idx.y
+        var group_idx = Self._group()
         var lane = lane_id()
         var lane_in_group = lane % lanes_per_group
         var row_in_block = warp_id() * groups_per_warp + lane // lanes_per_group
@@ -688,9 +683,9 @@ struct _QuantizeFp8Kernel[
                 )
 
             for tile in range(
-                block_idx.x * rows_per_block,
+                Self._row_block() * rows_per_block,
                 row_end,
-                grid_dim.x * rows_per_block,
+                Self._row_blocks() * rows_per_block,
             ):
                 var row = tile + row_in_block
                 var live = row < row_end
@@ -749,12 +744,12 @@ struct _QuantizeFp8Kernel[
         )
 
         var tid = thread_idx.x
-        var group_idx = block_idx.y
+        var group_idx = Self._group()
 
         # Both bounds are block-uniform, so every thread runs the same trip
         # count and the `block.max` barrier below stays convergent. Unbounded
         # launches keep one row per block, exactly as before.
-        var row_start = block_idx.x
+        var row_start = Self._row_block()
 
         with PDL[Self.pdl_level == PDLLevel.OVERLAP_AT_BEGINNING]():
             var row_end: Int
@@ -767,7 +762,7 @@ struct _QuantizeFp8Kernel[
                 row_end = min(
                     Int(self.row_limit.value()[]), Int(output.dim[0]())
                 )
-                row_step = grid_dim.x
+                row_step = Self._row_blocks()
             else:
                 row_end = row_start + 1
                 row_step = 1
@@ -822,6 +817,324 @@ struct _QuantizeFp8Kernel[
                     )
 
 
+########################################################
+# dynamic scaled fp8 quantization into grouped MX scale tiles
+########################################################
+
+# One 1x128 power-of-two scale repeated over its four 32-element MX groups is
+# exactly one SF-atom column: 4 contiguous bytes of the 5D TCGEN layout.
+comptime _GROUPED_MX_GROUP_SIZE = SF_ATOM_K * MXFP8_SF_VECTOR_SIZE
+
+
+def quantize_dynamic_scaled_fp8_grouped_mx[
+    out_dtype: DType,
+    in_dtype: DType,
+    scales_dtype: DType,
+    InputFnType: _row_col_input_fn_trait[in_dtype],
+    //,
+    num_cols: Int,
+    pdl_level: PDLLevel = PDLLevel.ON,
+](
+    input_fn: InputFnType,
+    scaled_output: TileTensor[mut=True, out_dtype, ...],
+    scales_mx: TileTensor[mut=True, scales_dtype, address_space=.generic, ...],
+    group_starts: TileTensor[
+        mut=False, DType.uint32, address_space=.generic, ...
+    ],
+    scale_offsets: TileTensor[
+        mut=False, DType.uint32, address_space=.generic, ...
+    ],
+    ctx: DeviceContext,
+    num_rows: Int,
+    amax_floor: Float32 = 0.0,
+) raises:
+    """1x128 e8m0 dynamic fp8 quantization of group-sorted rows, with the
+    scales written straight into the 5D MX scale tiles of a grouped
+    block-scaled GEMM.
+
+    The codes and scales are those of `quantize_dynamic_scaled_fp8` with
+    `group_size_or_per_token=128` and `float8_e8m0fnu` scales, bit for bit.
+    Each 128-element scale is stored over its four 32-element MX groups, at
+    the scale row the grouped GEMM reads for that activation row: row `m` of
+    group `g` (`group_starts[g] <= m < group_starts[g + 1]`) lands in tile
+    `(m - start) // 128 + start // 128 + scale_offsets[g]`, row
+    `(m - start) % 128`. The rest of each group's last tile is zeroed; tiles
+    no group reaches are not written. Rows at or past `group_starts[-1]`
+    (rows no GEMM group covers) get codes only.
+
+    Parameters:
+        out_dtype: Code dtype; must be `float8_e4m3fn`.
+        in_dtype: Input dtype (inferred).
+        scales_dtype: Scale dtype; must be `float8_e8m0fnu`.
+        InputFnType: Input lambda type (inferred).
+        num_cols: K, a multiple of 128.
+        pdl_level: Programmatic dependent launch level.
+
+    Args:
+        input_fn: Loads `width` input elements at `(row, col)`.
+        scaled_output: `[num_rows, K]` fp8 codes.
+        scales_mx: `[scale_rows / 128, K / 128, 32, 4, 4]` e8m0 MX scale tiles.
+        group_starts: `[groups + 1]` exclusive prefix sum of the group sizes.
+        scale_offsets: `[groups]` per-group scale tile offsets, as passed to
+            the grouped GEMM.
+        ctx: Device context used to enqueue the kernel.
+        num_rows: Number of activation rows.
+        amax_floor: Lower bound on a group's max-abs, as in
+            `quantize_dynamic_scaled_fp8`.
+    """
+    comptime assert out_dtype == .float8_e4m3fn, "codes must be float8_e4m3fn"
+    comptime assert (
+        scales_dtype == MXFP8_SF_DTYPE
+    ), "MX scale tiles need float8_e8m0fnu scales"
+    comptime assert (
+        num_cols % _GROUPED_MX_GROUP_SIZE == 0
+    ), "K must be a multiple of 128"
+    comptime assert scaled_output.rank == 2, "expected rank-2 output"
+    comptime assert scales_mx.rank == 5, "expected rank-5 MX scales"
+
+    # Eight lanes per group, 16 elements a lane. The group max is exact
+    # under any reduction order, so this matches
+    # `quantize_dynamic_scaled_fp8`'s packed-warp launch bit for bit.
+    comptime group_size = _GROUPED_MX_GROUP_SIZE
+    comptime simd_width = 16
+    comptime num_threads = WARP_SIZE
+
+    # TODO: MOCO-4295
+    @inline(.always)
+    def wrap[
+        width: Int, alignment: Int
+    ](row: Int, col: Int) {var input_fn} -> SIMD[in_dtype, width]:
+        return input_fn.__call__[width=width, alignment=alignment](row, col)
+
+    with Trace[TraceLevel.OP, target=StaticString("gpu")](
+        "quantize_dynamic_scaled_fp8_grouped_mx",
+        task_id=Int(ctx.device().id),
+    ):
+        if num_rows == 0:
+            return
+
+        # A warp quantizes four groups a pass. Decode rows spread one pass
+        # a warp over the grid; prefill rows take a whole row a warp, so the
+        # launch is not hundreds of thousands of one-warp blocks.
+        comptime per_pass = num_threads * simd_width // group_size
+        var passes = ceildiv(num_cols // group_size, per_pass)
+        var passes_per_warp = 1 if num_rows <= 64 else passes
+        var kernel = _QuantizeFp8GroupedMxKernel[
+            num_threads=num_threads,
+            group_size=group_size,
+            simd_width=simd_width,
+        ](
+            wrap,
+            scaled_output.address_space_cast[.generic](),
+            scales_mx,
+            group_starts,
+            scale_offsets,
+            Int(scale_offsets.dim[0]()),
+            num_cols // group_size,
+            amax_floor,
+            passes_per_warp,
+        )
+
+        ctx.enqueue_closure(
+            kernel,
+            grid_dim=(num_rows, ceildiv(passes, passes_per_warp), 1),
+            block_dim=num_threads,
+            attributes=pdl_launch_attributes(pdl_level),
+        )
+
+
+@fieldwise_init
+struct _QuantizeFp8GroupedMxKernel[
+    out_type: DType,
+    output_layout: TensorLayout,
+    output_origin: MutOrigin,
+    output_engine: TensorEngine,
+    output_idx_type: DType,
+    scales_type: DType,
+    scales_layout: TensorLayout,
+    scales_origin: MutOrigin,
+    scales_engine: TensorEngine,
+    scales_idx_type: DType,
+    starts_layout: TensorLayout,
+    starts_origin: ImmOrigin,
+    starts_engine: TensorEngine,
+    starts_idx_type: DType,
+    offsets_layout: TensorLayout,
+    offsets_origin: ImmOrigin,
+    offsets_engine: TensorEngine,
+    offsets_idx_type: DType,
+    //,
+    in_type: DType,
+    InputFnType: _row_col_input_fn_trait[in_type],
+    num_threads: Int,
+    group_size: Int,
+    simd_width: Int,
+](ImplicitlyCopyable, RegisterPassable, def() -> None):
+    var input_fn: Self.InputFnType
+    var output: TileTensor[
+        mut=True,
+        Self.out_type,
+        Self.output_layout,
+        Self.output_origin,
+        Engine=Self.output_engine,
+        linear_idx_type=Self.output_idx_type,
+    ]
+    var scales_mx: TileTensor[
+        mut=True,
+        Self.scales_type,
+        Self.scales_layout,
+        Self.scales_origin,
+        Engine=Self.scales_engine,
+        linear_idx_type=Self.scales_idx_type,
+    ]
+    var group_starts: TileTensor[
+        mut=False,
+        DType.uint32,
+        Self.starts_layout,
+        Self.starts_origin,
+        Engine=Self.starts_engine,
+        linear_idx_type=Self.starts_idx_type,
+    ]
+    var scale_offsets: TileTensor[
+        mut=False,
+        DType.uint32,
+        Self.offsets_layout,
+        Self.offsets_origin,
+        Engine=Self.offsets_engine,
+        linear_idx_type=Self.offsets_idx_type,
+    ]
+    var num_groups: Int
+    var sf_cols: Int
+    var amax_floor: Float32
+    var passes_per_warp: Int
+
+    @inline(.always)
+    def _sf_word(self, sf_row: Int, sf_col: Int) -> Int:
+        # Index, in 4-byte words, of SF-atom column `sf_col` of scale row
+        # `sf_row` in the layout `set_scale_factor` writes.
+        comptime atom_words = SF_ATOM_M[0] * SF_ATOM_M[1]
+        return (
+            (sf_row // SF_MN_GROUP_SIZE * self.sf_cols + sf_col) * atom_words
+            + (sf_row % SF_ATOM_M[0]) * SF_ATOM_M[1]
+            + (sf_row % SF_MN_GROUP_SIZE) // SF_ATOM_M[0]
+        )
+
+    @__llvm_metadata(
+        MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](
+            Int32(Self.num_threads)
+        )
+    )
+    def __call__(self):
+        var passes_per_warp = self.passes_per_warp
+        var input_fn = self.input_fn
+        var output = TileTensor(self.output.ptr, self.output.layout)
+        var amax_floor = self.amax_floor
+        comptime fp8_max = Scalar[Self.out_type].max_finite
+        comptime accum_type = get_accum_type[Self.in_type]()
+        comptime assert accum_type == .float32, (
+            "float8_e8m0fnu quantization is only supported for float32 accum"
+            " type"
+        )
+        comptime lanes = Self.group_size // Self.simd_width
+        comptime per_pass = Self.num_threads // lanes
+        comptime assert lanes * per_pass == Self.num_threads
+
+        var lane = Int(thread_idx.x)
+        var row = Int(block_idx.x)
+        var seg = lane // lanes
+        var sub = lane - seg * lanes
+        var first = Int(block_idx.y) * passes_per_warp
+        # Each scale fills one SF-atom column: 4 contiguous e8m0 bytes.
+        var words = self.scales_mx.ptr.unsafe_bitcast[UInt32]()
+
+        with PDL():
+            # Under PDL this grid may start before its predecessor has
+            # finished: nothing a predecessor wrote (`group_starts`,
+            # `scale_offsets`, the input) may be read before the wait above.
+            var sf_row, pad_end = self._scale_row(row)
+            for p in range(first, first + passes_per_warp):
+                var group_idx = p * per_pass + seg
+                var live = group_idx < self.sf_cols
+                var idx = sub * Self.simd_width + group_idx * Self.group_size
+                # The scale and codes below must stay `_QuantizeFp8Kernel`'s
+                # e8m0 `_group_scale`, operation for operation.
+                var input_vec = SIMD[accum_type, Self.simd_width](0)
+                if live:
+                    input_vec = input_fn.__call__[
+                        width=Self.simd_width,
+                        alignment=Self.simd_width,
+                    ](row, idx).cast[accum_type]()
+                var thread_max = max(
+                    Scalar[accum_type](0), abs(input_vec).reduce_max()
+                )
+                var group_max = warp.lane_group_max[num_lanes=lanes](thread_max)
+
+                var scale_factor = max(
+                    max(group_max, amax_floor.cast[accum_type]())
+                    / fp8_max.cast[accum_type](),
+                    Scalar[accum_type](1e-10),
+                ).cast[MXFP8_SF_DTYPE]()
+                var scale_factor_recip = (
+                    0.0 if group_max
+                    == 0.0 else 1.0 / scale_factor.cast[accum_type]()
+                )
+                if not live:
+                    continue
+                if sub == 0 and sf_row >= 0:
+                    var byte = bitcast[DType.uint8](scale_factor).cast[
+                        DType.uint32
+                    ]()
+                    words.unsafe_store(
+                        self._sf_word(sf_row, group_idx), byte * 0x01010101
+                    )
+                output.store(
+                    (row, idx),
+                    fp8_quantize[Self.out_type](input_vec, scale_factor_recip),
+                )
+
+            # The group's last row also clears the rest of its last tile;
+            # those rows are only ever multiplied into rows the GEMM does not
+            # store.
+            for p in range(first, first + passes_per_warp):
+                for sf_col in range(
+                    p * per_pass, min((p + 1) * per_pass, self.sf_cols)
+                ):
+                    for pad_row in range(
+                        sf_row + 1 + lane, pad_end, Self.num_threads
+                    ):
+                        words.unsafe_store(
+                            self._sf_word(pad_row, sf_col), UInt32(0)
+                        )
+
+    @inline(.always)
+    def _scale_row(self, row: Int) -> Tuple[Int, Int]:
+        """``(scale-tile row of activation row ``row``, end of the padding
+        it clears)``: ``(-1, 0)`` past the last group, and an empty padding
+        range unless ``row`` is its group's last."""
+        var n = self.num_groups
+        if row >= Int(self.group_starts[n]):
+            return (-1, 0)
+        # The group holding `row`: the last g with group_starts[g] <= row.
+        # An empty group shares its start with the next group and loses.
+        var lo = 0
+        var hi = n - 1
+        while lo < hi:
+            var mid = (lo + hi + 1) // 2
+            if Int(self.group_starts[mid]) <= row:
+                lo = mid
+            else:
+                hi = mid - 1
+        var start = Int(self.group_starts[lo])
+        var end = Int(self.group_starts[lo + 1])
+        var tile_base = (
+            start // SF_MN_GROUP_SIZE + Int(self.scale_offsets[lo])
+        ) * SF_MN_GROUP_SIZE
+        var sf_row = tile_base + (row - start)
+        if row != end - 1:
+            return (sf_row, 0)
+        return (sf_row, tile_base + align_up(end - start, SF_MN_GROUP_SIZE))
+
+
 @fieldwise_init
 struct _ComputeScalesFp8Kernel[
     out_type: DType,
@@ -867,7 +1180,7 @@ struct _ComputeScalesFp8Kernel[
         """
         var input_fn = self.input_fn
         var scales = self.scales
-        comptime fp8_max = Scalar[Self.out_type].MAX_FINITE
+        comptime fp8_max = Scalar[Self.out_type].max_finite
         comptime accum_type = get_accum_type[Self.in_type]()
 
         comptime assert Self.scales_type in (
@@ -1134,12 +1447,12 @@ def batched_quantize_dynamic_scaled_fp8[
         pdl_level=pdl_level,
     ](
         wrap,
-        scaled_output.address_space_cast[.GENERIC](),
-        scales.address_space_cast[.GENERIC](),
+        scaled_output.address_space_cast[.generic](),
+        scales.address_space_cast[.generic](),
         scale_ub.cast[scales_dtype](),
     )
 
-    ctx.enqueue_function(
+    ctx.enqueue_closure(
         kernel,
         grid_dim=(num_rows, num_cols // group_size, batch_size),
         block_dim=num_threads,
@@ -1272,11 +1585,11 @@ def matmul_dynamic_scaled_fp8[
     transpose_b: Bool = False,
     pdl_level: PDLLevel = PDLLevel.ON,
 ](
-    c: TileTensor[mut=True, c_type, address_space=.GENERIC, ...],
-    a: TileTensor[mut=False, a_type, address_space=.GENERIC, ...],
-    b: TileTensor[mut=False, b_type, address_space=.GENERIC, ...],
-    a_scales: TileTensor[mut=False, a_scales_type, address_space=.GENERIC, ...],
-    b_scales: TileTensor[mut=False, b_scales_type, address_space=.GENERIC, ...],
+    c: TileTensor[mut=True, c_type, address_space=.generic, ...],
+    a: TileTensor[mut=False, a_type, address_space=.generic, ...],
+    b: TileTensor[mut=False, b_type, address_space=.generic, ...],
+    a_scales: TileTensor[mut=False, a_scales_type, address_space=.generic, ...],
+    b_scales: TileTensor[mut=False, b_scales_type, address_space=.generic, ...],
     ctx: DeviceContext,
 ) raises:
     """TileTensor primary implementation of dynamic scaled FP8 matmul."""
@@ -1343,11 +1656,11 @@ def _matmul_dynamic_scaled_fp8_impl[
     transpose_b: Bool = False,
     pdl_level: PDLLevel = PDLLevel(),
 ](
-    c: TileTensor[mut=True, c_type, address_space=.GENERIC, ...],
-    a: TileTensor[mut=False, a_type, address_space=.GENERIC, ...],
-    b: TileTensor[mut=False, b_type, address_space=.GENERIC, ...],
-    a_scales: TileTensor[mut=False, a_scales_type, address_space=.GENERIC, ...],
-    b_scales: TileTensor[mut=False, b_scales_type, address_space=.GENERIC, ...],
+    c: TileTensor[mut=True, c_type, address_space=.generic, ...],
+    a: TileTensor[mut=False, a_type, address_space=.generic, ...],
+    b: TileTensor[mut=False, b_type, address_space=.generic, ...],
+    a_scales: TileTensor[mut=False, a_scales_type, address_space=.generic, ...],
+    b_scales: TileTensor[mut=False, b_scales_type, address_space=.generic, ...],
     ctx: DeviceContext,
 ) raises:
     """TileTensor implementation of dynamic scaled FP8 matmul."""
@@ -1399,7 +1712,7 @@ def _matmul_dynamic_scaled_fp8_impl[
     comptime _trace_string = get_static_string[
         trace_arg(
             "A_scales",
-            (
+            Coord(
                 a_scales.static_shape[0] if a_scales.static_shape[0]
                 > -1 else 0,
                 a_scales.static_shape[1] if a_scales.static_shape[1]
@@ -1410,7 +1723,7 @@ def _matmul_dynamic_scaled_fp8_impl[
         ";",
         trace_arg(
             "B_scales",
-            (
+            Coord(
                 b_scales.static_shape[0] if b_scales.static_shape[0]
                 > -1 else 0,
                 b_scales.static_shape[1] if b_scales.static_shape[1]
@@ -1665,11 +1978,11 @@ def naive_blockwise_scaled_fp8_matmul[
     scales_granularity_mnk: Optional[Coord[Int, Int, Int]] = None,
     has_epilogue_fn: Bool = False,
 ](
-    c: TileTensor[mut=True, c_type, address_space=.GENERIC, ...],
-    a: TileTensor[mut=False, a_type, address_space=.GENERIC, ...],
-    b: TileTensor[mut=False, b_type, address_space=.GENERIC, ...],
-    a_scales: TileTensor[mut=False, a_scales_type, address_space=.GENERIC, ...],
-    b_scales: TileTensor[mut=False, b_scales_type, address_space=.GENERIC, ...],
+    c: TileTensor[mut=True, c_type, address_space=.generic, ...],
+    a: TileTensor[mut=False, a_type, address_space=.generic, ...],
+    b: TileTensor[mut=False, b_type, address_space=.generic, ...],
+    a_scales: TileTensor[mut=False, a_scales_type, address_space=.generic, ...],
+    b_scales: TileTensor[mut=False, b_scales_type, address_space=.generic, ...],
     ctx: DeviceContext,
     epilogue_fn: EpilogueFnType = no_epilogue_fn,
 ) raises:
@@ -1768,9 +2081,11 @@ def naive_blockwise_scaled_fp8_matmul[
         b,
         a_scales,
         b_scales,
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(ceildiv(M, BLOCK_DIM), ceildiv(N, BLOCK_DIM), 1),
+            block_dim=(BLOCK_DIM, BLOCK_DIM, 1),
+        ),
         host_args=(epilogue_fn,),
-        grid_dim=(ceildiv(M, BLOCK_DIM), ceildiv(N, BLOCK_DIM), 1),
-        block_dim=(BLOCK_DIM, BLOCK_DIM, 1),
     )
 
 
@@ -1797,10 +2112,10 @@ def naive_blockwise_scaled_fp8_matmul_kernel[
     has_epilogue_fn: Bool,
 ](
     c: TileTensor[mut=True, c_type, c_layout, MutAnyOrigin],
-    a: TileTensor[a_type, a_layout, ImmutAnyOrigin],
-    b: TileTensor[b_type, b_layout, ImmutAnyOrigin],
-    a_scales: TileTensor[a_scales_type, a_scale_layout, ImmutAnyOrigin],
-    b_scales: TileTensor[b_scales_type, b_scale_layout, ImmutAnyOrigin],
+    a: TileTensor[a_type, a_layout, ImmAnyOrigin],
+    b: TileTensor[b_type, b_layout, ImmAnyOrigin],
+    a_scales: TileTensor[a_scales_type, a_scale_layout, ImmAnyOrigin],
+    b_scales: TileTensor[b_scales_type, b_scale_layout, ImmAnyOrigin],
     epilogue_fn: EpilogueFnType,
 ):
     """Computes one output element per thread for the naive blockwise scaled FP8 matmul GPU kernel.
@@ -1866,7 +2181,7 @@ def naive_blockwise_scaled_fp8_matmul_kernel[
     var MAT_B_ROWS_SCALE_SIZE: Int
     var MAT_B_COLS_SCALE_SIZE: Int
 
-    comptime if case .Some(scales_granularity) = scales_granularity_mnk:
+    comptime if case .some(scales_granularity) = scales_granularity_mnk:
         MAT_A_ROWS_SCALE_SIZE = scales_granularity[2]
         MAT_A_COLS_SCALE_SIZE = scales_granularity[0]
         MAT_B_ROWS_SCALE_SIZE = scales_granularity[
@@ -2046,12 +2361,14 @@ def naive_blockwise_scaled_fp8_grouped_matmul[
         expert_ids,
         a_scales,
         b_scales,
-        grid_dim=(
-            ceildiv(Int(c.dim(1)), BLOCK_DIM_N),
-            ceildiv(max_num_tokens_per_expert, BLOCK_DIM_M),
-            num_active_experts,
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(
+                ceildiv(Int(c.dim(1)), BLOCK_DIM_N),
+                ceildiv(max_num_tokens_per_expert, BLOCK_DIM_M),
+                num_active_experts,
+            ),
+            block_dim=(BLOCK_DIM_N, BLOCK_DIM_M, 1),
         ),
-        block_dim=(BLOCK_DIM_N, BLOCK_DIM_M, 1),
     )
 
 
@@ -2078,12 +2395,12 @@ def naive_blockwise_scaled_fp8_grouped_matmul_kernel[
     scales_granularity_mnk: Optional[Coord[Int, Int, Int]] = None,
 ](
     c: TileTensor[c_type, c_layout, MutAnyOrigin],
-    a: TileTensor[a_type, a_layout, ImmutAnyOrigin],
-    b: TileTensor[b_type, b_layout, ImmutAnyOrigin],
-    a_offsets: TileTensor[a_offsets_type, a_offsets_layout, ImmutAnyOrigin],
-    expert_ids: TileTensor[expert_ids_type, expert_ids_layout, ImmutAnyOrigin],
-    a_scales: TileTensor[a_scales_type, a_scale_layout, ImmutAnyOrigin],
-    b_scales: TileTensor[b_scales_type, b_scale_layout, ImmutAnyOrigin],
+    a: TileTensor[a_type, a_layout, ImmAnyOrigin],
+    b: TileTensor[b_type, b_layout, ImmAnyOrigin],
+    a_offsets: TileTensor[a_offsets_type, a_offsets_layout, ImmAnyOrigin],
+    expert_ids: TileTensor[expert_ids_type, expert_ids_layout, ImmAnyOrigin],
+    a_scales: TileTensor[a_scales_type, a_scale_layout, ImmAnyOrigin],
+    b_scales: TileTensor[b_scales_type, b_scale_layout, ImmAnyOrigin],
 ):
     """Computes one output element per thread for the naive blockwise scaled FP8 grouped matmul GPU kernel.
 
@@ -2134,7 +2451,7 @@ def naive_blockwise_scaled_fp8_grouped_matmul_kernel[
     var MAT_B_ROWS_SCALE_SIZE: Int
     var MAT_B_COLS_SCALE_SIZE: Int
 
-    comptime if case .Some(scales_granularity) = scales_granularity_mnk:
+    comptime if case .some(scales_granularity) = scales_granularity_mnk:
         MAT_A_ROWS_SCALE_SIZE = scales_granularity[2]
         MAT_A_COLS_SCALE_SIZE = scales_granularity[0]
         MAT_B_ROWS_SCALE_SIZE = scales_granularity[1]
@@ -2342,11 +2659,11 @@ def blockwise_scaled_fp8_with_epilogue[
     has_epilogue_fn: Bool = False,
     pdl_level: PDLLevel = PDLLevel.ON,
 ](
-    c: TileTensor[mut=True, c_type, address_space=.GENERIC, ...],
-    a: TileTensor[mut=False, a_type, address_space=.GENERIC, ...],
-    b: TileTensor[mut=False, b_type, address_space=.GENERIC, ...],
-    a_scales: TileTensor[mut=False, a_scales_type, address_space=.GENERIC, ...],
-    b_scales: TileTensor[mut=False, b_scales_type, address_space=.GENERIC, ...],
+    c: TileTensor[mut=True, c_type, address_space=.generic, ...],
+    a: TileTensor[mut=False, a_type, address_space=.generic, ...],
+    b: TileTensor[mut=False, b_type, address_space=.generic, ...],
+    a_scales: TileTensor[mut=False, a_scales_type, address_space=.generic, ...],
+    b_scales: TileTensor[mut=False, b_scales_type, address_space=.generic, ...],
     ctx: DeviceContext,
     epilogue_fn: EpilogueFnType = no_epilogue_fn,
 ) raises:
@@ -2434,12 +2751,16 @@ def blockwise_scaled_fp8_with_epilogue[
             gemm_kind=GEMMKind.BLOCK_SCALED_1D2D_FP8,
         )
         # M <= 64 (runtime branch below).
+        comptime tiny_mma_n = _one_wave_mma_n(static_N, 2 * N_G)
         comptime tiny_m_config = MatmulConfig[
             a_type, b_type, c_type, transpose_b
         ](
             cluster_shape=(1, 1, 1),
-            mma_shape=(64, _one_wave_mma_n(static_N, 2 * N_G), MMA_K),
+            mma_shape=(64, tiny_mma_n, MMA_K),
             cta_group=1,
+            # One wave of tiles needs no cluster launch control.
+            num_clc_pipeline_stages=0 if ceildiv(static_N, tiny_mma_n)
+            <= B200.sm_count else 2,
             gemm_kind=GEMMKind.BLOCK_SCALED_1D2D_FP8,
         ) if static_N > 0 else small_m_config
         # 128 < M <= 512: the previous N-width rule.
@@ -2464,6 +2785,33 @@ def blockwise_scaled_fp8_with_epilogue[
         comptime small_m_max = 128
         comptime mid_m_max = 512
 
+        # M <= 16: swap AB so the weight fills UMMA M=64 and the activation
+        # rows sit on UMMA N=16 (the 64-row activation tile was mostly TMA
+        # zero fill and 4x the MMA work). The MMA and epilogue warps each pay
+        # a fixed mbarrier/commit handshake per pipeline stage, so a stage
+        # carries 4 (or 2) K tiles when that divides K/128. K order per
+        # output is unchanged. Only for 128-wide scales (one scale block per
+        # weight tile) and a static N (one-wave grid known at compile time).
+        comptime static_K = type_of(b).static_shape[1]
+        comptime swap_k_group = 4 if static_K > 0 and static_K % (
+            4 * 128
+        ) == 0 else (2 if static_K > 0 and static_K % (2 * 128) == 0 else 1)
+        comptime swap_m_max = 16
+        comptime use_swap_ab = N_G == 128 and static_N > 0
+        # 128 weight rows per CTA when 64-row tiles would take a second wave.
+        comptime swap_bm = 128 if static_N > 64 * B200.sm_count else 64
+        comptime swap_config = MatmulConfig[
+            a_type, b_type, c_type, transpose_b
+        ](
+            cluster_shape=(1, 1, 1),
+            mma_shape=(swap_bm, swap_m_max, MMA_K),
+            cta_group=1,
+            k_group_size=swap_k_group,
+            num_clc_pipeline_stages=0 if ceildiv(static_N, swap_bm)
+            <= B200.sm_count else 2,
+            gemm_kind=GEMMKind.BLOCK_SCALED_1D2D_FP8,
+        ) if use_swap_ab else tiny_m_config
+
         comptime if has_epilogue_fn:
             comptime simd_size = 32 // size_of[c_type]()
             var m = Int(c.dim[0]())
@@ -2475,7 +2823,19 @@ def blockwise_scaled_fp8_with_epilogue[
                 var c_val = c.load[simd_width](idx)
                 epilogue_fn[c_type, simd_width, alignment=alignment](idx, c_val)
 
-            if m <= tiny_m_max:
+            if use_swap_ab and m <= swap_m_max:
+                blockwise_fp8_matmul[
+                    transpose_b=transpose_b,
+                    a_scales_type=a_scales_type,
+                    b_scales_type=b_scales_type,
+                    config=swap_config,
+                    n_scale_granularity=scales_granularity_mnk[1],
+                    pdl_level=pdl_level,
+                    # Folds to the tiny-M kernel when the swap gate is off, so
+                    # no swap-AB instantiation exists for 64-wide scales.
+                    swap_ab=use_swap_ab,
+                ](c, a, b, a_scales, b_scales, ctx)
+            elif m <= tiny_m_max:
                 blockwise_fp8_matmul[
                     transpose_b=transpose_b,
                     a_scales_type=a_scales_type,
@@ -2517,7 +2877,19 @@ def blockwise_scaled_fp8_with_epilogue[
             ](value_epilogue_wrapper, Coord(m, n), ctx)
         else:
             var m_runtime = Int(c.dim[0]())
-            if m_runtime <= tiny_m_max:
+            if use_swap_ab and m_runtime <= swap_m_max:
+                blockwise_fp8_matmul[
+                    transpose_b=transpose_b,
+                    a_scales_type=a_scales_type,
+                    b_scales_type=b_scales_type,
+                    config=swap_config,
+                    n_scale_granularity=scales_granularity_mnk[1],
+                    pdl_level=pdl_level,
+                    # Folds to the tiny-M kernel when the swap gate is off, so
+                    # no swap-AB instantiation exists for 64-wide scales.
+                    swap_ab=use_swap_ab,
+                ](c, a, b, a_scales, b_scales, ctx)
+            elif m_runtime <= tiny_m_max:
                 blockwise_fp8_matmul[
                     transpose_b=transpose_b,
                     a_scales_type=a_scales_type,
@@ -2555,6 +2927,19 @@ def blockwise_scaled_fp8_with_epilogue[
                 ](c, a, b, a_scales, b_scales, ctx)
 
     else:
+        # NVIDIA parts without tcgen05 (sm_12x: GB10 today) get the tiled,
+        # bandwidth-first blockwise-FP8 dense matmul. Structurally portable to
+        # sm_80/sm_90; the gate keeps those on the naive kernel until measured.
+        comptime nvidia_blockwise_tiled_ok = _nvidia_blockwise_tiled_ok[
+            c_type=c_type,
+            a_type=a_type,
+            b_type=b_type,
+            a_scales_type=a_scales_type,
+            b_scales_type=b_scales_type,
+            transpose_b=transpose_b,
+            scales_granularity_mnk=scales_granularity_mnk,
+            device_info=ctx.default_device_info,
+        ]()
         # AMD gfx950: tiled MFMA blockwise-FP8 dense matmul for the GLM E4M3 +
         # fp32-per-[128,128]-block case; everything else falls back to naive.
         comptime amd_blockwise_tiled_ok = not has_epilogue_fn and _amd_blockwise_tiled_ok[
@@ -2570,6 +2955,14 @@ def blockwise_scaled_fp8_with_epilogue[
             c_static_n=type_of(c).static_shape[1],
         ]()
 
+        comptime if nvidia_blockwise_tiled_ok:
+            blockwise_scaled_fp8_matmul_nvidia[
+                transpose_b=transpose_b,
+                scales_granularity_mnk=scales_granularity_mnk,
+                has_epilogue_fn=has_epilogue_fn,
+                EpilogueFnType=EpilogueFnType,
+            ](c, a, b, a_scales, b_scales, ctx, epilogue_fn)
+            return
         comptime if amd_blockwise_tiled_ok:
             blockwise_scaled_fp8_matmul_amd[
                 transpose_b=transpose_b,

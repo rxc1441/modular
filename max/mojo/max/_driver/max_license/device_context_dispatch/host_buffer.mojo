@@ -13,21 +13,60 @@
 """Dispatching `HostBuffer`."""
 
 from std.format import Writer
-from std.memory import Pointer
+from std.memory import ArcPointer, Pointer
+from std.sys import is_gpu, size_of
 
-from max._driver.max_license.device_context_hal.device_context_hal import (
-    HALHostBuffer,
-)
+from max._driver.max_license.hal import Buffer
 from max.gpu.host._legacy.device_context import LegacyHostBuffer
 from .device_context import use_legacy_backend
-from max.gpu.host.info import default_accelerator
 from .host_types import Device
 from max._driver.max_license.device_context_dispatch.device_context import (
     DeviceContext,
 )
 from max._driver.max_license.device_context_dispatch.device_buffer import (
     DeviceBuffer,
+    _sub_buffer_byte_range,
 )
+
+
+@fieldwise_init
+struct _HostBufferInner(Movable):
+    """Refcountable wrapper around a pinned-host HAL `Buffer`.
+
+    Owns the pinned `Buffer`, which holds its `Context`, so destruction can
+    call `Context.free_host_pinned`. Caches the host pointer up front so
+    `unsafe_ptr` / `__getitem__` / `__setitem__` are non-raising.
+    """
+
+    var _buffer: Buffer.Unknown
+    var _host_ptr: Pointer[UInt8, MutUntrackedOrigin]
+    # For sub-buffer views: keeps the parent allocation alive for the view's
+    # lifetime. A view's `_buffer` is a non-owning wrapper over the parent's
+    # pinned memory, so it is released with `free_sync`, not freed.
+    var _parent: Optional[ArcPointer[_HostBufferInner]]
+
+    def __deinit__(deinit self):
+        var context = self._buffer._context
+        if self._parent:
+            try:
+                context[].free_sync(self._buffer^)
+            except e:
+                print("warning: free_sync failed:", e)
+            # Release the parent only after the view's wrapper is freed.
+            _ = self._parent^
+            return
+        try:
+            context[].free_host_pinned(self._buffer^)
+        except e:
+            print("warning: free_host_pinned failed:", e)
+
+
+@fieldwise_init
+struct _HALHostBuffer[dtype: DType](ImplicitlyCopyable, Movable):
+    """The state of a `HostBuffer` on the HAL backend."""
+
+    var _ctx: DeviceContext.Unknown
+    var _inner: ArcPointer[_HostBufferInner]
 
 
 struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
@@ -47,7 +86,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
     # ===-------------------------------------------------------------------===#
 
     comptime _Legacy = LegacyHostBuffer[Self.dtype]
-    comptime _HAL = HALHostBuffer[Self.dtype]
+    comptime _HAL = _HALHostBuffer[Self.dtype]
     comptime _Impl = Self._Legacy if use_legacy_backend() else Self._HAL
 
     # ===-------------------------------------------------------------------===#
@@ -65,24 +104,31 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         """This init takes in a constructed `DeviceContext` and schedules an
         owned buffer allocation using the stream in the device context.
         """
-        comptime if use_legacy_backend():
-            self._impl = rebind_var[Self._Impl](
-                Self._Legacy(
-                    rebind[DeviceContext[default_accelerator()]._Legacy](
-                        ctx._impl
-                    ),
-                    size=size,
-                )
+        comptime guard not use_legacy_backend() else:
+            self._impl = Self._Legacy(
+                ctx._impl,
+                size=size,
             )
+            return
+
+        var byte_size = UInt64(size * size_of[Self.dtype]())
+        var buffer = ctx._impl._context[].alloc_host_pinned(byte_size)
+        var addr = UInt64(0)
+        var host_ptr: Pointer[UInt8, MutUntrackedOrigin]
+        if byte_size > 0:
+            host_ptr = ctx._impl._context[].memory_get_host_address[
+                MutUntrackedOrigin
+            ](buffer)
         else:
-            self._impl = rebind_var[Self._Impl](
-                Self._HAL(
-                    rebind[DeviceContext[default_accelerator()]._HAL](
-                        ctx._impl
-                    ),
-                    size=size,
-                )
+            host_ptr = Pointer[UInt8, MutUntrackedOrigin](
+                unsafe_from_address=Int(addr)
             )
+        self._impl = Self._HAL(
+            ctx.into_unknown_target(),
+            ArcPointer(
+                _HostBufferInner(buffer^.into_unknown_target(), host_ptr, None)
+            ),
+        )
 
     @doc_hidden
     def __init__(
@@ -105,13 +151,11 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
             "wrapping an external host pointer is only available on the"
             " legacy DeviceContext"
         )
-        self._impl = rebind_var[Self._Impl](
-            Self._Legacy(
-                rebind[DeviceContext[default_accelerator()]._Legacy](ctx._impl),
-                host_ptr,
-                size,
-                owning=owning,
-            )
+        self._impl = Self._Legacy(
+            ctx._impl,
+            host_ptr,
+            size,
+            owning=owning,
         )
 
     def __init__(out self, *, var _impl: Self._Impl):
@@ -143,7 +187,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         comptime assert (
             use_legacy_backend()
         ), "unwrap_legacy is only available in a legacy DeviceContext build"
-        return rebind[Self._Legacy](self._impl)
+        return self._impl
 
     def unwrap_hal(self) -> Self._HAL:
         """Returns the underlying HAL buffer.
@@ -156,7 +200,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         comptime assert (
             not use_legacy_backend()
         ), "unwrap_hal is only available in a HAL DeviceContext build"
-        return rebind[Self._HAL](self._impl)
+        return self._impl
 
     # ===-------------------------------------------------------------------===#
     # Operator dunders
@@ -166,40 +210,53 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
     def __getitem__(self, idx: Int) -> Scalar[Self.dtype]:
         """Retrieves the element at the specified index from the host buffer.
 
+        This operator allows direct access to individual elements in the host
+        buffer using array indexing syntax.
+
         Args:
             idx: The index of the element to retrieve.
 
         Returns:
             The scalar value at the specified index.
         """
-        comptime if use_legacy_backend():
-            return rebind[Self._Legacy](self._impl)[idx]
-        else:
-            return rebind[Self._HAL](self._impl)[idx]
+        comptime guard not use_legacy_backend() else:
+            return self._impl[idx]
+
+        return self.unsafe_ptr()[unsafe_offset=idx]
 
     @inline(.always)
     def __setitem__(self, idx: Int, val: Scalar[Self.dtype]):
         """Sets the element at the specified index in the host buffer.
 
+        This operator allows direct modification of individual elements in the
+        host buffer using array indexing syntax.
+
         Args:
             idx: The index of the element to set.
-            val: The value to store.
+            val: The value to store at the specified index.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl)[idx] = val
-        else:
-            rebind[Self._HAL](self._impl)[idx] = val
+        comptime guard not use_legacy_backend() else:
+            self._impl[idx] = val
+            return
+
+        self.unsafe_ptr()[unsafe_offset=idx] = val
 
     def __len__(self) -> Int:
         """Returns the number of elements in this buffer.
 
+        This method calculates the number of elements by dividing the total
+        byte size of the buffer by the size of each element.
+
         Returns:
             The number of elements in the buffer.
         """
-        comptime if use_legacy_backend():
-            return len(rebind[Self._Legacy](self._impl))
-        else:
-            return len(rebind[Self._HAL](self._impl))
+        comptime guard not use_legacy_backend() else:
+            return len(self._impl)
+
+        return (
+            Int(self._impl._inner[]._buffer._core.byte_size)
+            // size_of[Self.dtype]()
+        )
 
     # ===-------------------------------------------------------------------===#
     # Methods
@@ -208,19 +265,19 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
     def unsafe_ptr(self) -> Self._HostPtr:
         """Returns the raw host pointer without transferring ownership.
 
+        This method provides direct access to the underlying host pointer for
+        advanced use cases. The buffer retains ownership of the pointer.
+
         Returns:
             The raw host pointer owned by this buffer.
         """
-        comptime if use_legacy_backend():
-            return rebind[Self._HostPtr](
-                rebind[Self._Legacy](self._impl).unsafe_ptr()
-            )
-        else:
-            return rebind[Self._HostPtr](
-                rebind[Self._HAL](self._impl).unsafe_ptr()
-            )
+        comptime guard not use_legacy_backend() else:
+            return rebind[Self._HostPtr](self._impl.unsafe_ptr())
 
-    @__unsafe_nested_origins_read_only
+        return self._impl._inner[]._host_ptr.unsafe_bitcast[
+            Scalar[Self.dtype]
+        ]()
+
     def as_span[
         origin: Origin, //
     ](ref[origin] self) -> Span[
@@ -260,14 +317,10 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the query fails.
         """
-        comptime if use_legacy_backend():
-            return rebind_var[DeviceContext[]](
-                rebind[Self._Legacy](self._impl).context()
-            )
-        else:
-            return rebind_var[DeviceContext[]](
-                rebind[Self._HAL](self._impl).context()
-            )
+        comptime guard not use_legacy_backend() else:
+            return DeviceContext[](_impl=self._impl.context())
+
+        return rebind_var[DeviceContext[]](self._impl._ctx)
 
     def create_sub_buffer[
         view_type: DType
@@ -278,7 +331,8 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
             view_type: Element dtype of the sub-buffer.
 
         Args:
-            offset: Offset in bytes from the start of this buffer.
+            offset: Offset from the start of this buffer, in elements of
+                `view_type`.
             size: Size of the sub-buffer in elements of `view_type`.
 
         Returns:
@@ -287,22 +341,39 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the range is invalid.
         """
-        comptime if use_legacy_backend():
+        comptime guard not use_legacy_backend() else:
             return HostBuffer[view_type](
-                _impl=rebind_var[HostBuffer[view_type]._Impl](
-                    rebind[Self._Legacy](self._impl).create_sub_buffer[
-                        view_type
-                    ](offset, size)
-                )
+                _impl=self._impl.create_sub_buffer[view_type](offset, size)
             )
-        else:
-            return HostBuffer[view_type](
-                _impl=rebind_var[HostBuffer[view_type]._Impl](
-                    rebind[Self._HAL](self._impl).create_sub_buffer[view_type](
-                        offset, size
-                    )
-                )
+
+        comptime assert not is_gpu(), "HostBuffer is not supported on GPUs"
+        var byte_range = _sub_buffer_byte_range(
+            offset,
+            size,
+            size_of[view_type](),
+            self._impl._inner[]._buffer._core.byte_size,
+        )
+        var byte_size = byte_range[1]
+        var host_ptr = self._impl._inner[]._host_ptr.unsafe_offset(
+            byte_range[0]
+        )
+        var addr = UInt64(Int(host_ptr))
+        # The view's buffer is a non-owning wrapper over the parent's pinned
+        # memory. The plugin rejects wrapping a null address, so an empty
+        # parent's view uses a zero-byte allocation instead, as `DeviceBuffer`
+        # does; both are released with `free_sync`.
+        var context = self._impl._inner[]._buffer._context
+        var buffer = context[].alloc_sync(
+            0
+        ) if addr == 0 else context[].wrap_memory(addr, UInt64(byte_size))
+        return HostBuffer[view_type](
+            _impl=_HALHostBuffer[view_type](
+                self._impl._ctx,
+                ArcPointer(
+                    _HostBufferInner(buffer^, host_ptr, self._impl._inner)
+                ),
             )
+        )
 
     def enqueue_copy_to(self, dst: HostBuffer[Self.dtype]) raises:
         """Enqueues an asynchronous copy to another host buffer.
@@ -313,19 +384,21 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_to(
-                rebind[Self._Legacy](dst._impl)
-            )
-        else:
-            # The HAL host buffer copies through spans; it has no direct
-            # host-to-host overload.
-            rebind[Self._HAL](dst._impl).enqueue_copy_from(
-                rebind[Self._HAL](self._impl).as_span()
-            )
+        comptime guard not use_legacy_backend() else:
+            self._impl.enqueue_copy_to(dst._impl)
+            return
+
+        # The HAL host buffer copies through spans; it has no direct
+        # host-to-host overload.
+        self.context().enqueue_copy(dst, self.as_span())
 
     def enqueue_copy_to(self, dst: DeviceBuffer[Self.dtype]) raises:
-        """Enqueues an asynchronous copy to a device buffer.
+        """Enqueues an asynchronous copy from this buffer to a device buffer.
+
+        This method schedules a memory copy operation from this buffer to the
+        destination device buffer. The operation is asynchronous and will be
+        executed in the stream associated with the destination buffer's
+        context.
 
         Args:
             dst: Device buffer to copy to.
@@ -333,14 +406,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_to(
-                rebind[DeviceBuffer[Self.dtype]._Legacy](dst._impl)
-            )
-        else:
-            rebind[Self._HAL](self._impl).enqueue_copy_to(
-                rebind[DeviceBuffer[Self.dtype]._HAL](dst._impl)
-            )
+        dst.context().enqueue_copy(dst, self)
 
     def enqueue_copy_to(
         self, dst_ptr: Pointer[mut=True, Scalar[Self.dtype], _]
@@ -353,11 +419,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the operation fails.
         """
-        comptime assert use_legacy_backend(), (
-            "enqueue_copy_to a raw pointer is only available on the legacy"
-            " DeviceContext"
-        )
-        rebind[Self._Legacy](self._impl).enqueue_copy_to(dst_ptr)
+        self.context().enqueue_copy(dst_ptr, self)
 
     def enqueue_copy_from(self, src: HostBuffer[Self.dtype]) raises:
         """Enqueues an asynchronous copy from another host buffer.
@@ -368,19 +430,20 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_from(
-                rebind[Self._Legacy](src._impl)
-            )
-        else:
-            # The HAL host buffer copies through spans; it has no direct
-            # host-to-host overload.
-            rebind[Self._HAL](self._impl).enqueue_copy_from(
-                rebind[Self._HAL](src._impl).as_span()
-            )
+        comptime guard not use_legacy_backend() else:
+            self._impl.enqueue_copy_from(src._impl)
+            return
+
+        # The HAL host buffer copies through spans; it has no direct
+        # host-to-host overload.
+        self.context().enqueue_copy(self, src.as_span())
 
     def enqueue_copy_from(self, src: DeviceBuffer[Self.dtype]) raises:
-        """Enqueues an asynchronous copy from a device buffer.
+        """Enqueues an asynchronous copy from a device buffer to this buffer.
+
+        This method schedules a memory copy operation from the source device
+        buffer to this buffer. The operation is asynchronous and will be
+        executed in the stream associated with this buffer's context.
 
         Args:
             src: Device buffer to copy from.
@@ -388,14 +451,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_from(
-                rebind[DeviceBuffer[Self.dtype]._Legacy](src._impl)
-            )
-        else:
-            rebind[Self._HAL](self._impl).enqueue_copy_from(
-                rebind[DeviceBuffer[Self.dtype]._HAL](src._impl)
-            )
+        self.context().enqueue_copy(self, src)
 
     def enqueue_copy_from(
         self, src_ptr: Pointer[mut=False, Scalar[Self.dtype], _]
@@ -408,11 +464,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the operation fails.
         """
-        comptime assert use_legacy_backend(), (
-            "enqueue_copy_from a raw pointer is only available on the legacy"
-            " DeviceContext"
-        )
-        rebind[Self._Legacy](self._impl).enqueue_copy_from(src_ptr)
+        self.context().enqueue_copy(self, src_ptr)
 
     def enqueue_copy_from(
         self, src: Span[mut=False, Scalar[Self.dtype], _]
@@ -425,15 +477,12 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_from(src)
-        else:
-            rebind[Self._HAL](self._impl).enqueue_copy_from(src)
+        self.context().enqueue_copy(self, src)
 
     def enqueue_copy_to(
         self, dst: Span[mut=True, Scalar[Self.dtype], _]
     ) raises:
-        """Enqueues an asynchronous copy to a host span.
+        """Enqueues an asynchronous copy from this buffer to a host `Span`.
 
         Args:
             dst: Host span to copy to.
@@ -441,10 +490,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the operation fails.
         """
-        comptime if use_legacy_backend():
-            rebind[Self._Legacy](self._impl).enqueue_copy_to(dst)
-        else:
-            rebind[Self._HAL](self._impl).enqueue_copy_to(dst)
+        self.context().enqueue_copy(dst, self)
 
     def enqueue_fill(self, val: Scalar[Self.dtype]) raises:
         """Enqueues an operation to fill this buffer with a specified value.
@@ -455,10 +501,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         Raises:
             If the operation fails.
         """
-        comptime assert (
-            use_legacy_backend()
-        ), "enqueue_fill is only available on the legacy DeviceContext"
-        rebind[Self._Legacy](self._impl).enqueue_fill(val)
+        self.context().enqueue_memset(self, val)
 
     def take_ptr(deinit self) -> Self._HostPtr:
         """Takes ownership of the host pointer from this buffer.
@@ -469,9 +512,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         comptime assert (
             use_legacy_backend()
         ), "take_ptr is only available on the legacy DeviceContext"
-        return rebind[Self._HostPtr](
-            rebind[Self._Legacy](self._impl).take_ptr()
-        )
+        return rebind[Self._HostPtr](self._impl.take_ptr())
 
     def write_to(self, mut writer: Some[Writer]):
         """Writes a string representation of this buffer to the provided writer.
@@ -484,4 +525,4 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         comptime assert (
             use_legacy_backend()
         ), "write_to is only available on the legacy DeviceContext"
-        rebind[Self._Legacy](self._impl).write_to(writer)
+        self._impl.write_to(writer)

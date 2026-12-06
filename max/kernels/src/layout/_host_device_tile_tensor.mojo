@@ -88,23 +88,21 @@ struct HostDeviceTileTensor[dtype: DType, LayoutType: TensorLayout](Movable):
         Raises:
             If the tensor was created without a `DeviceContext`.
         """
-        match self._device:
-            case .Some(device):
-                return TileTensor[Self.dtype, Self.LayoutType, origin_of(self)](
-                    ptr=device.unsafe_ptr()
-                    .unsafe_mut_cast[origin_of(self).mut]()
-                    .unsafe_origin_cast[origin_of(self)](),
-                    layout=self._layout,
-                )
-            case .None:
-                raise Error("HostDeviceTileTensor has no device buffer")
+        guard case .some(device) = self._device else:
+            raise Error("HostDeviceTileTensor has no device buffer")
+        return TileTensor[Self.dtype, Self.LayoutType, origin_of(self)](
+            ptr=device.unsafe_ptr()
+            .unsafe_mut_cast[origin_of(self).mut]()
+            .unsafe_origin_cast[origin_of(self)](),
+            layout=self._layout,
+        )
 
     def to_device(self) raises:
         """Copies host memory to the device buffer and waits for the copy.
 
         Does nothing if there is no device buffer.
         """
-        if case .Some(ctx) = self._ctx:
+        if case .some(ctx) = self._ctx:
             ctx.enqueue_copy(
                 self._device.value(), self._host.unsafe_ptr().as_imm()
             )
@@ -115,7 +113,7 @@ struct HostDeviceTileTensor[dtype: DType, LayoutType: TensorLayout](Movable):
 
         Does nothing if there is no device buffer.
         """
-        if case .Some(ctx) = self._ctx:
+        if case .some(ctx) = self._ctx:
             ctx.enqueue_copy(self._host.unsafe_ptr(), self._device.value())
             ctx.synchronize()
 

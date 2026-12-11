@@ -28,10 +28,23 @@ from max.gpu.sync.sync import (
 )
 
 from .._shuffle import shuffle_words
-from .._trait import MaxPlugin, MaxPluginHooks
+from .._trait import MaxPlugin, MaxPluginHooks, _check_dims_in_range
 from max._driver.max_license.hal.extensions.cuda import CUDAHALExtensions
 from max._driver.max_license.hal.execution_config.gpu_execution_config import (
     GPUExecutionConfiguration,
+    _to_gpu_execution_config,
+)
+from max._driver.max_license.hal.kernel_args import (
+    HalKernelArgs,
+    UntypedKernelArgsSpan,
+)
+from max._driver.max_license.hal.plugins import FunctionHandle
+from max._driver.max_license.hal.queue import Queue
+from max._driver.max_license.hal.status import HALError
+from max.gpu.host import (
+    ExecutionConfig,
+    GridBlockExecutionConfig,
+    LaunchAttribute,
 )
 
 
@@ -94,6 +107,9 @@ struct CudaMaxPluginHooks[hooks_target: CompilationTarget](MaxPluginHooks):
         has_cluster_dim=_supports_cluster_launch[Self.hooks_target](),
         has_launch_attributes=True,
         has_constant_memory=True,
+        has_asm=True,
+        has_vendor_ir=True,
+        has_ptxas_info=True,
     ]
     comptime extensions = CUDAHALExtensions
 
@@ -110,6 +126,57 @@ struct CudaMaxPluginHooks[hooks_target: CompilationTarget](MaxPluginHooks):
     ] = _async_copy_wait_all
 
     @inline(.always)
+    @staticmethod
+    def _normalize_config[
+        ExecutionConfigType: ExecutionConfig,
+        o: ImmOrigin,
+        //,
+    ](
+        config: ExecutionConfigType,
+        attributes: Span[LaunchAttribute, o],
+    ) raises HALError -> Self.ExecutionConfigType:
+        """Converts a grid/block config to this target's config type."""
+        comptime assert conforms_to(
+            ExecutionConfigType, GridBlockExecutionConfig
+        ), "this target only launches grid/block configs"
+        return _to_gpu_execution_config[
+            has_cluster_dim=_supports_cluster_launch[Self.hooks_target](),
+            has_launch_attributes=True,
+            has_constant_memory=True,
+            has_asm=True,
+            has_vendor_ir=True,
+            has_ptxas_info=True,
+        ](config, attributes=Optional(attributes))
+
+    @staticmethod
+    def enqueue[
+        target: CompilationTarget,
+        Args: HalKernelArgs,
+        //,
+    ](
+        queue: Queue[target],
+        func: FunctionHandle,
+        args: Args,
+        execution_config: Self.ExecutionConfigType,
+    ) raises HALError:
+        """Launches `func` as a grid/block kernel.
+
+        A launch whose grid or block has a component outside
+        `[1, Int32.max]` raises.
+        """
+        _check_dims_in_range(execution_config.get_grid_dim(), "grid_dim")
+        _check_dims_in_range(execution_config.get_block_dim(), "block_dim")
+        var slots = args.slots()
+        queue.execute_grid_block(
+            func,
+            execution_config,
+            args=UntypedKernelArgsSpan(
+                slots.addrs.unsafe_ptr(),
+                slots.sizes.unsafe_ptr(),
+                UInt32(args.num_slots()),
+            ),
+        )
+
     @staticmethod
     def shuffle_idx_fn[
         dtype: DType, simd_width: SIMDLength, //

@@ -21,7 +21,7 @@ from std.builtin.device_passable import DevicePassable
 from std.collections.optional import OptionalReg
 from std.ffi import external_call
 from std.format import Writer
-from std.memory import ArcPointer
+from std.memory import ArcPointer, OpaquePointer
 from std.os import abort
 from std.reflection import SourceLocation, call_location
 from std.sys.info import CompilationTarget
@@ -37,6 +37,10 @@ from max._driver.max_license.hal.extensions.traits import (
     SupportsPeerAccessV1,
 )
 from max._driver.max_license.hal.event import EVENT_FLAG_CPU_VISIBLE
+from max._driver.max_license.hal.context import (
+    _comptime_assert_known_static_target,
+)
+from max._driver.max_license.hal.execution_config import _config_dumps
 from .device_context import use_legacy_backend
 from max.gpu.host._legacy.device_context import (
     LegacyCompletionFlag,
@@ -137,6 +141,9 @@ struct DeviceStream[target: CompilationTarget = default_accelerator()](
     comptime _HAL = _HALDeviceStream[Self.target]
     comptime _Impl = Self._Legacy if use_legacy_backend() else Self._HAL
 
+    comptime Unknown = DeviceStream[CompilationTarget._unknown()]
+    """`DeviceStream` type whose static target is erased."""
+
     # ===-------------------------------------------------------------------===#
     # Fields
     # ===-------------------------------------------------------------------===#
@@ -159,7 +166,7 @@ struct DeviceStream[target: CompilationTarget = default_accelerator()](
         comptime if use_legacy_backend():
             self._impl = Self._Legacy(ctx._impl)
         else:
-            self._impl = Self._HAL(ctx, ctx._impl._stream)
+            self._impl = Self._HAL(ctx, ctx._hal_stream())
 
     def __init__(out self, *, var _impl: Self._Impl):
         """Wraps an already-constructed backend stream.
@@ -184,6 +191,27 @@ struct DeviceStream[target: CompilationTarget = default_accelerator()](
         ), "unwrap_legacy is only available in a legacy DeviceContext build"
         return self._impl
 
+    @doc_hidden
+    def __init__(
+        out self, *, try_cast_target: DeviceStream.Unknown
+    ) raises where not use_legacy_backend():
+        """Recovers the static target of a stream with an unknown target.
+
+        Args:
+            try_cast_target: The stream to recover the target of.
+
+        Raises:
+            If the stream's context API does not match `target`.
+        """
+        var hal = try_cast_target.unwrap_hal()
+        # A `Stream` stores no extension set, so `Stream[A]` and `Stream[B]`
+        # have the same layout. The shared pointer has to be retyped, because
+        # its payload cannot move out of the `ArcPointer`.
+        self._impl = Self._HAL(
+            DeviceContext[Self.target](try_cast_target=hal._ctx),
+            rebind_var[ArcPointer[Stream[Self.target]]](hal._stream.copy()),
+        )
+
     def unwrap_hal(self) -> Self._HAL:
         """Returns the underlying HAL stream.
 
@@ -194,6 +222,25 @@ struct DeviceStream[target: CompilationTarget = default_accelerator()](
             not use_legacy_backend()
         ), "unwrap_hal is only available in a HAL DeviceContext build"
         return self._impl
+
+    @doc_hidden
+    def _hal_stream(
+        ref self,
+    ) -> ref[self] ArcPointer[
+        Stream[Self.target]
+    ] where not use_legacy_backend():
+        """Returns the HAL stream this stream wraps.
+
+        Unlike `unwrap_hal()`, this returns a reference, so it copies no
+        `ArcPointer`.
+
+        Constraints:
+            The build must use the HAL backend.
+
+        Returns:
+            A reference to the HAL stream.
+        """
+        return self._impl._stream
 
     def _native_stream[
         origin: Origin, //
@@ -441,7 +488,7 @@ struct DeviceStream[target: CompilationTarget = default_accelerator()](
             return
 
         f._call_with_pack_checked_hal(
-            self._impl._stream,
+            self._impl._stream[],
             *args,
             grid_dim=grid_dim,
             block_dim=block_dim,
@@ -491,8 +538,9 @@ struct DeviceStream[target: CompilationTarget = default_accelerator()](
             DeviceContext[Self.target].MaxPlugin.FunctionWrapper,
             target=Self.target,
         ](self._impl._ctx)
+        gpu_f._dump[_config_dumps[ExecutionConfigType]()]()
         gpu_f._do_call_with_pack_checked(
-            self._impl._stream,
+            self._impl._stream[],
             execution_config,
             *args,
             location=location.or_else(call_location()),
@@ -532,7 +580,7 @@ struct DeviceStream[target: CompilationTarget = default_accelerator()](
             " HAL DeviceStream"
         )
         f._do_call_with_pack_checked(
-            self._impl._stream,
+            self._impl._stream[],
             execution_config,
             *args,
             location=location.or_else(call_location()),
@@ -578,7 +626,7 @@ struct DeviceStream[target: CompilationTarget = default_accelerator()](
             not use_legacy_backend()
         ), "external functions can only be enqueued on a HAL DeviceStream"
         _hal_enqueue_external["DeviceStream.enqueue_function"](
-            self._impl._stream,
+            self._impl._stream[],
             f,
             *args,
             grid_dim=grid_dim,
@@ -623,7 +671,7 @@ struct DeviceStream[target: CompilationTarget = default_accelerator()](
             not use_legacy_backend()
         ), "external functions can only be enqueued on a HAL DeviceStream"
         _hal_enqueue_external["DeviceStream.enqueue_function"](
-            self._impl._stream,
+            self._impl._stream[],
             execution_config,
             f,
             *args,
@@ -679,7 +727,7 @@ struct DeviceEvent(ImplicitlyCopyable):
 
     var _impl: Self._Impl
 
-    def __init__(out self, ctx: DeviceContext[default_accelerator()]) raises:
+    def __init__(out self, ctx: DeviceContext) raises:
         """Creates a new event recorded on the given context's default stream.
 
         Args:
@@ -692,11 +740,11 @@ struct DeviceEvent(ImplicitlyCopyable):
             self._impl = Self._Legacy(ctx._impl)
             return
 
-        var hal_event = ctx._impl._stream[].record_event[
+        var hal_event = ctx._hal_stream()[].record_event[
             EVENT_FLAG_CPU_VISIBLE
         ]()
         self._impl = Self._HAL(
-            ctx.into_unknown_target(), ArcPointer(Optional(hal_event^))
+            ctx.copy().into_unknown_target(), ArcPointer(Optional(hal_event^))
         )
 
     def __init__(out self, *, var _impl: Self._Impl):
@@ -1242,6 +1290,7 @@ struct Device[target: CompilationTarget, origin: ImmOrigin]:
         Raises:
             If the plugin query fails.
         """
+        _comptime_assert_known_static_target[Self.target]()
         comptime guard not use_legacy_backend() else:
             return self._impl.can_access_peer(peer._impl)
 
@@ -1302,9 +1351,7 @@ struct DeviceContextArray[
         for i in range(Self.length):
             scratch[i] = DeviceContext[Self.target](device_id=i)
         self.device_contexts = Array[DeviceContext[Self.target], Self.length](
-            fill_with=lambda (i: Int) {ref} -> DeviceContext[
-                Self.target
-            ]: scratch[i].take()
+            fill_with=lambda i {ref}: scratch[i].take()
         )
 
     @inline(.always)

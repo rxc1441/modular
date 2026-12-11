@@ -92,7 +92,7 @@ def unsafe_stack_allocation[
         comptime match address_space:
             case .shared:
                 return {
-                    _mlir_value = __mlir_op.`pop.global_alloc`[
+                    kgen_pointer = __mlir_op.`pop.global_alloc`[
                         name=_get_kgen_string[global_name](),
                         count=count.__mlir_index__(),
                         memoryType=__mlir_attr.`#pop.global_alloc_addr_space<gpu_shared>`,
@@ -100,7 +100,7 @@ def unsafe_stack_allocation[
                             T,
                             MutUntrackedOrigin,
                             address_space=address_space,
-                        ]._mlir_type,
+                        ]._mlir_kgen_pointer_type,
                         alignment=alignment.__mlir_index__(),
                     ]()
                 }
@@ -109,14 +109,14 @@ def unsafe_stack_allocation[
                 # GPU shared memory won't prevent llvm module splitting to
                 # happen since they are immutables.
                 return {
-                    _mlir_value = __mlir_op.`pop.global_alloc`[
+                    kgen_pointer = __mlir_op.`pop.global_alloc`[
                         name=_get_kgen_string[global_name](),
                         count=count.__mlir_index__(),
                         _type=Pointer[
                             T,
                             MutUntrackedOrigin,
                             address_space=address_space,
-                        ]._mlir_type,
+                        ]._mlir_kgen_pointer_type,
                         alignment=alignment.__mlir_index__(),
                     ]()
                 }
@@ -127,18 +127,14 @@ def unsafe_stack_allocation[
             case .local:
                 var generic_ptr = __mlir_op.`pop.stack_allocation`[
                     count=count.__mlir_index__(),
-                    _type=Pointer[T, MutUntrackedOrigin]._mlir_type,
+                    _type=Pointer[
+                        T, MutUntrackedOrigin
+                    ]._mlir_kgen_pointer_type,
                     alignment=alignment.__mlir_index__(),
                 ]()
-                return {
-                    _mlir_value = __mlir_op.`pop.pointer.bitcast`[
-                        _type=Pointer[
-                            T,
-                            MutUntrackedOrigin,
-                            address_space=address_space,
-                        ]._mlir_type
-                    ](generic_ptr)
-                }
+                return Pointer[T, MutUntrackedOrigin](
+                    kgen_pointer=generic_ptr
+                ).unsafe_address_space_cast[address_space]()
             case _:
                 pass
 
@@ -147,11 +143,11 @@ def unsafe_stack_allocation[
 
     # Perform a stack allocation of the requested size, alignment, and type.
     return {
-        _mlir_value = __mlir_op.`pop.stack_allocation`[
+        kgen_pointer = __mlir_op.`pop.stack_allocation`[
             count=count.__mlir_index__(),
             _type=Pointer[
                 T, MutUntrackedOrigin, address_space=address_space
-            ]._mlir_type,
+            ]._mlir_kgen_pointer_type,
             alignment=alignment.__mlir_index__(),
         ]()
     }

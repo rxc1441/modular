@@ -16,11 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
 import sys
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pytest
 import uvloop
 from max.benchmark.benchmark_serving import (
@@ -48,6 +46,7 @@ from max.benchmark.benchmark_shared.iteration import (
     retain_result,
 )
 from max.benchmark.benchmark_shared.metrics import BenchmarkResult
+from max.benchmark.benchmark_shared.seeds import Seeds
 from max.benchmark.benchmark_shared.workload_stats import WorkloadStats
 from tests.benchmark.benchmark_fakes import make_sampled_request
 
@@ -257,7 +256,9 @@ def test_response_format_injection_clears_ignore_eos() -> None:
     with patch(
         "max.benchmark.benchmark_serving.sample_requests", return_value=samples
     ):
-        _sample_for_seed(args, MagicMock(), "text-generation", None, False, 0)
+        _sample_for_seed(
+            args, MagicMock(), "text-generation", None, False, Seeds(0)
+        )
 
     assert request.response_format is not None
     assert not request.ignore_eos
@@ -271,7 +272,9 @@ def test_ignore_eos_survives_without_a_response_format() -> None:
     with patch(
         "max.benchmark.benchmark_serving.sample_requests", return_value=samples
     ):
-        _sample_for_seed(args, MagicMock(), "text-generation", None, False, 0)
+        _sample_for_seed(
+            args, MagicMock(), "text-generation", None, False, Seeds(0)
+        )
 
     assert request.response_format is None
     assert request.ignore_eos
@@ -307,7 +310,9 @@ def test_response_format_injection_marks_every_user_turn() -> None:
     with patch(
         "max.benchmark.benchmark_serving.sample_requests", return_value=samples
     ):
-        _sample_for_seed(args, MagicMock(), "text-generation", None, True, 0)
+        _sample_for_seed(
+            args, MagicMock(), "text-generation", None, True, Seeds(0)
+        )
 
     by_source: dict[str, list[ResponseFormat | None]] = {
         "user": [],
@@ -341,7 +346,9 @@ def test_response_format_lands_on_the_last_turn_left_after_a_cut() -> None:
     with patch(
         "max.benchmark.benchmark_serving.sample_requests", return_value=samples
     ):
-        _sample_for_seed(args, MagicMock(), "text-generation", None, True, 0)
+        _sample_for_seed(
+            args, MagicMock(), "text-generation", None, True, Seeds(0)
+        )
 
     user_turns = [m for m in session.messages if m.source == "user"]
     assert len(user_turns) == 1
@@ -356,7 +363,9 @@ def test_chat_turns_unmarked_without_a_response_format() -> None:
     with patch(
         "max.benchmark.benchmark_serving.sample_requests", return_value=samples
     ):
-        _sample_for_seed(args, MagicMock(), "text-generation", None, True, 0)
+        _sample_for_seed(
+            args, MagicMock(), "text-generation", None, True, Seeds(0)
+        )
 
     assert all(m.response_format is None for m in session.messages)
 
@@ -389,6 +398,7 @@ def test_run_benchmark_sweep_yields_labeled_failure_without_result() -> None:
         trace_path=None,
         orig_skip_first=None,
         orig_skip_last=None,
+        seeds=Seeds(0),
     )
 
     loops: list[asyncio.AbstractEventLoop] = []
@@ -423,7 +433,7 @@ def test_run_benchmark_sweep_yields_labeled_failure_without_result() -> None:
 
 
 def test_run_benchmark_sweep_sends_every_level_the_one_sample() -> None:
-    """Levels share the session's sample and draw arrivals from one seed."""
+    """Levels share the session's sample and the seeds of its draws."""
     args = parse_args(
         [
             "--model",
@@ -451,22 +461,14 @@ def test_run_benchmark_sweep_sends_every_level_the_one_sample() -> None:
         trace_path=None,
         orig_skip_first=None,
         orig_skip_last=None,
+        seeds=Seeds(0),
     )
-    sent: list[tuple[object, int | None, float, float]] = []
+    sent: list[tuple[object, int | None, Seeds]] = []
 
     async def passing_benchmark(
         args: ServingBenchmarkConfig, session: BenchmarkSession, *rest: object
     ) -> tuple[BenchmarkResult, bool]:
-        sent.append(
-            (
-                session.samples,
-                args.num_prompts,
-                random.random(),
-                np.random.random(),
-            )
-        )
-        # Advances the RNGs as a run's arrivals would.
-        np.random.random(100)
+        sent.append((session.samples, args.num_prompts, session.seeds))
         return BenchmarkResult(task_type="text", max_concurrency=4), True
 
     with (
@@ -485,7 +487,7 @@ def test_run_benchmark_sweep_sends_every_level_the_one_sample() -> None:
     (first, second) = sent
     assert first[0] is samples and second[0] is samples
     assert (first[1], second[1]) == (8, 16)
-    assert first[2:] == second[2:]
+    assert first[2] is session.seeds and second[2] is session.seeds
 
 
 class _Sent(Exception):
@@ -519,6 +521,7 @@ def test_single_turn_run_sends_the_first_num_prompts_requests() -> None:
         trace_path=None,
         orig_skip_first=None,
         orig_skip_last=None,
+        seeds=Seeds(0),
     )
 
     with (
@@ -591,6 +594,7 @@ def _preview(samples: ChatSamples, argv: list[str], rate: float) -> int:
                     trace_path=None,
                     orig_skip_first=None,
                     orig_skip_last=None,
+                    seeds=Seeds(0),
                 ),
                 EndCondition(
                     num_prompts=10,

@@ -19,12 +19,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using std::cerr;
@@ -137,6 +141,53 @@ inline std::string pluginUnderTestPath(const char *spec, std::string &error) {
   }
   return plugins.front().path.str();
 }
+
+// The code bundle the code-loading cases load: a small one the plugin under
+// test loads, named by `MODULAR_DRIVER_TEST_KERNEL` (its path),
+// `MODULAR_DRIVER_TEST_KERNEL_FILE_TYPE` (the bundle's `file_type`) and
+// `MODULAR_DRIVER_TEST_KERNEL_FUNCTION` (a function in it).
+struct TestKernel {
+  std::string data;
+  std::string fileType;
+  std::string function;
+
+  // `data` stays null-terminated, as a text format such as PTX needs.
+  M_driver_static_bundle staticBundle() const {
+    return M_driver_static_bundle{
+        .mapped_data = {.data = data.c_str(), .size = data.size()},
+        .file_type = fileType.c_str(),
+        .file_type_len = fileType.size()};
+  }
+
+  // Returns the configured kernel, or null and `error`.
+  static const TestKernel *get(std::string &error) {
+    static TestKernel kernel;
+    static const std::string loadError = [] {
+      const char *path = std::getenv("MODULAR_DRIVER_TEST_KERNEL");
+      const char *fileType =
+          std::getenv("MODULAR_DRIVER_TEST_KERNEL_FILE_TYPE");
+      const char *function = std::getenv("MODULAR_DRIVER_TEST_KERNEL_FUNCTION");
+      if (path == nullptr || fileType == nullptr || function == nullptr)
+        return std::string(
+            "set MODULAR_DRIVER_TEST_KERNEL, "
+            "MODULAR_DRIVER_TEST_KERNEL_FILE_TYPE and "
+            "MODULAR_DRIVER_TEST_KERNEL_FUNCTION to a code bundle the plugin "
+            "loads");
+      std::ifstream file(path, std::ios::binary);
+      kernel.data.assign(std::istreambuf_iterator<char>(file), {});
+      if (!file.good() && !file.eof())
+        return "cannot read MODULAR_DRIVER_TEST_KERNEL=" + std::string(path);
+      if (kernel.data.empty())
+        return "MODULAR_DRIVER_TEST_KERNEL=" + std::string(path) +
+               " is missing or empty";
+      kernel.fileType = fileType;
+      kernel.function = function;
+      return std::string();
+    }();
+    error = loadError;
+    return loadError.empty() ? &kernel : nullptr;
+  }
+};
 
 struct DriverPluginTest : ::testing::Test {
   void SetUp() override {
@@ -307,6 +358,64 @@ struct DriverPluginContextTest : DriverPluginDeviceTest {
       }
     }
     DriverPluginTest::TearDown();
+  }
+
+  // Whether `event` is still pending after `window`. No test can show that
+  // work behind a wait never runs, only that it has not run yet. So a case
+  // first shows its queue reached the wait, then gives the work behind it
+  // `window` to complete: a wait that does not hold lets it complete, and a
+  // correct plugin passes at any window.
+  bool stillPendingAfter(
+      M_driver_context_t context, M_driver_event_t event,
+      std::chrono::milliseconds window = std::chrono::milliseconds(50)) {
+    std::this_thread::sleep_for(window);
+    bool ready = true;
+    EXPECT_SUCCESS(is_event_ready(context, event, &ready));
+    return !ready;
+  }
+
+  // Whether `event` completes within `timeout`. A wait case polls instead of
+  // calling `event_synchronize`, so a queue stuck at a wait fails the case
+  // instead of hanging the suite.
+  bool completesWithin(
+      M_driver_context_t context, M_driver_event_t event,
+      std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+      bool ready = false;
+      M_driver_status_t readyStatus = is_event_ready(context, event, &ready);
+      if (readyStatus != M_DRIVER_STATUS_SUCCESS) {
+        EXPECT_SUCCESS(readyStatus);
+        return false;
+      }
+      if (ready)
+        return true;
+      if (std::chrono::steady_clock::now() >= deadline)
+        return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+
+  // Loads the configured test kernel's bundle, and its function, into
+  // `context`. On success the caller unloads both; on failure neither stays
+  // loaded.
+  void loadTestKernel(M_driver_context_t context,
+                      M_driver_runtime_bundle_t *bundle,
+                      M_driver_function_t *function) {
+    std::string error;
+    const TestKernel *kernel = TestKernel::get(error);
+    ASSERT_NE(kernel, nullptr) << error;
+    M_driver_static_bundle staticBundle = kernel->staticBundle();
+    M_driver_bundle_compilation_options opts{"", 0, -1};
+    ASSERT_SUCCESS(bundle_load(context, &staticBundle, &opts, bundle));
+    M_driver_status_t functionStatus =
+        function_load(context, *bundle, kernel->function.c_str(),
+                      kernel->function.size(), function);
+    if (functionStatus != M_DRIVER_STATUS_SUCCESS) {
+      EXPECT_SUCCESS(bundle_unload(context, *bundle));
+      *bundle = nullptr;
+      ASSERT_SUCCESS(functionStatus);
+    }
   }
 
   std::vector<M_driver_context_t> contexts;

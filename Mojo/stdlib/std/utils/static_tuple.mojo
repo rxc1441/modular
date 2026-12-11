@@ -22,11 +22,12 @@ from std.utils import StaticTuple
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
 from std.builtin.rebind import downcast
 import std.format._utils as fmt
+from std.memory import MutOpaquePointer
 from std.reflection import reflect
 from std.traits import (
-    IsTriviallyCopyable,
-    IsTriviallyDeinitable,
-    IsTriviallyMovable,
+    is_trivially_copyable,
+    is_trivially_deinitable,
+    is_trivially_movable,
 )
 
 # ===-----------------------------------------------------------------------===#
@@ -47,9 +48,9 @@ def _static_tuple_construction_checks[T: _StaticTupleTraits, size: Int]():
       size: The number of elements.
     """
     comptime assert (
-        IsTriviallyMovable[T]
-        and IsTriviallyCopyable[T]
-        and IsTriviallyDeinitable[T]
+        is_trivially_movable[T]
+        and is_trivially_copyable[T]
+        and is_trivially_deinitable[T]
     ), String(
         (
             "`StaticTuple` element type must have a trivial move/copy"
@@ -255,11 +256,8 @@ struct StaticTuple[T: _StaticTupleTraits, size: Int](
 
     @inline(.nodebug)
     def _unsafe_ref(ref self, idx: Int) -> ref[self] Self.T:
-        var ptr = __mlir_op.`pop.array.gep`(
-            Pointer(to=self._mlir_value)._get_kgen_pointer(),
-            idx._mlir_value,
-        )
-        return Pointer[origin=origin_of(self)](_mlir_value=ptr)[]
+        var ptr = Pointer(to=self._mlir_value).unsafe_bitcast[Self.T]()
+        return ptr.unsafe_offset(idx)[]
 
     @inline(.nodebug)
     def _replace[idx: Int](self, val: Self.T) -> Self:

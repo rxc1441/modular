@@ -13,7 +13,7 @@
 
 from std.sys.info import CompilationTarget
 from std.collections import OptionalReg
-from std.ffi import _DLHandle
+from std.ffi import OwnedDLHandle
 from std.memory import MutOpaquePointer
 
 from ..buffer import Buffer
@@ -34,6 +34,7 @@ from .completion_flag import (
 )
 from .occupancy import OccupancyV1
 from .tensor_map import TensorMapV1
+from .host_register import HostRegisterV1
 
 
 trait HALExtensions(Deinitable, HALPluginConstructable, Movable):
@@ -58,8 +59,7 @@ trait HALExtensions(Deinitable, HALPluginConstructable, Movable):
     ```
     """
 
-    def __init__(out self, lib: _DLHandle, so_path: StringSpan) raises HALError:
-        ...
+    pass
 
 
 trait SupportsGraphCaptureV1(Deinitable, Movable):
@@ -172,14 +172,7 @@ trait SupportsHostPointerV1(Deinitable, Movable):
         Raises:
             If the plugin fails to answer for this allocation.
         """
-        # An empty allocation has a null handle, which plugins may not accept.
-        if buffer._core.byte_size == 0:
-            return False
-        return (
-            buffer._context[]
-            .raw_driver()[]
-            .get_memory_property["host_reachable", Bool](buffer._core._handle)
-        )
+        return buffer_host_reachable(buffer)
 
     def unsafe_host_ptr[
         target: CompilationTarget, mut: Bool, //, origin: Origin[mut=mut]
@@ -209,15 +202,74 @@ trait SupportsHostPointerV1(Deinitable, Movable):
             If `host_reachable(buffer)` is False, or the plugin fails to map
             the memory.
         """
-        if not self.host_reachable(buffer):
-            raise HALError(
-                STATUS_INVALID_ARG,
-                message=(
-                    "the host cannot reach this memory; copy it with a queue"
-                    " transfer instead"
-                ),
-            )
-        return buffer._context[].memory_get_host_address[origin](buffer)
+        return buffer_unsafe_host_ptr(buffer)
+
+
+def buffer_host_reachable[
+    target: CompilationTarget, //
+](buffer: Buffer[target]) raises HALError -> Bool:
+    """Reports whether the host may dereference `buffer`'s memory.
+
+    This needs only the base HAL memory calls, so it serves a buffer whose
+    context has its target erased and so carries no extension set.
+    `SupportsHostPointerV1.host_reachable` documents the contract.
+
+    Parameters:
+        target: The device the buffer lives on.
+
+    Args:
+        buffer: The allocation to ask about.
+
+    Returns:
+        True if `buffer_unsafe_host_ptr` can map `buffer`. False for an empty
+        buffer.
+
+    Raises:
+        If the plugin fails to answer for this allocation.
+    """
+    # An empty allocation has a null handle, which plugins may not accept.
+    if buffer._core.byte_size == 0:
+        return False
+    return (
+        buffer._context[]
+        .raw_driver()[]
+        .get_memory_property["host_reachable", Bool](buffer._core._handle)
+    )
+
+
+def buffer_unsafe_host_ptr[
+    target: CompilationTarget, mut: Bool, //, origin: Origin[mut=mut]
+](ref[origin] buffer: Buffer[target]) raises HALError -> Pointer[UInt8, origin]:
+    """Returns a host pointer to `buffer`'s memory.
+
+    Like `buffer_host_reachable`, this serves a buffer whose context has its
+    target erased. `SupportsHostPointerV1.unsafe_host_ptr` documents the
+    contract.
+
+    Parameters:
+        target: The device the buffer lives on.
+        mut: Whether the borrow of `buffer` is mutable.
+        origin: The origin of the borrow of `buffer`.
+
+    Args:
+        buffer: The allocation to map.
+
+    Returns:
+        A host pointer to the first byte of `buffer`.
+
+    Raises:
+        If `buffer_host_reachable(buffer)` is False, or the plugin fails to
+        map the memory.
+    """
+    if not buffer_host_reachable(buffer):
+        raise HALError(
+            STATUS_INVALID_ARG,
+            message=(
+                "the host cannot reach this memory; copy it with a queue"
+                " transfer instead"
+            ),
+        )
+    return buffer._context[].memory_get_host_address[origin](buffer)
 
 
 trait PeerAccessV1(TrivialRegisterPassable):
@@ -296,6 +348,77 @@ trait TraceCaptureV1(TrivialRegisterPassable):
     def stop_capture(
         self, driver: RawDriver, context: ContextHandle
     ) raises HALError:
+        ...
+
+
+trait SupportsHostRegisterV1(Deinitable, Movable):
+    """Capability: host memory registration (`M_driver_host_register.h`)."""
+
+    comptime HostRegisterGroup: HostRegisterV1
+
+    def host_register(self) -> OptionalReg[Self.HostRegisterGroup]:
+        """Returns the loaded symbols, or None when the plugin has none."""
+        ...
+
+
+trait SupportsDevicePrintV1(Deinitable, Movable):
+    """Capability: toggling kernel `print` output (`M_driver_device_print.h`).
+
+    Vendors set `DevicePrintGroup` and implement only `device_print_group()`,
+    as `MetalHALExtensions` does. It is None for a plugin without the group,
+    in which case toggling or querying print raises `STATUS_UNKNOWN_SYMBOL`.
+    """
+
+    comptime DevicePrintGroup: DevicePrintV1
+
+    def device_print_group(self) -> OptionalReg[Self.DevicePrintGroup]:
+        """Returns the loaded device-print symbols, or None when the plugin
+        has none."""
+        ...
+
+    def supports_device_print(self) -> Bool:
+        return Bool(self.device_print_group())
+
+    def set_device_print_enabled[
+        context_origin: ImmOrigin, //
+    ](
+        self,
+        driver: RawDriver,
+        context: Pointer[ContextHandle.T, context_origin],
+        enabled: Bool,
+    ) raises HALError:
+        if case .some(group) = self.device_print_group():
+            group.set_enabled(driver, rebind[ContextHandle](context), enabled)
+        else:
+            raise HALError(
+                STATUS_UNKNOWN_SYMBOL,
+                message="plugin does not export device print",
+            )
+
+    def device_print_enabled[
+        context_origin: ImmOrigin, //
+    ](
+        self,
+        driver: RawDriver,
+        context: Pointer[ContextHandle.T, context_origin],
+    ) raises HALError -> Bool:
+        if case .some(group) = self.device_print_group():
+            return group.is_enabled(driver, rebind[ContextHandle](context))
+        raise HALError(
+            STATUS_UNKNOWN_SYMBOL,
+            message="plugin does not export device print",
+        )
+
+
+trait DevicePrintV1(TrivialRegisterPassable):
+    def set_enabled(
+        self, driver: RawDriver, context: ContextHandle, enabled: Bool
+    ) raises HALError:
+        ...
+
+    def is_enabled(
+        self, driver: RawDriver, context: ContextHandle
+    ) raises HALError -> Bool:
         ...
 
 
@@ -523,5 +646,7 @@ trait SupportsOccupancyV1(Deinitable, Movable):
 struct DefaultHALExtensions(HALExtensions):
     """`HALExtensions` implementation for targets no plugin claims."""
 
-    def __init__(out self, lib: _DLHandle, so_path: StringSpan) raises HALError:
+    def __init__(
+        out self, lib: OwnedDLHandle, so_path: StringSpan
+    ) raises HALError:
         pass

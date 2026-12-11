@@ -83,6 +83,7 @@ from layout import (
 from layout.layout import RowMajorLayout, row_major
 
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
+from std.memory import MutOpaquePointer
 from std.utils.static_tuple import StaticTuple
 
 
@@ -841,7 +842,7 @@ struct TMATensorTile[
                 cp_async_bulk_tensor_shared_cluster_global[
                     cta_group=cta_group, eviction_policy=eviction_policy
                 ](
-                    dst.ptr.unsafe_offset(copy_offset),
+                    dst.unsafe_ptr().unsafe_offset(copy_offset),
                     Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                     mem_barrier.unsafe_ptr(),
                     (
@@ -897,7 +898,7 @@ struct TMATensorTile[
                 cp_async_bulk_tensor_shared_cluster_global_elect[
                     cta_group=cta_group, eviction_policy=eviction_policy
                 ](
-                    dst.ptr.unsafe_offset(copy_offset),
+                    dst.unsafe_ptr().unsafe_offset(copy_offset),
                     Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                     mem_barrier.unsafe_ptr(),
                     (
@@ -968,7 +969,7 @@ struct TMATensorTile[
                     cp_async_bulk_tensor_shared_cluster_global[
                         cta_group=cta_group, eviction_policy=eviction_policy
                     ](
-                        dst.ptr.unsafe_offset(copy_offset),
+                        dst.unsafe_ptr().unsafe_offset(copy_offset),
                         Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                         mem_barrier.unsafe_ptr(),
                         (
@@ -1038,7 +1039,7 @@ struct TMATensorTile[
                     cp_async_bulk_tensor_shared_cluster_global_elect[
                         cta_group=cta_group, eviction_policy=eviction_policy
                     ](
-                        dst.ptr.unsafe_offset(copy_offset),
+                        dst.unsafe_ptr().unsafe_offset(copy_offset),
                         Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                         mem_barrier.unsafe_ptr(),
                         (
@@ -1114,7 +1115,7 @@ struct TMATensorTile[
                         cp_async_bulk_tensor_shared_cluster_global[
                             cta_group=cta_group, eviction_policy=eviction_policy
                         ](
-                            dst.ptr.unsafe_offset(copy_offset),
+                            dst.unsafe_ptr().unsafe_offset(copy_offset),
                             Pointer(to=self.descriptor).unsafe_bitcast[
                                 NoneType
                             ](),
@@ -1192,7 +1193,7 @@ struct TMATensorTile[
                         cp_async_bulk_tensor_shared_cluster_global_elect[
                             cta_group=cta_group, eviction_policy=eviction_policy
                         ](
-                            dst.ptr.unsafe_offset(copy_offset),
+                            dst.unsafe_ptr().unsafe_offset(copy_offset),
                             Pointer(to=self.descriptor).unsafe_bitcast[
                                 NoneType
                             ](),
@@ -1278,7 +1279,7 @@ struct TMATensorTile[
                                 cta_group=cta_group,
                                 eviction_policy=eviction_policy,
                             ](
-                                dst.ptr.unsafe_offset(copy_offset),
+                                dst.unsafe_ptr().unsafe_offset(copy_offset),
                                 Pointer(to=self.descriptor).unsafe_bitcast[
                                     NoneType
                                 ](),
@@ -1364,7 +1365,7 @@ struct TMATensorTile[
                                 cta_group=cta_group,
                                 eviction_policy=eviction_policy,
                             ](
-                                dst.ptr.unsafe_offset(copy_offset),
+                                dst.unsafe_ptr().unsafe_offset(copy_offset),
                                 Pointer(to=self.descriptor).unsafe_bitcast[
                                     NoneType
                                 ](),
@@ -1578,7 +1579,7 @@ struct TMATensorTile[
             cta_group=cta_group,
             eviction_policy=eviction_policy,
         ](
-            dst.ptr,
+            dst.unsafe_ptr(),
             Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
             mem_barrier.unsafe_ptr(),
             col_idx,
@@ -1777,7 +1778,7 @@ struct TMATensorTile[
                 cp_async_bulk_tensor_shared_cluster_global_multicast[
                     cta_group=cta_group
                 ](
-                    dst.ptr.unsafe_offset(copy_offset),
+                    dst.unsafe_ptr().unsafe_offset(copy_offset),
                     Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                     mem_barrier.unsafe_ptr(),
                     (
@@ -1923,7 +1924,7 @@ struct TMATensorTile[
                     cp_async_bulk_tensor_shared_cluster_global_multicast[
                         cta_group=cta_group
                     ](
-                        dst.ptr.unsafe_offset(copy_offset),
+                        dst.unsafe_ptr().unsafe_offset(copy_offset),
                         Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                         mem_barrier.unsafe_ptr(),
                         (
@@ -1998,7 +1999,7 @@ struct TMATensorTile[
                         cp_async_bulk_tensor_shared_cluster_global_multicast[
                             cta_group=cta_group
                         ](
-                            dst.ptr.unsafe_offset(copy_offset),
+                            dst.unsafe_ptr().unsafe_offset(copy_offset),
                             Pointer(to=self.descriptor).unsafe_bitcast[
                                 NoneType
                             ](),
@@ -2108,7 +2109,7 @@ struct TMATensorTile[
             src: TileTensor in shared memory from which data will be copied.
             coords: The 2D coordinates in the destination tensor where data will be stored.
         """
-        self._async_store_2d(src.ptr, coords)
+        self._async_store_2d(src.unsafe_ptr(), coords)
 
     @inline(.always)
     def _async_store_3d(
@@ -2173,7 +2174,7 @@ struct TMATensorTile[
             src: TileTensor in shared memory from which data will be copied.
             coords: The 3D coordinates in the destination tensor.
         """
-        self._async_store_3d(src.ptr, coords)
+        self._async_store_3d(src.unsafe_ptr(), coords)
 
     @inline(.always)
     def _async_store_4d(
@@ -2246,7 +2247,7 @@ struct TMATensorTile[
             src: TileTensor in shared memory from which data will be copied.
             coords: The 4D coordinates in the destination tensor.
         """
-        self._async_store_4d(src.ptr, coords)
+        self._async_store_4d(src.unsafe_ptr(), coords)
 
     @inline(.always)
     def _async_store_5d(
@@ -2323,7 +2324,7 @@ struct TMATensorTile[
             src: The source tensor in shared memory, aligned to 128 bytes.
             coords: The coordinates in the destination global tensor.
         """
-        self._async_store_5d(src.ptr, coords)
+        self._async_store_5d(src.unsafe_ptr(), coords)
 
     @inline(.always)
     def commit_group(self):
@@ -2792,9 +2793,9 @@ def create_tma_tile[
     return create_tma_descriptor[tensor.dtype, swizzle_mode=swizzle_mode](
         DeviceBuffer(
             ctx,
-            tensor.ptr.unsafe_mut_cast[True]().unsafe_address_space_cast[
-                .generic
-            ](),
+            tensor.unsafe_ptr()
+            .unsafe_mut_cast[True]()
+            .unsafe_address_space_cast[.generic](),
             1,
             owning=False,
         ),
@@ -3083,7 +3084,7 @@ def create_tensor_tile[
             ](
                 DeviceBuffer(
                     ctx,
-                    tensor.ptr.unsafe_address_space_cast[.generic](),
+                    tensor.unsafe_ptr().unsafe_address_space_cast[.generic](),
                     1,
                     owning=False,
                 ),
@@ -3104,7 +3105,7 @@ def create_tensor_tile[
             ](
                 DeviceBuffer(
                     ctx,
-                    tensor.ptr.unsafe_address_space_cast[.generic](),
+                    tensor.unsafe_ptr().unsafe_address_space_cast[.generic](),
                     1,
                     owning=False,
                 ),
@@ -3125,7 +3126,7 @@ def create_tensor_tile[
             return create_tma_descriptor[dtype, swizzle_mode=swizzle_mode](
                 DeviceBuffer(
                     ctx,
-                    tensor.ptr.unsafe_address_space_cast[.generic](),
+                    tensor.unsafe_ptr().unsafe_address_space_cast[.generic](),
                     1,
                     owning=False,
                 ),
@@ -3148,7 +3149,7 @@ def create_tensor_tile[
             return create_tma_descriptor[dtype, swizzle_mode=swizzle_mode](
                 DeviceBuffer(
                     ctx,
-                    tensor.ptr.unsafe_address_space_cast[.generic](),
+                    tensor.unsafe_ptr().unsafe_address_space_cast[.generic](),
                     1,
                     owning=False,
                 ),
@@ -4373,7 +4374,7 @@ struct TMATensorTileIm2col[
                 cp_async_bulk_tensor_shared_cluster_global_im2col[
                     cta_group=cta_group
                 ](
-                    dst.ptr.unsafe_offset(copy_offset),
+                    dst.unsafe_ptr().unsafe_offset(copy_offset),
                     Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                     mem_barrier.unsafe_ptr(),
                     (c, w, h, n),
@@ -4480,7 +4481,7 @@ struct TMATensorTileIm2col[
                 cp_async_bulk_tensor_shared_cluster_global_im2col_multicast[
                     cta_group=cta_group
                 ](
-                    dst.ptr.unsafe_offset(copy_offset),
+                    dst.unsafe_ptr().unsafe_offset(copy_offset),
                     Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                     mem_barrier.unsafe_ptr(),
                     (c, w, h, n),
@@ -4719,7 +4720,7 @@ def create_tensor_tile_im2col[
         __desc_shape=__desc_shape,
     ](
         ctx,
-        tensor.ptr,
+        tensor.unsafe_ptr(),
         Int(tensor.dim[0]()),
         Int(tensor.dim[1]()),
         Int(tensor.dim[2]()),

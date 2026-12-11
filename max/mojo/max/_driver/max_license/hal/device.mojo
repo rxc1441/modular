@@ -47,8 +47,38 @@ struct _DeviceCore(Movable):
     var _raw: ArcPointer[RawDriver]
     var id: Int64
 
+    @doc_hidden
+    def __init__(out self, driver: Driver, id: Int64) raises HALError:
+        if id < 0 or id >= driver._device_count:
+            raise HALError(
+                STATUS_INVALID_ARG,
+                message=String(
+                    t"Invalid device ID {id} — range is [0,"
+                    t" {driver._device_count})"
+                ),
+            )
 
-@fieldwise_init
+        ref raw = driver._raw[]
+
+        var device_handle = MaybeUninit[DeviceHandle]()
+        var status = raw._raw.base.device_get.get()(
+            raw._driver_handle,
+            id,
+            OutParam[DeviceHandle](to=device_handle),
+        )
+        if status != STATUS_SUCCESS:
+            var err = raw.get_status_message(status)
+            raise HALError(
+                err.status,
+                message=String(t"failed to get device {id}: {err.message}"),
+            )
+
+        self._handle = device_handle.unsafe_assume_init()
+        self._driver = driver._self_ref.try_upgrade().value()
+        self._raw = driver._raw
+        self.id = id
+
+
 struct Device[target: CompilationTarget](
     Deinitable, ImplicitlyCopyable, RegisterPassable
 ):
@@ -77,12 +107,6 @@ struct Device[target: CompilationTarget](
 
     var _core: ArcPointer[_DeviceCore]
 
-    # SAFETY: this field is immutably shared across the HAL
-    # object graph, and must not be mutated without
-    # universal synchronization over an internally mutable
-    # member or member set.
-    var _extensions: ArcPointer[Self.Extensions]
-
     # ===-------------------------------------------------------------------===#
     # Life cycle methods
     # ===-------------------------------------------------------------------===#
@@ -91,42 +115,28 @@ struct Device[target: CompilationTarget](
     def __init__(
         out self: Device[Self.target], driver: Driver, id: Int64
     ) raises HALError:
-        if id < 0 or id >= driver._device_count:
-            raise HALError(
-                STATUS_INVALID_ARG,
-                message=String(
-                    t"Invalid device ID {id} — range is [0,"
-                    t" {driver._device_count})"
-                ),
-            )
+        self = Self(unchecked_from_core=ArcPointer(_DeviceCore(driver, id)))
 
-        ref raw = driver._raw[]
+    @doc_hidden
+    def __init__(
+        out self: Device[Self.target],
+        *,
+        unchecked_from_core: ArcPointer[_DeviceCore],
+    ) raises HALError:
+        """Constructs a device from `unchecked_from_core`, without checking
+        its target.
 
-        self._extensions = ArcPointer(
-            Self.Extensions(raw._raw._lib.borrow(), raw._raw.so_path)
+        The runtime device behind the core must exactly match the static
+        `target`.
+
+        Args:
+            unchecked_from_core: The target-independent state of the device.
+        """
+        ref raw = unchecked_from_core[]._raw[]
+        _ = raw._unsafe_mut_extension_cache().get_or_build[Self.Extensions](
+            raw._raw._lib, raw._raw.so_path
         )
-
-        var device_handle = MaybeUninit[DeviceHandle]()
-        var status = raw._raw.base.device_get.get()(
-            raw._driver_handle,
-            id,
-            OutParam[DeviceHandle](to=device_handle),
-        )
-        if status != STATUS_SUCCESS:
-            var err = raw.get_status_message(status)
-            raise HALError(
-                err.status,
-                message=String(t"failed to get device {id}: {err.message}"),
-            )
-
-        self._core = ArcPointer(
-            _DeviceCore(
-                _handle=device_handle.unsafe_assume_init(),
-                _driver=driver._self_ref.try_upgrade().value(),
-                _raw=driver._raw,
-                id=id,
-            )
-        )
+        self._core = unchecked_from_core
 
     # ===-------------------------------------------------------------------===#
     # Methods
@@ -142,16 +152,28 @@ struct Device[target: CompilationTarget](
         """
         return self
 
-    def extensions(
-        imm self,
-    ) -> ref[self._extensions] Self.Extensions:
-        """Returns a ref to the HAL extension carrier object that
-        lives on this `Device`.
+    def extensions[
+        origin: ImmOrigin, //
+    ](ref[origin] self) -> ref[origin] Self.Extensions:
+        """Returns a ref to the HAL extension carrier object of this
+        `Device`'s driver.
 
         Returns:
             An immutable ref to the extension carrier.
         """
-        return self._extensions[]
+        comptime assert not Self.target._eq_triple_and_arch[
+            CompilationTarget._unknown()
+        ](), (
+            "extensions() needs a static target, and this one is unknown;"
+            " recover the target first"
+        )
+
+        return (
+            self._core[]
+            ._raw[]
+            ._unsafe_mut_extension_cache()
+            .get[Self.Extensions]()
+        )
 
     def get_context(self) raises HALError -> Context[Self.target]:
         return Context[Self.target](self)
@@ -249,12 +271,11 @@ struct Device[target: CompilationTarget](
 
     def name(self) raises HALError -> String:
         """Queries the device's human-readable name."""
-        var buf = Array[Int8, _DEVICE_PROPERTY_MAX_LEN](fill=0)
-        var buf_ptr: Pointer[Int8, origin_of(buf)] = buf.unsafe_ptr()
+        var buf = Array[c_char, _DEVICE_PROPERTY_MAX_LEN](fill=0)
         self._core[]._raw[].get_device_property_string["name"](
-            self._core[]._handle, buf_ptr
+            self._core[]._handle, buf
         )
-        return String(unsafe_from_utf8_ptr=buf_ptr.unsafe_bitcast[c_char]())
+        return String(unsafe_from_utf8_ptr=buf.unsafe_ptr())
 
     def arch(self) raises HALError -> String:
         """Queries the device's compile-target architecture name.
@@ -263,9 +284,8 @@ struct Device[target: CompilationTarget](
         is derived host-side (e.g. CUDA `sm_<cc>`) need not implement this
         plugin property.
         """
-        var buf = Array[Int8, _DEVICE_PROPERTY_MAX_LEN](fill=0)
-        var buf_ptr: Pointer[Int8, origin_of(buf)] = buf.unsafe_ptr()
+        var buf = Array[c_char, _DEVICE_PROPERTY_MAX_LEN](fill=0)
         self._core[]._raw[].get_device_property_string["arch"](
-            self._core[]._handle, buf_ptr
+            self._core[]._handle, buf
         )
-        return String(unsafe_from_utf8_ptr=buf_ptr.unsafe_bitcast[c_char]())
+        return String(unsafe_from_utf8_ptr=buf.unsafe_ptr())

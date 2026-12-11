@@ -18,7 +18,6 @@ An external launch goes to the stream directly, never to the plugin's
 """
 
 from std.collections.optional import OptionalReg
-from std.memory import ArcPointer
 from std.reflection import SourceLocation
 from std.sys import CompilationTarget
 
@@ -52,7 +51,7 @@ def _hal_enqueue_external[
     func_name: StringLiteral,
     *Ts: AnyType,
 ](
-    stream: ArcPointer[Stream[target]],
+    mut stream: Stream[target],
     f: DeviceExternalFunction[target=target, ...],
     *args: *Ts,
     grid_dim: Dim,
@@ -65,8 +64,8 @@ def _hal_enqueue_external[
 ) raises where not use_legacy_backend():
     """Launches an external function with grid/block dims on `stream`.
 
-    An external launch goes to the stream directly, never to the plugin's
-    launcher, so its dims are always checked.
+    An external launch goes to the stream directly, never to the MAX plugin's
+    `enqueue`, so its dims are always checked.
     """
     _check_grid_block_dims[func_name](grid_dim, block_dim, location)
     f._call_with_pack(
@@ -90,7 +89,7 @@ def _hal_enqueue_external[
     func_name: StringLiteral,
     *Ts: AnyType,
 ](
-    stream: ArcPointer[Stream[target]],
+    mut stream: Stream[target],
     execution_config: ExecutionConfigType,
     f: DeviceExternalFunction[target=target, ...],
     *args: *Ts,

@@ -63,6 +63,11 @@ class KVPoolLeaf:
             leaf's pages by replaying the window below it instead of sharing
             them. An artifact recorded before the field existed reads as
             ``False``.
+        sparse_offload: Whether a decoding request may give up the leaf's
+            older pages to a pinned host mirror (Hybrid HiSparse), as MAX's
+            ``MLAKVCacheParams.sparse_offload`` sets it. At most one leaf of
+            an artifact sets it, a ``full`` one. An artifact recorded before
+            the field existed reads as ``False``.
     """
 
     leaf_id: str
@@ -71,6 +76,7 @@ class KVPoolLeaf:
     bytes_per_page: int
     stride_alignment: int | None
     request_private: bool = False
+    sparse_offload: bool = False
 
 
 @dataclass(frozen=True)
@@ -369,16 +375,40 @@ class KVCacheLayout:
     theirs does. Each cache records its ``kind``, every parameter its graphs
     were built with, and the pool leaves MAX computes for it.
 
+    An artifact of a decoder cut into pipeline stages records each stage's
+    caches in ``stage_caches`` in place of ``caches``.
+
     Args:
         page_size: The tokens one page holds, which every cache shares.
         caches: The caches, in the order the graphs take them as inputs.
+        stage_caches: Each pipeline stage's caches, in stage order, each in
+            the order the stage's graphs take them as inputs.
+
+    Raises:
+        ArtifactError: If the layout records both ``caches`` and
+            ``stage_caches``, or fewer than two stages.
     """
 
     page_size: int
     caches: tuple[KVCache, ...]
+    stage_caches: tuple[tuple[KVCache, ...], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.stage_caches and (self.caches or len(self.stage_caches) < 2):
+            raise ArtifactError(
+                "a layout records its caches, or two or more stages' caches"
+            )
 
     def __serialize__(self) -> Mapping[str, ArtifactType]:
         """Returns the layout as a JSON object."""
+        if self.stage_caches:
+            return {
+                "page_size": self.page_size,
+                "stage_caches": [
+                    [_serialize_cache(cache) for cache in caches]
+                    for caches in self.stage_caches
+                ],
+            }
         return {
             "page_size": self.page_size,
             "caches": [_serialize_cache(cache) for cache in self.caches],
@@ -394,9 +424,17 @@ class KVCacheLayout:
         """
         if unknown := unknown_fields(value, cls):
             raise ArtifactError(f"unknown fields {unknown}")
+        staged = "stage_caches" in value
         return cls(
             page_size=decode_field(value, "page_size", _int),
-            caches=decode_field(value, "caches", _tuple(_cache)),
+            caches=decode_field(value, "caches", _tuple(_cache))
+            if "caches" in value or not staged
+            else (),
+            stage_caches=decode_field(
+                value, "stage_caches", _tuple(_tuple(_cache))
+            )
+            if staged
+            else (),
         )
 
 
@@ -495,6 +533,8 @@ def _serialize_leaf(leaf: KVPoolLeaf) -> dict[str, ArtifactType]:
     # it did before the field existed.
     if leaf.request_private:
         fields["request_private"] = True
+    if leaf.sparse_offload:
+        fields["sparse_offload"] = True
     return fields
 
 
@@ -682,6 +722,7 @@ def _leaf(value: ArtifactType) -> KVPoolLeaf:
         bytes_per_page=_int(obj["bytes_per_page"]),
         stride_alignment=decode_optional(_int)(obj["stride_alignment"]),
         request_private=_bool(obj.get("request_private", False)),
+        sparse_offload=_bool(obj.get("sparse_offload", False)),
     )
 
 

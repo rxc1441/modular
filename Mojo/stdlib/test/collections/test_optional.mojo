@@ -15,9 +15,9 @@ from std.builtin.device_passable import DevicePassable
 from std.collections import OptionalReg
 from std.collections.optional import EmptyOptionalError
 from std.traits import (
-    IsTriviallyCopyable,
-    IsTriviallyDeinitable,
-    IsTriviallyMovable,
+    is_trivially_copyable,
+    is_trivially_deinitable,
+    is_trivially_movable,
 )
 from std.sys import size_of
 from std.utils._nicheable import UnsafeNicheable
@@ -235,14 +235,14 @@ struct _NonTrivial(Copyable):
 
 def test_optional_triviality() raises:
     comptime trivial = Optional[Int]
-    assert_true(IsTriviallyCopyable[trivial])
-    assert_true(IsTriviallyMovable[trivial])
-    assert_true(IsTriviallyDeinitable[trivial])
+    assert_true(is_trivially_copyable[trivial])
+    assert_true(is_trivially_movable[trivial])
+    assert_true(is_trivially_deinitable[trivial])
 
     comptime not_trivial = Optional[_NonTrivial]
-    assert_false(IsTriviallyCopyable[not_trivial])
-    assert_false(IsTriviallyMovable[not_trivial])
-    assert_false(IsTriviallyDeinitable[not_trivial])
+    assert_false(is_trivially_copyable[not_trivial])
+    assert_false(is_trivially_movable[not_trivial])
+    assert_false(is_trivially_deinitable[not_trivial])
 
 
 def test_optional_write_to() raises:
@@ -635,9 +635,7 @@ def test_optional_non_movable_element_type() raises:
 
 def test_optional_non_movable_construct_in_place() raises:
     # `init_with=` populates an `Optional` with a non-`Movable` value in place.
-    var opt = Optional[_NotMovable](
-        init_with=lambda () -> _NotMovable: _NotMovable(7)
-    )
+    var opt = Optional[_NotMovable](init_with=lambda (): _NotMovable(7))
     assert_true(opt)
     assert_equal(opt.bounds()[0], 1)
     assert_equal(opt.value().x, 7)

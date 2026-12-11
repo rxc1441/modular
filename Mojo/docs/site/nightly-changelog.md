@@ -10,6 +10,14 @@ This version is still a work in progress.
 
 ## Language enhancements
 
+- The `abi()` function effect now takes a `CallingConvention`, so you can
+  write `abi(.c)` or `abi(.mojo)`. The operand can be any compile-time
+  expression that folds to a concrete value, such as a `comptime` alias. It
+  can't depend on a parameter, because the calling convention is part of the
+  function type. `CallingConvention` converts implicitly from the string
+  literals `"C"`, `"c"`, `"Mojo"` and `"mojo"`, so `abi("C")` and
+  `abi("Mojo")` still work.
+
 - `if`, `comptime if`, and `guard` now support semicolon-separated
   condition clauses that mix Boolean conditions and `case` patterns. Clauses
   evaluate left to right, and successful pattern bindings are available to
@@ -169,6 +177,19 @@ This version is still a work in progress.
   takes_read(mut_arg)
   ```
 
+- A `lambda` can now leave out the types in its signature. Mojo is able to
+  infer the missing parameter types, argument types, and result type from a
+  contextual type. An untyped argument list can also drop its parentheses:
+
+  ```mojo
+  def apply(f: Some[def(Int, Int) -> Int]) -> Int:
+      return f(1, 2)
+
+  var a = apply(lambda (x: Int, y): x + y)  # partially typed
+  var b = apply(lambda x, y: x + y)         # untyped, no parentheses
+  var double = lambda (x: Int): x * 2       # result type inferred as `Int`
+  ```
+
 ## Language changes
 
 - `@explicit_destroy("<message>")` on a struct is deprecated and now emits a
@@ -231,8 +252,8 @@ This version is still a work in progress.
     ([`Copyable`](/docs/std/traits/copyable/Copyable/)).
 
   The compiler ignores a struct member that still uses an old name, so rename
-  any override. To read a flag, use `IsTriviallyDeinitable`,
-  `IsTriviallyMovable`, or `IsTriviallyCopyable`.
+  any override. To read a flag, use `is_trivially_deinitable`,
+  `is_trivially_movable`, or `is_trivially_copyable`.
 
 ## Library stabilizations
 
@@ -242,7 +263,7 @@ This version is still a work in progress.
 - `List.insert`
 - `List.clear`
 - `Span.__getitem__(self, slice: ContiguousSlice) -> Self:`
-- `Span.__init__(out self, ref[Self.origin] list: List[Self.T]):`
+- `Span.__init__[list_origin: Origin[mut=Self.mut], //](ref[list_origin] list: List[Self.T], out self: Span[Self.T, List[Self.T]._InteriorOrigin[list_origin]]):`
 - `Span.__init__(out self, ref[Self.origin, Self.address_space] array: Array[Self.T, _]):`
 - `Span.__len__(self) -> Int:`
 - `Hashable`
@@ -251,8 +272,16 @@ This version is still a work in progress.
   - `Hasher.update`
   - `Hasher.finish`
 - `Pointer.__init__(to=)`
+- `Pointer.__init__(unsafe_from_address=)`
+- `Pointer.__getitem__(self)`
 - `Pointer.__eq__`
 - `Pointer.__ne__`
+- `Pointer.__lt__`
+- `Pointer.__le__`
+- `Pointer.__gt__`
+- `Pointer.__ge__`
+- `Pointer.__int__`
+- `Pointer.unsafe_offset(self, offset: Int, /)`
 - `Pointer.unsafe_bitcast`
 <!-- rumdl-enable MD013 -->
 
@@ -275,6 +304,11 @@ This version is still a work in progress.
   future.
 
 ## Library changes
+
+- On a CPU, `Pointer(unsafe_from_address=...)` now aborts when the address is
+  `0`, in every build mode, and the message names the line that builds the
+  pointer. `Pointer` is non-nullable, so a null address was already undefined
+  behavior. Use `Optional[Pointer]` to represent a pointer that can be null.
 
 - `Dict` has a new `keep_if()` method, which removes in place every entry for
   which a predicate returns `False`. The predicate gets each key and a
@@ -320,112 +354,40 @@ This version is still a work in progress.
       raise ParseError(position=5)
   ```
 
-- The following types now use `snake_case` member names. The uppercase names
-  remain as deprecated aliases:
+- Standard library names now follow the naming conventions in the [stdlib
+  style guide][naming-conventions]. Most old names remain as deprecated
+  aliases, so the compiler warns and names the replacement. The renames you're
+  most likely to hit are:
 
-  - `Ordering`: `not_atomic`, `unordered`, `relaxed`, `acquire`, `release`,
-    `acquire_release`, and `sequential`.
-  - `FastMathFlag`: `none`, `nnan`, `ninf`, `nsz`, `arcp`, `contract`,
-    `afn`, `reassoc`, and `fast`. Match patterns, `String()`, and `repr()`
-    use the new names too, so a pattern such as `case .CONTRACT:` must
-    become `case .contract:`.
-  - `Level` in `std.logger`: `notset`, `trace`, `debug`, `info`, `warning`,
-    `error`, and `critical`.
-  - `TestResult` in `std.testing.suite`: `pass`, `fail`, and `skip`.
-  - `Mode` in `std.benchmark`: `benchmark` and `test`.
-  - `BenchMetric` in `std.benchmark`: `defaults`.
-  - `BenchConfig` in `std.benchmark`: `verbose_timing_labels`.
-  - `BlockingSpinLock` in `std.utils`: `unlocked`.
-  - `PrefetchLocality`, `PrefetchRW`, and `PrefetchCache` in `std.sys`:
-    `none`, `low`, `medium`, `high`, `read`, `write`, `instruction`, and
-    `data`.
-  - `AddressSpace`: `generic`, `global`, `shared`, `constant`, `local`,
-    `shared_cluster`, and `buffer_resource`. Although `global` is a
-    keyword, you can write `AddressSpace.global` and `.global` without
-    backticks. Match patterns, `String()`, and `repr()` use the new names
-    too, so a pattern such as `case .SHARED:` must become `case .shared:`.
-  - `SIMD`: `max`, `min`, `max_finite`, and `min_finite`. Every scalar alias
-    has them too, as in `Int.max` and `Float32.max_finite`.
-  - `Bool`: `max` and `min`.
-  - `String`: `ascii_lowercase`, `ascii_uppercase`, `ascii_letters`,
-    `digits`, `hex_digits`, `oct_digits`, `punctuation`, and `printable`.
-  - `ErrNo` in `std.ffi`: `success`. The error members keep their C
-    `errno.h` names, such as `ENOENT`.
+  - `Optional` cases: `.Some` and `.None` are now `.some` and `.none`. This is
+    a breaking change with no deprecated alias. Constructing an `Optional`
+    doesn't change. The error for an old name carries a fix-it.
+  - Numeric limits: `Int.MAX`, `UInt8.MIN`, and `Float32.MAX_FINITE` are now
+    `Int.max`, `UInt8.min`, and `Float32.max_finite`, on `SIMD` and every
+    scalar alias.
+  - `TypeList` and `ParameterList` generators: `TypeList.of[...]` is now
+    `TypeList.Of[...]`, and the other generators on both types change the
+    same way, such as `Tabulate` and `Splat`. Reflection does too:
+    `reflect[T].field["x"]` is now `reflect[T].Field["x"]`.
+  - `AddressSpace` cases, such as `AddressSpace.shared` (was `SHARED`), and
+    `Ordering` members, such as `Ordering.sequential` (was `SEQUENTIAL`).
+  - `std.traits` predicates: `IsTriviallyCopyable[T]` is now
+    `is_trivially_copyable[T]`, and likewise for `is_trivially_movable` and
+    `is_trivially_deinitable`.
 
-- The following value parameters now use `snake_case` names, as the stdlib
-  style guide requires for value and origin parameters. A caller that passes
-  one of them by keyword must use the new name:
+  A `match` pattern must use the new case name, as in `case .shared:`, because
+  patterns don't accept the deprecated aliases. A parameter passed by keyword
+  must also use its new name, as in `rebind[DestType=Int](x)`, because renamed
+  parameters have no deprecated alias.
 
-  - `TypeList.reduce` and `TypeList.reduce_idx`: `initial` and `reducer`
-    (were `BaseVal` and `Reducer`).
-  - `TypeList.filter_idx`: `predicate` (was `Predicate`).
-  - `TypeList.map_to_values`: `mapper` (was `Mapper`).
-  - `ParameterList.tabulate`: `mapper` (was `Mapper`).
-  - `ParameterList.reduce`: `initial` and `reducer` (were `BaseVal` and
-    `Reducer`).
-  - `exp_approx_f32()`: `width` (was `W`).
-  - `assert_equal()` for lists of `StringSpan`: `lhs_origin` and
-    `rhs_origin` (were `O1` and `O2`).
-
-- These module-level type aliases now use `PascalCase` names, like other
-  type aliases. The old names remain as deprecated aliases:
-
-  - `std.hash`: `default_hasher` is now `DefaultHasher`, and
-    `default_comp_time_hasher` is now `DefaultComptimeHasher`.
-  - `std.python.bindings`: `MOJO_PYTHON_TYPE_OBJECTS` is now
-    `MojoPythonTypeObjects`.
+  [naming-conventions]: https://github.com/modular/modular/blob/main/Mojo/docs/contributing/stdlib/code-style.md#identifier-naming-conventions
 
 - `Dict` and `Set` now take a `HasherBuilder` parameter instead of a `Hasher`.
   `HasherBuilder` is a new trait used to build `Hashers` from some
   initialization state. The default for `Dict` and `Set` is
-  `DefaultHashBuilder[default_hasher]`, which is zero sized and zero initializes
+  `DefaultHashBuilder[DefaultHasher]`, which is zero sized and zero initializes
   the hasher. This change will allow randomly seeding the hasher state in the
   future to avoid DoS attacks.
-
-- The `Optional` and `OptionalReg` cases are now `some` and `none`, following
-  the snake_case naming of other stdlib members. This is a breaking change:
-  patterns that spell `.Some` or `.None` no longer compile. Update each
-  pattern to the lowercase name:
-
-  ```mojo
-  # Before
-  if case .Some(x) = opt:
-      print(x)
-  match opt:
-      case .Some(x):
-          print(x)
-      case .None:
-          print("empty")
-
-  # After
-  if case .some(x) = opt:
-      print(x)
-  match opt:
-      case .some(x):
-          print(x)
-      case .none:
-          print("empty")
-  ```
-
-  The qualified forms change the same way: `case Optional.Some(x):` becomes
-  `case Optional.some(x):`. Constructing an `Optional` doesn't change:
-  `Optional(x)`, `x`, and `None` still work.
-
-  The error for an old spelling names the new one and carries a fix-it, so an
-  editor can update each pattern for you:
-
-  ```text
-  error: 'Some' is not a case of 'Optional[Int]'; did you mean 'some'?
-  ```
-
-  To update a whole project at once, rewrite the old names on lines that
-  contain `case`. The `case` filter leaves other `.None` attributes alone,
-  such as `None` on a Python module:
-
-  ```sh
-  find . -name '*.mojo' -exec perl -pi -e \
-    'if (/\bcase\b/) { s/\.Some\b/.some/g; s/\.None\b/.none/g }' {} +
-  ```
 
 - An optional mutable pointer now implicitly converts to an optional
   immutable pointer, as `Pointer` does.
@@ -557,8 +519,8 @@ This version is still a work in progress.
   ```
 
 - `open()`, `FileHandle`, and the `Path` methods that read, write, or list
-  files now raise `IOError` too. `FileHandle.read()` and `Path.read_text()`
-  still raise `Error`, because decoding UTF-8 can fail.
+  files now raise `IOError` too. Invalid UTF-8 from `FileHandle.read()` or
+  `Path.read_text()` raises an `IOError` of kind `invalid_data`.
 
 - `String(from_utf8=)` and `StringSpan(from_utf8=)` now raise `UTF8Error`,
   whose `valid_up_to()` returns the byte index where the invalid UTF-8
@@ -576,6 +538,10 @@ This version is still a work in progress.
   `OwnedPointer.deinit_with()` method that destroys an `OwnedPointer` whose
   element type isn't `Deinitable`. The initializers that copied a value into the
   allocation are now deprecated.
+
+- Added an `ArcPointer(init_with=)` initializer that constructs the value in
+  place, so `ArcPointer` and `WeakPointer` element types no longer need to be
+  `Movable`.
 
 - `FileHandle` now owns its descriptor through a `FileDescriptor` and always
   refers to an open file. It is no longer `Defaultable`, and `close()`
@@ -607,8 +573,31 @@ This version is still a work in progress.
 - `ImmutAnyOrigin` is deprecated. Use `ImmAnyOrigin` instead, which matches
   the `Imm` prefix of the other immutable origin aliases.
 
-- `Dict.setdefault()` is renamed to `Dict.get_or_insert()`, which says what
-  it does. `setdefault()` remains as a deprecated alias.
+- Using `OpaquePointer`, `MutOpaquePointer`, or `ImmOpaquePointer` without
+  importing them is deprecated, because they are leaving the prelude. Import
+  them from `std.memory`:
+
+  ```mojo
+  from std.memory import MutOpaquePointer
+  ```
+
+- Using `alloc()` without importing it is deprecated, because it is leaving
+  the prelude. Import it from `std.memory`, along with `Layout` and `dealloc`:
+
+  ```mojo
+  from std.memory import Layout, alloc, dealloc
+  ```
+
+  A heap buffer that one function owns is usually better as a `List`, which
+  needs no import and frees itself.
+
+- `UnsafeUntrackedOrigin`, `ImmUnsafeUntrackedOrigin`, and
+  `MutUnsafeUntrackedOrigin` are new names for `UntrackedOrigin`,
+  `ImmUntrackedOrigin`, and `MutUntrackedOrigin`. An untracked origin is the
+  empty origin, so a reference with one keeps no value alive, and you must
+  make sure that the memory it points to outlives every use. The `Unsafe`
+  prefix makes that visible wherever the origin appears. The old names still
+  work.
 
 - `Span` now conforms to `Equatable` when its element type does.
 
@@ -654,10 +643,14 @@ This version is still a work in progress.
   - `if s.find(x):` is now `True` only when `x` is found. Before, it was
     `True` when `x` was missing and `False` when `x` was at offset 0.
 
-- Type parameters in the standard library now use `PascalCase` names, such
-  as `T`, `Ts`, and `ReturnType`. Code that passes one by keyword must use
-  the new name, for example `rebind[DestType=Int](x)` instead of
-  `rebind[dest_type=Int](x)`.
+- `MaybeUninit` now conforms to `Copyable` instead of `ImplicitlyCopyable`
+  when its element type is trivially copyable and movable. Copy it explicitly
+  with `copy()`:
+
+  ```mojo
+  var uninit = MaybeUninit[Int]()
+  var copy = uninit.copy()
+  ```
 
 ### Interior origins
 
@@ -668,10 +661,13 @@ instead of the value's own origin. Reassigning the value, or calling a
 a compile-time error; before, it compiled and read freed or destroyed memory.
 These APIs now return interior origins:
 
-- `List.unsafe_ptr()`.
+- `List.unsafe_ptr()`, and `Span(list)`, which also converts a `List` to a
+  `Span` implicitly.
 - `String.unsafe_ptr()`, `String.unsafe_ptr_mut()`, `as_c_string_span()`,
   `split_at_grapheme()`, and the `String` iterators, such as `codepoints()`
   and `bytes()`.
+- `StringSpan(string)`, which also converts a `String` to a `StringSpan`
+  implicitly.
 - `Optional.value()`, `Optional.unsafe_value()`, and `Optional.__getitem__()`.
 - `OwnedPointer.ptr()` and `Variant.unsafe_get()`.
 - The pointers and spans that `Allocation`, `ManagedAllocation`, and
@@ -679,12 +675,15 @@ These APIs now return interior origins:
 
 Most code that no longer compiles matches one of these patterns:
 
-- A pointer held across a mutation, such as `append()`, that can reallocate.
+- A pointer or span held across a mutation, such as `append()`, that can
+  reallocate.
 
   ```mojo
   var p = list.unsafe_ptr()
+  var span: Span[Int, _] = list
   list.append(4)
   print(p[])  # error: use of invalidated interior reference 'list["element"]'
+  print(span[0])  # error: use of invalidated interior reference 'list["element"]'
   ```
 
 - A reference used after its owner is reassigned.
@@ -701,6 +700,32 @@ Most code that no longer compiles matches one of these patterns:
   # error: use of invalidated interior reference 's["bytes"]'
   for c in s.codepoints():
       s += String(c)
+  ```
+
+- A span of a `List` or `String` whose type names the owner's own origin,
+  such as `Span[Byte, origin_of(list)]`, `StringSpan[origin_of(s)]`, or a
+  `Span[T, o]` return type where `o` is the origin of a `ref[o]` list
+  argument. Leave the origin unbound (`Span[Byte, _]`), take a `Span` argument
+  instead of the list, or declare the type as `type_of(Span(list))`.
+
+  ```mojo
+  # error: invalid call to '__init__': lacking evidence to prove correctness
+  var span: Span[Byte, origin_of(list)] = list
+
+  def to_span[o: Origin](ref[o] list: List[Byte]) -> Span[Byte, o]:
+      return Span(list)  # error: lacking evidence to prove correctness
+  ```
+
+- An assignment to a string from an expression that reads a span of the same
+  string, such as `s = "0" + s`. Assign the result to a new variable first.
+
+  ```mojo
+  # error: aliasing values passed immutably to 'other' argument and
+  # constructed as a result in '__add__' call
+  s = "0" + s
+
+  var padded = "0" + s
+  s = padded^  # OK
   ```
 
 ## GPU programming
@@ -769,6 +794,18 @@ Most code that no longer compiles matches one of these patterns:
   `MODULAR_MAX_DEBUG_MACOS_CRASH_REPORT=true`.
 
 ## Removed
+
+- `EnumLike`, an unstable trait, moved from `std.builtin.enum_like` (with
+  `KGENString`) to the private module `std.builtin._enum`, and the prelude no
+  longer exports it.
+  A type that conforms to it by hand imports it from there:
+
+  ```mojo
+  from std.builtin._enum import EnumLike  # was in the prelude
+
+  struct Kind(EnumLike, TrivialRegisterPassable):
+      ...
+  ```
 
 - Legacy closures are removed. The `capturing` function effect and the
   `@__parameter` (and `@parameter`), `@__copy_capture`, and
@@ -845,9 +882,9 @@ Most code that no longer compiles matches one of these patterns:
     pointer.
 
   - `is_trivially_movable()`, `is_trivially_copyable()`, and
-    `is_trivially_deletable()`. Use `IsTriviallyMovable[T]`,
-    `IsTriviallyCopyable[T]`, and `IsTriviallyDeinitable[T]` from
-    `std.traits`.
+    `is_trivially_deletable()`. Use the `std.traits` predicates
+    `is_trivially_movable[T]`, `is_trivially_copyable[T]`, and
+    `is_trivially_deinitable[T]`, without call parentheses.
 
   - The `CStringSlice` alias and `as_c_string_slice()` on `String`,
     `StringSlice`, and `StringLiteral`. Use `CStringSpan` and
@@ -916,12 +953,22 @@ Most code that no longer compiles matches one of these patterns:
   compiler now rejects a use of such a reference afterward; before, it compiled
   and read a destroyed or replaced payload.
 
+- [#7715](https://github.com/modular/modular/issues/7715) - Optimized builds
+  no longer read an undefined value from a `TrivialRegisterPassable`
+  variable after a store to one of its fields.
+
 - `SIMD.slice()` no longer passes `llvm.vector.extract` an offset that is not
   a multiple of the output width, which LLVM rejects. A wide slice at such an
   offset, like `slice[16, offset=8]()` on a 32-element vector, now takes the
   element-wise path, and aligned slices narrower than the target's native
   vector width, such as the halves `split()` returns for small vectors, now
   use the intrinsic.
+
+- The halves that `SIMD.split()` returns now have a concrete width, so they
+  compare with a plain `SIMD` type such as `SIMD[DType.int32, 2]`. To support
+  this, `SIMDLength` now has a `//` operator that returns a `SIMDLength`.
+  Contributed by [@Mani-offl](https://github.com/Mani-offl) in
+  [#7805](https://github.com/modular/modular/pull/7805).
 
 - `**` with an integer exponent no longer truncates the exponent to 32 bits,
   so `Float64(2.0) ** Int64(4294967296)` is now `inf` instead of `1.0`, and
@@ -963,6 +1010,13 @@ Most code that no longer compiles matches one of these patterns:
 - `input()` no longer raises `EOF` after the first line when stdin is a pipe
   or redirected file.
 
+- [#7935](https://github.com/modular/modular/issues/7935) - `input()` no longer
+  drops the last character of the input when it doesn't end with a newline.
+  Contributed by [@helehex](https://github.com/helehex) in
+  [#4525](https://github.com/modular/modular/pull/4525) and
+  [@soraros](https://github.com/soraros) in
+  [#4548](https://github.com/modular/modular/pull/4548).
+
 - `std.sys.exit()` is now declared `-> Never`, so a function with a return
   type can end in a call to `exit()` without a trailing `return`.
 
@@ -999,3 +1053,17 @@ Most code that no longer compiles matches one of these patterns:
 
 - Fixed `exp()` for `float64` inputs of large magnitude, which was accurate to
   only about 10 significant digits.
+
+- [#7918](https://github.com/modular/modular/issues/7918) - The compiler now
+  rejects initializing or assigning a value from a call whose result has a
+  wider origin than the destination.
+
+- A program that crashes under `mojo run` no longer makes `mojo` send a crash
+  report of itself to Modular.
+
+- [#7761](https://github.com/modular/modular/issues/7761) - A float literal
+  between half the smallest subnormal and the smallest subnormal of its target
+  type, such as `Float32(1e-45)` or `Float64(4.9e-324)`, now rounds to the
+  smallest subnormal instead of to zero. Contributed by
+  [@Robertboy18](https://github.com/Robertboy18) in
+  [#7906](https://github.com/modular/modular/pull/7906).

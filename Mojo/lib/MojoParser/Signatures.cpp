@@ -28,6 +28,7 @@
 #include "ParamInf.h"
 #include "ParserBase.h"
 #include "ParserEvaluationContext.h"
+#include "Traits.h"
 
 #include "Mojo/MojoParser/ASTDecl.h"
 #include "Mojo/MojoParser/Constraints.h"
@@ -44,6 +45,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSwitch.h"
 
 using namespace M;
 using namespace KGEN;
@@ -503,7 +505,10 @@ parseArgOrParamList(ParserBase &p, SmallVectorImpl<ParsedArgument> &parsedArgs,
     stopTokens.push_back(Token::r_paren);
     break;
   case ArgListKind::kBareLambdaArgList:
-    stopTokens.push_back(Token::colon);
+    // Stop at `:`(body expr), `->` (ret type) and `{` (captures). We currently
+    // support parsing expression like `lambda {} -> None`, just extend the same
+    // pattern to bare arg list as well (but should we?).
+    stopTokens.append({Token::colon, Token::minus_greater, Token::l_brace});
     break;
   }
 
@@ -766,7 +771,21 @@ static PValue emitDefault(ArrayRef<ParsedArgument> args, unsigned argIdx,
       if (!cv) {
         // If we have a uvalue, we need to emit the UValue as the contextual
         // type to resolve things like {}.
-        cv = emitter.emitExprCValue(initExpr, exprContext, type);
+        if (auto lambda = irValue.getIfLambda()) {
+          auto ctxSig = sugarDynCast<FnTypeGeneratorType>(type);
+          if (!ctxSig) {
+            if (auto trait = dyn_cast<TraitType>(type.extractMetaType())) {
+              if (auto expected = extractClosureSymbol(emitter.shared, trait)) {
+                ctxSig = emitter.shared.getClosureFnSigWithoutSelf(expected);
+              }
+            }
+          }
+          // At this point, if we still don't have the contextual type.
+          // It has to be thin in order to be emitted as a default PValue.
+          cv = lambda.emitAsCValue(emitter, ctxSig, true);
+        } else {
+          cv = emitter.emitExprCValue(initExpr, exprContext, type);
+        }
       }
 
       if (cv) {
@@ -1697,7 +1716,13 @@ ParseResult ParsedArgumentList::parseArgumentListAndEffects(ParserBase &p,
 
   // If the client supports function effects, parse them as well.
   // Parse other function effects.
-  while (p.getToken().isIdentifier()) {
+  while (true) {
+    bool isKeywordSelfConvention =
+        p.getToken().isAny(Token::kw_var, Token::kw_ref);
+    if ((!p.getToken().isIdentifier() && !isKeywordSelfConvention) ||
+        (isKeywordSelfConvention && p.getToken().isStartOfLine()))
+      break;
+
     SMLoc loc = p.getToken().getLoc();
     StringRef spelling = p.getTokenSpelling();
 
@@ -1707,6 +1732,37 @@ ParseResult ParsedArgumentList::parseArgumentListAndEffects(ParserBase &p,
             << spelling << "' was already specified; remove the duplicate";
       (effects.*setFn)(true);
     };
+
+    // A `self` convention belongs to a function type, which is the only place
+    // it selects the closure trait. A definition infers it from its captures,
+    // and a `thin` function type has no `self` argument.
+    if (auto convention = argConventionForName(spelling);
+        convention || isKeywordSelfConvention) {
+      if (kind == ArgListKind::kFnTypeArgList && !isThin) {
+        if (!convention)
+          p.emitError(loc, "a closure's `self` convention is 'imm', 'mut' or "
+                           "'deinit'; '")
+              << spelling << "' is not supported for closures";
+        else if (closureConvention)
+          p.emitError(loc, "closure convention was already specified; remove "
+                           "the duplicate");
+        else {
+          closureConvention = *convention;
+          closureConventionLoc = loc;
+        }
+      } else if (isThin) {
+        p.emitError(loc, "a `thin` function type has no `self` argument, so "
+                         "it has no closure convention");
+      } else {
+        p.emitError(loc, "a `self` convention can only be written on a "
+                         "function type; remove '")
+            << spelling << "' from the definition";
+      }
+      // `var` and `ref` are keywords, so the token is not always an
+      // identifier.
+      p.consumeToken();
+      continue;
+    }
 
     if (!isEffectKeywordOrWhere(spelling)) {
       // If this isn't a known effect, then it could be an error like a missing
@@ -1726,13 +1782,6 @@ ParseResult ParsedArgumentList::parseArgumentListAndEffects(ParserBase &p,
       handleEffect(&FnEffects::isThrows, &FnEffects::setThrows);
       p.consumeIdentifier();
 
-      // A "C" ABI function cannot propagate a Mojo error across the C boundary.
-      if (effects.isCABI()) {
-        p.emitError(loc) << "'abi(\"C\")' function may not be marked 'raises'; "
-                            "remove 'raises' or use 'abi(\"Mojo\")'";
-        return failure();
-      }
-
       // Parse a thrown type if specified.  Signatures can exist in function
       // declarations but also in function types like "def () raises X", so
       // we have to be careful about parsing the thing after 'raises' as a
@@ -1742,11 +1791,15 @@ ParseResult ParsedArgumentList::parseArgumentListAndEffects(ParserBase &p,
       // `parsePrimaryExpr` itself accepts.  Two exceptions:
       //   - Another effect keyword (`capturing`, `where`, ...) means there
       //     is no thrown type — the outer loop handles the next effect.
+      //   - A closure `self` convention (`imm`, `mut`, ...) is the same: the
+      //     outer loop consumes it as the type's convention, not a thrown type.
       //   - `{` starts a `raises {captures}` capture list, parsed later by
       //     `parseCaptureList`; it must not be consumed here as a set
       //     literal thrown type.
+      StringRef nextSpelling = p.getTokenSpelling();
       Token::Kind nextKind = p.getToken().getKind();
-      if (!isEffectKeywordOrWhere(p.getTokenSpelling()) &&
+      if (!isEffectKeywordOrWhere(nextSpelling) &&
+          !argConventionForName(nextSpelling) &&
           !p.getToken().isStartOfLine() && nextKind != Token::l_brace &&
           ParserBase::isPrimaryExprStart(nextKind)) {
         (void)p.parseExpression(thrownTypeExpr, /*stmtIndent=*/std::nullopt,
@@ -1782,45 +1835,16 @@ ParseResult ParsedArgumentList::parseArgumentListAndEffects(ParserBase &p,
       p.consumeIdentifier(); // consume 'abi'
       if (p.parseToken(Token::l_paren, "expected '(' after 'abi'"))
         return failure();
-      if (!p.getToken().is(Token::string)) {
-        p.emitError(p.getToken().getLoc(),
-                    "expected calling convention string after 'abi('");
-        return failure();
-      }
-      StringRef conv = p.getTokenSpelling(); // includes quotes: "\"C\""
-      // Strip the surrounding quotes to get the bare convention name.
-      StringRef convName =
-          conv.size() >= 2 ? conv.drop_front().drop_back() : conv;
-      if (!convName.equals_insensitive("C") &&
-          !convName.equals_insensitive("Mojo")) {
-        p.emitError(p.getToken().getLoc(), "unsupported calling convention ")
-            << conv << ", expected \"C\" or \"Mojo\"";
-        return failure();
-      }
-      bool isCABI = convName.equals_insensitive("C");
-      p.consumeToken(); // consume the string literal
-      if (p.parseToken(Token::r_paren,
-                       isCABI ? "expected ')' after 'abi(\"C\"'"
-                              : "expected ')' after 'abi(\"Mojo\"'"))
+      ExprNode *convExpr = nullptr;
+      if (p.parseExpression(convExpr) ||
+          p.parseToken(Token::r_paren, "expected ')' after 'abi' operand"))
         return failure();
       if (hasExplicitABI)
         p.emitError(
             loc, "'abi()' effect was already specified; remove the duplicate");
       hasExplicitABI = true;
-      if (isCABI) {
-        effects.setCABI(true);
 
-        // A "C" ABI function cannot propagate a Mojo error across the C
-        // boundary.
-        if (effects.isThrows()) {
-          p.emitError(loc)
-              << "'abi(\"C\")' function may not be marked 'raises'; "
-                 "remove 'raises' or use 'abi(\"Mojo\")'";
-          return failure();
-        }
-      }
-      // abi("Mojo") is the default Mojo calling convention — recorded as
-      // explicit but leaves the CABI bit unset.
+      abiExpr = convExpr;
       continue; // tokens already consumed; skip bottom p.consumeIdentifier()
     } else {
       assert((spelling == "where" || spelling == "__accesses") &&
@@ -1828,7 +1852,15 @@ ParseResult ParsedArgumentList::parseArgumentListAndEffects(ParserBase &p,
       break;
     }
 
-    p.consumeIdentifier();
+    // `var` and `ref` reach here as keywords, not identifiers.
+    p.consumeToken();
+  }
+
+  if (isThin && closureConvention) {
+    p.emitError(closureConventionLoc,
+                "a `thin` function type has no `self` argument, so it has no "
+                "closure convention");
+    closureConvention.reset();
   }
 
   return success();
@@ -2639,6 +2671,10 @@ static void typeCheckResult(ParsedArgument resultArg, DefASTDecl *fnDecl,
           parsedArg.kgenConvention == ArgConvention::MutRef)
         continue;
 
+      // An untyped argument of a partially typed lambda has no origin yet.
+      if (isa<UnresolvedType>(fullType))
+        continue;
+
       // The argument is only a potential problem if it is generic that might
       // expand to a RegisterPassable type.
       auto refType = cast<RefType>(fullType);
@@ -2822,6 +2858,70 @@ static const ExprNode *getAccessPathRoot(const ExprNode *expr) {
   return isa<DeclRefNode>(expr) || expr->kind == ExprNode::kSelfLiteral
              ? expr
              : nullptr;
+}
+
+namespace {
+/// Mirrors the `_value` of each `CallingConvention` in the standard library.
+enum class CallingConvention : int64_t { Mojo = 0, C = 1 };
+} // namespace
+
+void TypeCheckedFnSignature::resolveABIExpr(IREmitter &typeEmitter) {
+  SharedState &shared = paramList.shared;
+  const ExprNode *expr = argList.abiExpr;
+  SMLoc loc = expr->getLoc();
+
+  // The contextual type is what lets the operand be written as `.c`, and
+  // converts the "C" and "Mojo" string literals.
+  ASTType convType =
+      shared.lookupBuiltinType("CallingConvention", paramList.declScope, loc);
+  if (convType.isTypeCheckErrorType())
+    return;
+
+  TypeCheckedParamList::DeferredTypingScope deferredTypingScope(paramList,
+                                                                &typeEmitter);
+  PValue pvalue = typeEmitter.emitExprPValue(expr, EC_ABI, convType);
+  if (!pvalue)
+    return;
+
+  // `CallingConvention` holds an `Int`, which is a SIMD scalar, so the value
+  // sits two fields deep. The first read leaves a rebind wrapper.
+  TypedAttr boxed =
+      ASTType::extractStructField(pvalue.get(), "_value", loc, shared);
+  if (!boxed)
+    return;
+  TypedAttr value = ASTType::extractStructField(stripIdentityWrappers(boxed),
+                                                "_mlir_value", loc, shared);
+  if (!value)
+    return;
+
+  // The convention is part of the function type, so it must be known here.
+  std::optional<int64_t> conv;
+  if (auto simd = sugarDynCastIfPresent<SIMDAttr>(value);
+      simd && simd.getValues().size() == 1 &&
+      simd.getValues().front().getDType().isIntLike())
+    conv = simd.getValues().front().getIntVal().getExtValue();
+  if (!conv) {
+    shared.emitError(loc)
+        << "'abi()' operand must fold to a concrete CallingConvention; the "
+           "calling convention is part of the function type and cannot "
+           "depend on a parameter";
+    return;
+  }
+
+  switch (static_cast<CallingConvention>(*conv)) {
+  case CallingConvention::Mojo:
+    return;
+  case CallingConvention::C:
+    argList.effects.setCABI(true);
+    // A "C" ABI function cannot propagate a Mojo error across the C boundary.
+    if (argList.effects.isThrows())
+      shared.emitError(loc)
+          << "'abi(\"C\")' function may not be marked 'raises'; remove "
+             "'raises' or use 'abi(\"Mojo\")'";
+    return;
+  }
+  shared.emitError(loc) << "'abi()' operand " << std::to_string(*conv)
+                        << " is not a CallingConvention; use '.c' or '.mojo'";
 }
 
 /// Type check the source access specifications in `argList.refinedAccesses`
@@ -3136,6 +3236,9 @@ TypeCheckedFnSignature::TypeCheckedFnSignature(TypeCheckedParamList &paramList,
            "automatically with no observable effect";
     fnInfo = SpecialFunctionInfo();
   }
+
+  if (argList.abiExpr)
+    resolveABIExpr(typeEmitter);
 
   // Resolve all argument types, generating type check error types for any types
   // that could not be correctly resolved.

@@ -123,6 +123,11 @@ def register_all_models() -> None:
         ),
         _LazyArch("DFlashDraftModel", ".dflash_llama3", "dflash_llama_arch"),
         _LazyArch(
+            "DFlashDraftModel_ModuleV3",
+            ".dflash_llama3",
+            "dflash_llama_modulev3_arch",
+        ),
+        _LazyArch(
             "DFlash2BeamDraftModel",
             ".dflash2_beam_modulev3",
             "dflash2_beam_modulev3_draft_arch",
@@ -182,6 +187,11 @@ def register_all_models() -> None:
             "DSparkDraftModel", ".dspark_draft", "dspark_speculators_draft_arch"
         ),
         _LazyArch(
+            "DSparkDraftModel_ModuleV3",
+            ".dspark_draft",
+            "dspark_speculators_draft_modulev3_arch",
+        ),
+        _LazyArch(
             "DiffusionGemmaForBlockDiffusion",
             ".diffusion_gemma",
             "diffusion_gemma_arch",
@@ -213,21 +223,6 @@ def register_all_models() -> None:
             ".flux2_modulev3",
             "flux2_modulev3_arch",
         ),
-        _LazyArch(
-            "Gemma3ForCausalLM_ModuleV3",
-            ".gemma3_modulev3",
-            "gemma3_modulev3_arch",
-        ),
-        _LazyArch(
-            "Gemma3ForConditionalGeneration",
-            ".gemma3multimodal",
-            "gemma3_multimodal_arch",
-        ),
-        _LazyArch(
-            "Gemma3ForConditionalGeneration_ModuleV3",
-            ".gemma3_modulev3",
-            "gemma3_multimodal_modulev3_arch",
-        ),
         _LazyArch("Gemma4ForConditionalGeneration", ".gemma4", "gemma4_arch"),
         _LazyArch(
             "Gemma4UnifiedForConditionalGeneration",
@@ -241,7 +236,7 @@ def register_all_models() -> None:
         ),
         _LazyArch(
             "Gemma4AssistantForCausalLM_ModuleV3",
-            ".gemma4_assistant_modulev3",
+            ".gemma4_modulev3",
             "gemma4_assistant_modulev3_arch",
         ),
         _LazyArch(
@@ -521,11 +516,6 @@ def register_all_models() -> None:
             "Qwen3ForCausalLM", ".qwen3_embedding", "qwen3_embedding_arch"
         ),
         _LazyArch(
-            "Qwen3ForCausalLM_ModuleV3",
-            ".qwen3_embedding_modulev3",
-            "qwen3_embedding_modulev3_arch",
-        ),
-        _LazyArch(
             "Qwen3VLForConditionalGeneration", ".qwen3vl_moe", "qwen3vl_arch"
         ),
         _LazyArch(
@@ -558,10 +548,10 @@ def register_all_models() -> None:
             raise
     else:
         for name, module, symbol in max_contrib.LAZY_ARCHITECTURES:
-            PIPELINE_REGISTRY.register_lazy(name, module, symbol)
+            PIPELINE_REGISTRY._register_builtin_lazy(name, module, symbol)
 
     for entry in lazy_architectures:
-        PIPELINE_REGISTRY.register_lazy(
+        PIPELINE_REGISTRY._register_builtin_lazy(
             entry.name,
             entry.module,
             entry.symbol,

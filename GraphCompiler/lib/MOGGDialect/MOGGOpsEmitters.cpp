@@ -3023,10 +3023,18 @@ LogicalResult AsyncUnpackOp::emitMojo(EmitMojoState &state) {
 
     // The graph's device is static, so type the context by it instead of
     // leaving every consumer to cast.
+    llvm::StringRef mojoTarget = state.getMojoTargetFor(context.getDevice());
     MojoValue asyncUnpackFunc{kFnUnpackDeviceCtx};
     MojoValue deviceKind = MojoValue(context.getDevice().getLabel()).quote();
-    unpackedValue =
-        asyncUnpackFunc[{deviceKind}]({state.getMojoValueFor((input))});
+    if (!mojoTarget.empty()) {
+      // The device's driver plugin names its target, so the context type
+      // never depends on `default_accelerator()`.
+      unpackedValue = asyncUnpackFunc[{deviceKind, MojoValue(mojoTarget)()}](
+          {state.getMojoValueFor(input)});
+    } else {
+      unpackedValue =
+          asyncUnpackFunc[{deviceKind}]({state.getMojoValueFor((input))});
+    }
 
   } else if (isa<MGP::ContextType>(inputType)) {
 
@@ -3546,8 +3554,8 @@ LogicalResult CallShapeOp::emitMojo(EmitMojoState &state) {
     return emitError() << "Failed to infer all the kernel parameters: "
                        << maybeParams.takeError();
 
-  // A shape function returns a `Coord` or a legacy `IndexList`;
-  // `shape_func_result` gives either the `!mogg.shape_func_result` form.
+  // `shape_func_result` erases the static dims of the shape function's
+  // `Coord` to give the `!mogg.shape_func_result` form.
   MojoValue shapeFn(getCallee());
   MojoValue shape =
       shapeFn[maybeParams->structParameters][maybeParams->functionParameters](

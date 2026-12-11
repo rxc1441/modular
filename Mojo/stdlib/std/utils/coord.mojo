@@ -18,6 +18,7 @@ from std.reflection import reflect
 from std.collections import Array
 from std.utils import IndexList
 from std.math.uutils import umod, ufloordiv
+from std.memory import MutOpaquePointer
 
 
 trait CoordLike(
@@ -217,10 +218,10 @@ struct Coord[*Ts: CoordLike](CoordLike, DevicePassable, Sized, Writable):
     comptime is_tuple = True
     """True, indicating this is a tuple type."""
 
-    comptime all_dims_known = _AllStatic[*Self.Ts]
+    comptime all_dims_known = _all_static[*Self.Ts]
     """True if all dimensions are statically known at compile time."""
 
-    comptime static_product = _StaticProduct[*Self.Ts]
+    comptime static_product = _static_product[*Self.Ts]
     """The product of all static dimensions, or -1 if any are dynamic."""
 
     comptime rank = Self.Ts.length
@@ -248,7 +249,7 @@ struct Coord[*Ts: CoordLike](CoordLike, DevicePassable, Sized, Writable):
         rank: Int, dtype: DType
     ](
         out self: Coord[
-            *TypeList.splat[Trait=CoordLike, rank, Scalar[dtype]]()
+            *TypeList.Splat[Trait=CoordLike, rank, Scalar[dtype]]()
         ],
         index_list: IndexList[rank, element_type=dtype],
     ):
@@ -272,7 +273,7 @@ struct Coord[*Ts: CoordLike](CoordLike, DevicePassable, Sized, Writable):
         rank: Int, dtype: DType
     ](
         out self: Coord[
-            *TypeList.splat[Trait=CoordLike, rank, Scalar[dtype]]()
+            *TypeList.Splat[Trait=CoordLike, rank, Scalar[dtype]]()
         ],
         array: Array[Scalar[dtype], rank],
     ):
@@ -493,7 +494,7 @@ struct Coord[*Ts: CoordLike](CoordLike, DevicePassable, Sized, Writable):
     def concat[
         *OtherTypes: CoordLike
     ](var self, var other: Coord[*OtherTypes]) -> Coord[
-        *TypeList._concat[Self.Ts.values, OtherTypes.values]()
+        *TypeList._Concat[Self.Ts.values, OtherTypes.values]()
     ]:
         """Concatenate this `Coord` with another.
 
@@ -509,7 +510,7 @@ struct Coord[*Ts: CoordLike](CoordLike, DevicePassable, Sized, Writable):
         return {
             rebind[
                 _RegTuple[
-                    *TypeList._concat[
+                    *TypeList._Concat[
                         Self.Ts.values,
                         OtherTypes.values,
                     ](),
@@ -1199,11 +1200,11 @@ def dyn_coord[
 ](
     var values: Tuple[*Ts],
     out result: Coord[
-        *TypeList.splat[
+        *TypeList.Splat[
             Trait=CoordLike, type_of(values).__len__(), Scalar[dtype]
         ]()
     ],
-) where _AllEqual[Int, *Ts]:
+) where _all_equal[Int, *Ts]:
     """Create a `Coord` from a tuple of integers with specified dtype.
 
     Parameters:
@@ -1237,7 +1238,7 @@ Returns:
 
 
 comptime DynamicCoord[dtype: DType, size: Int] = Coord[
-    *TypeList.splat[Trait=CoordLike, size, Scalar[dtype]]()
+    *TypeList.Splat[Trait=CoordLike, size, Scalar[dtype]]()
 ]
 """
 Create a Coord full of `size` dynamic elements with `dtype`.
@@ -1251,7 +1252,7 @@ Returns:
 """
 
 comptime StaticCoord[value: Int, size: Int] = Coord[
-    *TypeList.splat[Trait=CoordLike, size, ComptimeInt[value]]()
+    *TypeList.Splat[Trait=CoordLike, size, ComptimeInt[value]]()
 ]
 """
 Create a Coord full of `size` static elements.
@@ -1267,10 +1268,10 @@ Returns:
 
 comptime _FlattenOnceMapper[
     T: CoordLike,
-]: TypeList.of[Trait=CoordLike]()._mlir_type = T._ParamListType
+]: TypeList.Of[Trait=CoordLike]()._mlir_type = T._ParamListType
 
-comptime _FlattenOnce[*Ts: CoordLike] = TypeList._concat[
-    *Ts.map_to_values[_FlattenOnceMapper]()
+comptime _FlattenOnce[*Ts: CoordLike] = TypeList._Concat[
+    *Ts.MapToValues[_FlattenOnceMapper]()
 ]()
 """Peels one level of Coord nesting from a variadic type list.
 
@@ -1351,47 +1352,47 @@ def _get_flattened[
     return _get_flattened_helper[flat_idx, 0, 0](tuple)
 
 
-comptime _IsStaticPredicate[T: CoordLike] = T.is_static_value
+comptime _is_static_predicate[T: CoordLike] = T.is_static_value
 
-comptime _IsNotTuplePredicate[T: CoordLike] = not T.is_tuple
+comptime _is_not_tuple_predicate[T: CoordLike] = not T.is_tuple
 
-comptime _IsFlat[*Ts: CoordLike] = Ts.all[_IsNotTuplePredicate,]()
+comptime _is_flat[*Ts: CoordLike] = Ts.all[_is_not_tuple_predicate,]()
 """True iff no element in the variadic is a tuple. Single-pass; lets
-`_AllStatic` / `_StaticProduct` skip the multi-pass `_Flattened` rewrite
+`_all_static` / `_static_product` skip the multi-pass `_Flattened` rewrite
 on the (typical) flat path."""
 
 
-comptime _AllStaticFlat[*Ts: CoordLike] = Ts.all[_IsStaticPredicate,]()
+comptime _all_static_flat[*Ts: CoordLike] = Ts.all[_is_static_predicate,]()
 
 
-comptime _AllStatic[*Ts: CoordLike] = _AllStaticFlat[*Ts] if _IsFlat[
+comptime _all_static[*Ts: CoordLike] = _all_static_flat[*Ts] if _is_flat[
     *Ts
-] else _AllStaticFlat[*_Flattened[*Ts]]
+] else _all_static_flat[*_Flattened[*Ts]]
 """True iff every leaf element in the (possibly nested) variadic is a
 compile-time-known dim."""
 
-comptime _AllEqualPredicate[T1: AnyType, T2: type_of(T1)] = T1 == T2
+comptime _all_equal_predicate[T1: AnyType, T2: type_of(T1)] = T1 == T2
 
-comptime _AllEqual[T: AnyType, *Ts: AnyType] = Ts.all[
-    _AllEqualPredicate[T, _],
+comptime _all_equal[T: AnyType, *Ts: AnyType] = Ts.all[
+    _all_equal_predicate[T, _],
 ]()
 
-comptime _StaticProductReducer[
+comptime _static_product_reducer[
     prev: Int,
     T: CoordLike,
 ] = prev * T.static_value
 
-comptime _StaticProductFlat[*Ts: CoordLike] = Ts.reduce[
+comptime _static_product_flat[*Ts: CoordLike] = Ts.reduce[
     1,
-    _StaticProductReducer,
+    _static_product_reducer,
 ]
 
 
-comptime _StaticProduct[*Ts: CoordLike] = _StaticProductFlat[*Ts] if _IsFlat[
+comptime _static_product[*Ts: CoordLike] = _static_product_flat[
     *Ts
-] else _StaticProductFlat[*_Flattened[*Ts]]
+] if _is_flat[*Ts] else _static_product_flat[*_Flattened[*Ts]]
 """Compile-time product of all leaf dimensions in the (possibly nested)
-variadic. Caller should gate on `_AllStatic` first — a dynamic leaf
+variadic. Caller should gate on `_all_static` first — a dynamic leaf
 (`static_value == -1`) makes the product meaningless."""
 
 comptime _IntToComptimeIntMapper[
@@ -1399,7 +1400,7 @@ comptime _IntToComptimeIntMapper[
 ]: CoordLike = ComptimeInt[idx]
 
 
-comptime _IntToComptimeInt[*values: Int] = values.map_to_type[
+comptime _IntToComptimeInt[*values: Int] = values.MapToType[
     _IntToComptimeIntMapper
 ]()
 
@@ -1418,7 +1419,7 @@ comptime _CoordReplaceAtTabulator[
 
 comptime _CoordReplaceAt[
     Ts: TypeList[Trait=CoordLike, ...], at: Int, T: CoordLike
-] = TypeList.tabulate[
+] = TypeList.Tabulate[
     Ts.length,
     _CoordReplaceAtTabulator[Ts, at, T, idx=_],
 ]()
@@ -1440,7 +1441,7 @@ All elements (ComptimeInt, Scalar of any dtype) are converted to Scalar[dtype].
 
 comptime _CoordToDynamic[
     dtype: DType, Ts: TypeList[Trait=CoordLike, ...]
-] = Ts.map[_CoordToDynamicMapper[dtype, _]]()
+] = Ts.Map[_CoordToDynamicMapper[dtype, _]]()
 """Converts a variadic of CoordLike types to all Scalar[dtype].
 All elements are converted to Scalar[dtype], regardless of their original type.
 
@@ -1449,8 +1450,8 @@ Example:
     ```mojo
     from std.utils.coord import _CoordToDynamic, ComptimeInt, CoordLike
     # All elements become Int64
-    comptime types = _CoordToDynamic[.int64, TypeList.of[Trait=CoordLike, ComptimeInt[3], Int32, ComptimeInt[5]]()]
-    # types is equivalent to TypeList.of[Trait=CoordLike, Int64, Int64, Int64]()
+    comptime types = _CoordToDynamic[.int64, TypeList.Of[Trait=CoordLike, ComptimeInt[3], Int32, ComptimeInt[5]]()]
+    # types is equivalent to TypeList.Of[Trait=CoordLike, Int64, Int64, Int64]()
     ```
 """
 
@@ -1474,7 +1475,7 @@ Scalar types become Scalar[dtype]. Nested Coord types become
 Coord[Scalar[dtype], ...] preserving one level of nesting.
 """
 
-comptime _NestedDynamicCoord[dtype: DType, *Ts: CoordLike] = Ts.map[
+comptime _NestedDynamicCoord[dtype: DType, *Ts: CoordLike] = Ts.Map[
     _NestedDynamicCoordMapper[dtype, _]
 ]()
 """Converts a variadic of CoordLike types to dynamic types preserving nesting.
@@ -1514,7 +1515,7 @@ comptime _DeepDynamicCoordMapper2[
     dtype
 ]
 
-comptime _DeepDynamicCoord2[dtype: DType, *Ts: CoordLike] = Ts.map[
+comptime _DeepDynamicCoord2[dtype: DType, *Ts: CoordLike] = Ts.Map[
     _DeepDynamicCoordMapper2[dtype, _]
 ]()
 """Converts CoordLike types to dynamic types preserving up to 2 levels of nesting."""
@@ -1529,7 +1530,7 @@ comptime _DeepDynamicCoordMapper3[
     dtype
 ]
 
-comptime _DeepDynamicCoord3[dtype: DType, *Ts: CoordLike] = Ts.map[
+comptime _DeepDynamicCoord3[dtype: DType, *Ts: CoordLike] = Ts.Map[
     _DeepDynamicCoordMapper3[dtype, _]
 ]()
 """Converts CoordLike types to dynamic types preserving up to 3 levels of nesting."""
@@ -1545,7 +1546,7 @@ comptime _DeepDynamicCoordMapper4[
 ]
 
 
-comptime _DeepDynamicCoord4[dtype: DType, *Ts: CoordLike] = Ts.map[
+comptime _DeepDynamicCoord4[dtype: DType, *Ts: CoordLike] = Ts.Map[
     _DeepDynamicCoordMapper4[dtype, _]
 ]()
 """Converts CoordLike types to dynamic types preserving up to 4 levels of nesting."""
@@ -1599,7 +1600,7 @@ comptime _Idx2CrdResultTypes[
     IdxType: CoordLike,
     StrideTypes: TypeList[Trait=CoordLike, ...],
     ShapeTypes: TypeList[Trait=CoordLike, ...],
-] = TypeList.tabulate[
+] = TypeList.Tabulate[
     Trait=CoordLike,
     ShapeTypes.length,
     _Idx2CrdResultTabulator[out_dtype, IdxType, StrideTypes, ShapeTypes, ...],
@@ -1615,8 +1616,8 @@ For each dimension:
 Example:
     ```mojo
     from std.utils.coord import _Idx2CrdResultTypes, ComptimeInt, CoordLike
-    comptime stride_t = TypeList.of[Trait=CoordLike, ComptimeInt[4], ComptimeInt[4], ComptimeInt[1]]()
-    comptime shape_t = TypeList.of[Trait=CoordLike, ComptimeInt[3], ComptimeInt[1], ComptimeInt[4]]()
+    comptime stride_t = TypeList.Of[Trait=CoordLike, ComptimeInt[4], ComptimeInt[4], ComptimeInt[1]]()
+    comptime shape_t = TypeList.Of[Trait=CoordLike, ComptimeInt[3], ComptimeInt[1], ComptimeInt[4]]()
     comptime types = _Idx2CrdResultTypes[.int64, Int64, stride_t, shape_t]
     ```
 """
@@ -1699,16 +1700,7 @@ struct _RegTuple[*Ts: CoordLike](
         Returns:
             A reference to the specified element.
         """
-        # Return a reference to an element at the specified index, propagating
-        # mutability of self.
-        var storage_kgen_ptr = Pointer(to=self._mlir_value)._get_kgen_pointer()
-
-        # KGenPointer to the element.
-        var elt_kgen_ptr = __mlir_op.`kgen.struct.gep`[
-            index=idx.__mlir_index__(),
-            _type=Pointer[Self.Ts[idx]]._mlir_type,
-        ](storage_kgen_ptr)
-        return Pointer[_, origin_of(self)](_mlir_value=elt_kgen_ptr)[]
+        return rebind[Self.Ts[idx]](__struct_field_ref(idx, self._mlir_value))
 
     @inline(.nodebug)
     def __init__[*ElementTypes: CoordLike](out self: _RegTuple[*ElementTypes]):
@@ -1762,7 +1754,7 @@ struct _RegTuple[*Ts: CoordLike](
         self,
         other: _RegTuple[*OtherTypes],
         out result: _RegTuple[
-            *TypeList._concat[Self.Ts.values, OtherTypes.values]()
+            *TypeList._Concat[Self.Ts.values, OtherTypes.values]()
         ],
     ):
         """Return a new tuple that concatenates this tuple with another.
@@ -1847,7 +1839,7 @@ comptime _MultiplyTabulator[
 comptime _Multiply[
     Lhs: TypeList[Trait=CoordLike, ...],
     Rhs: TypeList[Trait=CoordLike, ...],
-] = TypeList.tabulate[
+] = TypeList.Tabulate[
     Trait=CoordLike,
     Lhs.length,
     _MultiplyTabulator[Lhs, Rhs, ...],
@@ -1867,7 +1859,7 @@ comptime _MultiplyByScalarMapper[
 comptime _MultiplyByScalar[
     Types: TypeList[Trait=CoordLike, ...],
     scalar: Int,
-] = Types.map[
+] = Types.Map[
     _MultiplyByScalarMapper[scalar=scalar, ...],
 ]()
 """Multiply each element in Types by a scalar value.
@@ -1898,7 +1890,7 @@ comptime _DivideTabulator[
 comptime _Divide[
     Lhs: TypeList[Trait=CoordLike, ...],
     Rhs: TypeList[Trait=CoordLike, ...],
-] = TypeList.tabulate[
+] = TypeList.Tabulate[
     Trait=CoordLike,
     Lhs.length,
     _DivideTabulator[Lhs, Rhs, ...],
@@ -1922,7 +1914,7 @@ comptime _CeilDivTabulator[
 comptime _CeilDiv[
     Lhs: TypeList[Trait=CoordLike, ...],
     Rhs: TypeList[Trait=CoordLike, ...],
-] = TypeList.tabulate[
+] = TypeList.Tabulate[
     Trait=CoordLike,
     Lhs.length,
     _CeilDivTabulator[Lhs, Rhs, ...],
@@ -1934,7 +1926,7 @@ comptime _CoordCastMapper[
 """Maps dynamic scalar elements to `Scalar[dtype]`, preserving static ones."""
 
 
-comptime _CoordCast[dtype: DType, Ts: TypeList[Trait=CoordLike, ...]] = Ts.map[
+comptime _CoordCast[dtype: DType, Ts: TypeList[Trait=CoordLike, ...]] = Ts.Map[
     _CoordCastMapper[dtype, _]
 ]()
 """Computes the result element types for `Coord.cast[dtype]()`."""

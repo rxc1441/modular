@@ -16,6 +16,7 @@ Loads a HAL plugin shared library and resolves all required function pointers
 from the M_driver_* C API.
 """
 
+from std.atomic import Atomic
 from std.collections import OptionalReg
 
 from std.ffi import (
@@ -27,12 +28,21 @@ from std.ffi import (
 )
 
 from std.memory import (
+    alloc,
+    Allocation,
+    dealloc,
     ImmPointer,
+    Layout,
     MutPointer,
     OpaquePointer,
+    OwnedPointer,
     Pointer,
     MaybeUninit,
+    ThinAllocation,
 )
+from std.os import abort
+from std.reflection import reflect
+from std.utils.lock import BlockingScopedLock, BlockingSpinLock
 
 from .status import (
     STATUS_SUCCESS,
@@ -44,6 +54,179 @@ from .status import (
 
 from .plugins import *
 from .plugin_spec import DriverPluginEntry
+from .kernel_args import UntypedKernelArgsSpan
+from max.gpu.host import LaunchAttribute
+
+
+def raise_on_error(
+    driver: RawDriver, status: PluginResultCode, what: StaticString
+) raises HALError:
+    """Raises the driver's message for `status` unless it is a success.
+
+    Args:
+        driver: The driver that returned `status`.
+        status: The status of a plugin call.
+        what: The action that failed, to complete "failed to ...".
+
+    Raises:
+        If `status` is not `STATUS_SUCCESS`.
+    """
+    if status != STATUS_SUCCESS:
+        var err = driver.get_status_message(status)
+        raise HALError(
+            err.status, message=String(t"failed to {what}: {err.message}")
+        )
+
+
+struct _ExtensionEntry(Movable):
+    """One extension set a driver built, with its type erased."""
+
+    var name: StaticString
+    var storage: ThinAllocation[NoneType]
+    var destroy: def(var storage: ThinAllocation[NoneType]) thin -> None
+
+    def __init__[
+        E: HALPluginConstructable
+    ](out self, var allocation: Allocation[E, alignment=_]):
+        """Takes ownership of an allocation that holds an extension set.
+
+        Parameters:
+            E: The extension set type.
+
+        Args:
+            allocation: Storage holding an initialized `E`, which this entry
+                destroys and frees.
+        """
+
+        def destroy(var storage: ThinAllocation[NoneType]):
+            var typed = ThinAllocation[E](
+                unsafe_owned_ptr=storage^.unsafe_leak().unsafe_bitcast[E]()
+            )
+            typed.unsafe_ptr().unsafe_deinit_pointee()
+            dealloc(typed^.unsafe_with_layout(Layout[E].single()))
+
+        self.name = reflect[E].name()
+        self.storage = ThinAllocation[NoneType](
+            unsafe_owned_ptr=allocation
+            ^.into_thin().unsafe_leak().unsafe_bitcast[NoneType]()
+        )
+        self.destroy = destroy
+
+    def __deinit__(deinit self):
+        self.destroy(self.storage^)
+
+
+comptime _EXTENSION_CAPACITY = 8
+
+
+struct _ExtensionCache(Movable):
+    """The extension sets built for one loaded plugin, at most one per type.
+
+    A driver's sets all come from its own library, so the cache lives on the
+    driver, not in the `Device` and `Context` values that need a set.
+
+    Readers take no lock. Entries are only appended, into storage that never
+    moves, and `count` publishes each one after it is written. Builders hold
+    `lock`.
+    """
+
+    var lock: BlockingSpinLock
+    var count: Atomic[Int64]
+    var entries: List[_ExtensionEntry]
+
+    def __init__(out self):
+        self.lock = BlockingSpinLock()
+        self.count = Atomic[Int64](0)
+        # TODO(MSTDL-3299): A driver builds a few sets at most. A driver that
+        # needs more than `_EXTENSION_CAPACITY` needs a larger capacity.
+        self.entries = List[_ExtensionEntry](capacity=_EXTENSION_CAPACITY)
+
+    def _index_of(ref self, name: StaticString) -> Int:
+        """Returns the index of the published set named `name`, or -1."""
+        var published = Int(self.count.load[ordering=.acquire]())
+        var entries = self.entries.unsafe_ptr()
+        for i in range(published):
+            if entries[unsafe_offset=i].name == name:
+                return i
+        return -1
+
+    def _set[
+        origin: MutOrigin, //, E: HALPluginConstructable
+    ](ref[origin] self, index: Int) -> ref[ImmOrigin(origin)] E:
+        """Returns the published set at `index`, as an `E`."""
+        return (
+            self.entries.unsafe_ptr()[unsafe_offset=index]
+            .storage.unsafe_ptr()
+            .unsafe_bitcast[E]()
+            .as_imm()
+            .unsafe_origin_cast[ImmOrigin(origin)]()[]
+        )
+
+    def get[
+        origin: MutOrigin, //, E: HALPluginConstructable
+    ](ref[origin] self) -> ref[ImmOrigin(origin)] E:
+        """Returns the set of type `E`, which must have been built.
+
+        Parameters:
+            origin: The origin of the borrow of `self`, inferred at the call
+                site.
+            E: The extension set type.
+
+        Returns:
+            The set.
+        """
+        comptime name = reflect[E].name()
+        var index = self._index_of(name)
+        if index < 0:
+            abort(t"the extension set {name} was never built for this driver")
+        return self._set[E](index)
+
+    def get_or_build[
+        origin: MutOrigin, //, E: HALPluginConstructable
+    ](
+        ref[origin] self, lib: OwnedDLHandle, so_path: StringSpan
+    ) raises HALError -> ref[ImmOrigin(origin)] E:
+        """Returns the set of type `E`, building it from `lib` if needed.
+
+        Parameters:
+            origin: The origin of the borrow of `self`, inferred at the call
+                site.
+            E: The extension set type.
+
+        Args:
+            lib: The plugin library.
+            so_path: The plugin's path, for error messages.
+
+        Returns:
+            The set.
+
+        Raises:
+            If the plugin exports only part of a capability group.
+        """
+        comptime name = reflect[E].name()
+        var index = self._index_of(name)
+        if index < 0:
+            with BlockingScopedLock(self.lock):
+                # Another thread may have built it while this one waited.
+                index = self._index_of(name)
+                if index < 0:
+                    if len(self.entries) == _EXTENSION_CAPACITY:
+                        abort(
+                            t"a driver built more than {_EXTENSION_CAPACITY}"
+                            t" extension sets"
+                        )
+                    var box = alloc(Layout[E].single())
+                    try:
+                        box.unsafe_ptr().unsafe_write(E(lib, so_path))
+                    except e:
+                        dealloc(box^)
+                        raise e^
+                    self.entries.append(_ExtensionEntry(box^))
+                    index = len(self.entries) - 1
+                    self.count.store[ordering=.release](
+                        Int64(len(self.entries))
+                    )
+        return self._set[E](index)
 
 
 @fieldwise_init
@@ -56,6 +239,10 @@ struct RawDriver(Movable):
     # a DriverHandle or indirect through the ownership hierarchy
     # to obtain it.
     var _driver_handle: DriverHandle
+
+    # Built lazily, through the pointer, because a `RawDriver` is shared
+    # immutably.
+    var _extension_cache: OwnedPointer[_ExtensionCache]
 
     @staticmethod
     def load(entry: DriverPluginEntry) raises HALError -> Self:
@@ -78,7 +265,7 @@ struct RawDriver(Movable):
             so_path=entry.path,
         )
         var driver_handle = raw._create_init_driver()
-        return RawDriver(raw^, driver_handle)
+        return RawDriver(raw^, driver_handle, OwnedPointer(_ExtensionCache()))
 
     def __deinit__(deinit self):
         # Move `_plugin` into a local so its `OwnedDLHandle` stays alive
@@ -90,6 +277,24 @@ struct RawDriver(Movable):
         if status != STATUS_SUCCESS:
             print("warning: driver destroy failed with status:", status)
         _ = plugin^
+
+    def _unsafe_mut_extension_cache(
+        imm self,
+    ) -> ref[
+        origin_of(self._extension_cache).unsafe_mut_cast[True]()
+    ] _ExtensionCache:
+        """Returns the extension cache, mutably.
+
+        SAFETY: The cache is the one mutable part of a driver that is
+        otherwise shared immutably. Its methods hold `lock` for every access.
+        """
+        return (
+            self._extension_cache.ptr()
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[
+                origin_of(self._extension_cache).unsafe_mut_cast[True]()
+            ]()[]
+        )
 
     # TODO: `HALFunction` should, eventually, be able to
     # do the vast majority of this automagically with a _partially_ bound
@@ -468,11 +673,14 @@ struct RawDriver(Movable):
 
     def get_device_property_string[
         origin: MutOrigin, //, name: StringLiteral
-    ](self, device: DeviceHandle, buf: Pointer[Int8, origin]) raises HALError:
+    ](self, device: DeviceHandle, buf: MutSpan[c_char, origin]) raises HALError:
         """Queries a string-valued device property into a caller-supplied
         buffer of at least 256 bytes."""
+        debug_assert(len(buf) >= 256)
         var status = self._raw.base.device_property.get()(
-            device, name.as_c_string_span(), buf.unsafe_bitcast[NoneType]()
+            device,
+            name.as_c_string_span(),
+            buf.unsafe_ptr().unsafe_bitcast[NoneType](),
         )
         if status != STATUS_SUCCESS:
             var err = self.get_status_message(status)
@@ -923,48 +1131,27 @@ struct RawDriver(Movable):
             )
 
     def execute_function[
-        args_origin: ImmOrigin, //
+        attributes_origin: ImmOrigin
     ](
         self,
         queue: QueueHandle,
         func: FunctionHandle,
-        grid: Tuple[UInt32, UInt32, UInt32],
-        block: Tuple[UInt32, UInt32, UInt32],
-        args: Pointer[mut=True, OpaquePointer[args_origin], _],
-        arg_sizes: ImmPointer[UInt64, _],
-        num_args: UInt32,
-        shared_mem_bytes: UInt32 = 0,
-        attributes: OptionalReg[OpaquePointer[MutUntrackedOrigin]] = None,
-        num_attributes: UInt32 = 0,
+        gpu_config: M_driver_queue_execute_config_gpu[attributes_origin],
+        args: UntypedKernelArgsSpan,
     ) raises HALError:
-        var config = M_driver_queue_execute_config[MutUntrackedOrigin](
+        var config = M_driver_queue_execute_config(
             mode=M_driver_queue_execute_mode.GPU,
             config=UnsafeUnion[
-                M_driver_queue_execute_config_gpu[MutUntrackedOrigin]
-            ](
-                M_driver_queue_execute_config_gpu[MutUntrackedOrigin](
-                    grid=M_driver_dim(x=grid[0], y=grid[1], z=grid[2]),
-                    block=M_driver_dim(x=block[0], y=block[1], z=block[2]),
-                    shared_mem_bytes=shared_mem_bytes,
-                    attributes=attributes,
-                    num_attributes=num_attributes,
-                )
-            ),
+                M_driver_queue_execute_config_gpu[attributes_origin]
+            ](gpu_config),
         )
         var status = self._raw.base.queue_execute.get()(
             queue,
             func,
             Pointer(to=config),
-            # TODO(MSTDL-1904): Do backends really need these to be mutable? I
-            #   hope none are mutating kernel arguments. For each backend, none
-            #   specifically say they mutate these, and the API docs frequently
-            #   imply they simply copy these values, but the C function
-            #   signatures also don't specifically *promise* they're `const`.
-            args.unsafe_mut_cast[True]().unsafe_bitcast[
-                OpaquePointer[MutUntrackedOrigin]
-            ](),
-            arg_sizes.unsafe_mut_cast[True](),
-            num_args,
+            args.addrs,
+            args.sizes,
+            args.num_args,
         )
         if status != STATUS_SUCCESS:
             var err = self.get_status_message(status)

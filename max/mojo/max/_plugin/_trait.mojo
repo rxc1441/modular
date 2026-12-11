@@ -20,7 +20,7 @@ from std.reflection import SourceLocation
 from std.utils.coord import Coord
 from std._gpu import lane_id
 from std._gpu.host.info import (
-    NoGPU,
+    no_gpu,
     TargetAccelerator,
     TargetAcceleratorCollection,
     TargetAcceleratorType,
@@ -36,7 +36,6 @@ from max.gpu.host import (
     DeviceFunction,
     Dim,
     ExecutionConfig,
-    GridBlockExecutionConfig,
     GridBlockLaunchConfig,
     LaunchAttribute,
 )
@@ -52,7 +51,11 @@ from max.gpu.sync.sync import (
     _BarrierPluginHookFnType,
     _SyncwarpPluginHookFnType,
 )
-from max._driver.max_license.hal.kernel_args import DenseArgPacker
+from max._driver.max_license.hal.kernel_args import (
+    DenseArgPacker,
+    HalArgPacker,
+    HalKernelArgs,
+)
 from max._driver.max_license.hal.plugins import FunctionHandle
 from max._driver.max_license.hal.queue import Queue
 from max._driver.max_license.hal.status import STATUS_INVALID_ARG, HALError
@@ -63,10 +66,6 @@ from max._driver.max_license.hal.extensions.cpu import CPUHALExtensions
 from max._driver.max_license.hal.extensions.traits import (
     DefaultHALExtensions,
     HALExtensions,
-)
-from max._driver.max_license.hal._plugin._trait import (
-    HalArgPacker,
-    HalKernelArgs,
 )
 
 
@@ -136,86 +135,86 @@ trait MaxPluginHooks:
     # Kernel Launch Hooks
     # ===-------------------------------------------------------------------===#
 
-    comptime ExecutionConfigType: ExecutionConfig = CPUExecutionConfiguration
-    """The type of execution configuration a launch on this target takes."""
+    comptime ExecutionConfigType: ExecutionConfig & Deinitable
+    """The type of execution configuration a launch on this target takes.
+
+    Every plugin names one: a default would give an accelerator the CPU's
+    thread-mask config, and generic launch code would then fail to compile
+    far from the missing member.
+    """
 
     comptime ArgPacker: HalArgPacker = DenseArgPacker
     """Packs a launch's arguments into the slots the plugin's runtime reads,
     before `enqueue` launches them."""
 
     @staticmethod
+    def _normalize_config[
+        ExecutionConfigType: ExecutionConfig,
+        o: ImmOrigin,
+        //,
+    ](
+        config: ExecutionConfigType,
+        attributes: Span[LaunchAttribute, o],
+    ) raises HALError -> Self.ExecutionConfigType:
+        """Converts the config of a launch to this target's config type.
+
+        Parameters:
+            ExecutionConfigType: The type of the config the caller passed.
+            o: The origin of `attributes`.
+
+        Args:
+            config: The config the caller passed.
+            attributes: Launch attributes to apply.
+
+        Returns:
+            The same launch, as this target's config type.
+
+        Raises:
+            If the target can't launch `config` or `attributes`.
+        """
+        comptime assert False, (
+            "this plugin's `MaxPluginHooks` doesn't implement"
+            " `_normalize_config`"
+        )
+
+    @staticmethod
     def enqueue[
         target: CompilationTarget,
-        ExecutionConfigType: ExecutionConfig,
         Args: HalKernelArgs,
-        o: ImmOrigin,
         //,
     ](
         queue: Queue[target],
         func: FunctionHandle,
         args: Args,
-        execution_config: ExecutionConfigType,
-        attributes: Span[LaunchAttribute, o],
+        execution_config: Self.ExecutionConfigType,
     ) raises HALError:
         """Launches `func` on `queue` with the packed `args` as
-        `execution_config` describes, applying the caller's launch
-        `attributes`, such as a cluster dimension or programmatic dependent
-        launch.
+        `execution_config` describes.
 
-        The default takes grid/block configs. A launch whose grid or block
-        has a component outside `[1, Int32.max]` raises, and any other kind of
-        config fails to compile. A plugin with its own launch ABI overrides
-        this to launch the configs it supports, can forward grid/block
-        configs to `DefaultMaxPluginHooks.enqueue`, and rejects any other
-        config. The override also decides which grid and block dimensions are
-        valid.
+        A plugin that launches typed kernels implements this for its own
+        launch ABI, and decides which grid and block dimensions are valid. The
+        default fails to compile, so a plugin that doesn't launch typed
+        kernels needs no implementation.
 
         The caller keeps the packed arguments alive until `enqueue` returns.
 
         Parameters:
             target: The queue's target.
-            ExecutionConfigType: The type of the execution configuration.
             Args: The packed arguments, from the plugin's `ArgPacker`.
-            o: The origin of `attributes`.
 
         Args:
             queue: The queue to launch on.
             func: The loaded function.
             args: The packed arguments.
             execution_config: How to launch it.
-            attributes: Launch attributes to apply.
 
         Raises:
             If a grid or block dimension is out of range, or the launch
             fails.
         """
-        comptime assert conforms_to(
-            ExecutionConfigType, GridBlockExecutionConfig
-        ), "the active HAL plugin's launcher only takes grid/block configs"
-        ref config = rebind[
-            downcast[ExecutionConfigType, GridBlockExecutionConfig]
-        ](execution_config)
-        _check_dims_in_range(config.get_grid_dim(), "grid_dim")
-        _check_dims_in_range(config.get_block_dim(), "block_dim")
-        var slots = args.slots()
-        var attribute_ptr = OptionalReg[OpaquePointer[MutUntrackedOrigin]](None)
-        if len(attributes) != 0:
-            attribute_ptr = (
-                attributes.unsafe_ptr()
-                .unsafe_bitcast[NoneType]()
-                .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
-            )
-        queue.execute(
-            func,
-            config,
-            args=slots.addrs.unsafe_ptr(),
-            arg_sizes=slots.sizes.unsafe_ptr(),
-            num_args=UInt32(args.num_slots()),
-            attributes=attribute_ptr,
-            num_attributes=UInt32(len(attributes)),
-        )
-        _ = slots^
+        comptime assert (
+            False
+        ), "this plugin's `MaxPluginHooks` doesn't implement `enqueue`"
 
     @staticmethod
     def enqueue_function_fn[
@@ -703,7 +702,7 @@ struct DefaultMaxPlugin(MaxPlugin):
     """Provides the default MAX plugin behavior."""
 
     comptime name: __mlir_type.`!kgen.string` = _get_kgen_string["default"]()
-    # No plugin claims the host CPU, so the default names its HAL hooks.
+    # No plugin claims the host CPU, so the default names its hooks.
     comptime HookFor[target: CompilationTarget] = (
         _CPUMaxPluginHooks if target.is_cpu() else DefaultMaxPluginHooks
     )
@@ -712,9 +711,13 @@ struct DefaultMaxPlugin(MaxPlugin):
 struct DefaultMaxPluginHooks(MaxPluginHooks):
     comptime warp_size = _accelerator_warp_size()
 
+    comptime ExecutionConfigType = CPUExecutionConfiguration
+
 
 struct _CPUMaxPluginHooks(MaxPluginHooks):
     comptime warp_size = _accelerator_warp_size()
+
+    comptime ExecutionConfigType = CPUExecutionConfiguration
 
     comptime extensions: HALExtensions = CPUHALExtensions
 
@@ -739,17 +742,17 @@ struct DefaultTargets(TargetAcceleratorCollection):
 
     `default_accelerator()` still has to resolve when no
     `--target-accelerator` is given, so this collection maps the empty
-    architecture to `NoGPU`. It stays first in `TARGETS`.
+    architecture to `no_gpu`. It stays first in `TARGETS`.
     """
 
     comptime vendor_name: String = "<none>"
 
     # TODO(MSTDL-3241): Refactor to avoid needing this dummy value.
-    comptime RAW_TARGETS = TypeList.of[
+    comptime RAW_TARGETS = TypeList.Of[
         Trait=TargetAcceleratorType,
-        TargetAccelerator[NoGPU, CompilationTarget._unknown()]._with_cli_values[
-            [""]
-        ],
+        TargetAccelerator[
+            no_gpu, CompilationTarget._unknown()
+        ]._with_cli_values[[""]],
     ]().values
 
     @staticmethod

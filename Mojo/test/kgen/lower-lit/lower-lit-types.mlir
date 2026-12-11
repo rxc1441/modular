@@ -43,6 +43,30 @@ kgen.func @struct_extract(%pair: !i8Pair) -> i8 {
   hlcf.return %0 : i8
 }
 
+!nestedPair = !lit.struct<@Pair<:type !i8Pair, :type i8>>
+
+// A nested field read extends the parent's chain instead of starting a new
+// extract.
+// CHECK-LABEL: @struct_extract_nested
+kgen.func @struct_extract_nested(%pair: !nestedPair) -> i8 {
+  // CHECK: kgen.struct.extract %{{.*}}[0][1]
+  %0 = lit.struct.extract %pair[first] : !i8Pair from !nestedPair
+  %1 = lit.struct.extract %0[second] : i8 from !i8Pair
+  hlcf.return %1 : i8
+}
+
+// Unlike the canonicalizer, the merge does not require the parent to have a
+// single use: a parent another op reads still computes its own extraction.
+// CHECK-LABEL: @struct_extract_shared_parent
+kgen.func @struct_extract_shared_parent(%pair: !nestedPair) -> (!i8Pair, i8) {
+  // CHECK: %[[PARENT:.*]] = kgen.struct.extract %{{.*}}[0] :
+  // CHECK: kgen.struct.extract %{{.*}}[0][1]
+  // CHECK: hlcf.return %[[PARENT]],
+  %0 = lit.struct.extract %pair[first] : !i8Pair from !nestedPair
+  %1 = lit.struct.extract %0[second] : i8 from !i8Pair
+  hlcf.return %0, %1 : !i8Pair, i8
+}
+
 lit.struct.decl @NestedA<T: type> register_passable {
   lit.struct.field v: !kgen.param<T>
 } <transparentWrapper>
@@ -171,16 +195,6 @@ lit.fn @raw_pointer_from_ref_type<q: !lit.origin<false>>(%a: !lit.ref<@Struct, i
   hlcf.return %ptr: !kgen.pointer<@Struct>
 }
 
-// CHECK-LABEL: kgen.generator @ref_to_kgen_ptr
-// CHECK-SAME: (%arg0: !kgen.pointer<struct<()>>) -> !kgen.pointer<struct<()>>
-lit.fn @ref_to_kgen_ptr<q: !lit.origin<false>>(%a: !lit.ref<@Struct, imm q>)
-  -> !kgen.pointer<!kgen.struct<()>> {
-  // CHECK-NEXT: hlcf.return %arg0
-  %ptr = lit.ref.to_kgen_ptr %a : !lit.ref<@Struct, imm q>
-                                -> !kgen.pointer<!kgen.struct<()>>
-  hlcf.return %ptr: !kgen.pointer<!kgen.struct<()>>
-}
-
 // CHECK-LABEL: kgen.generator @ref_from_kgen_ptr
 // CHECK-SAME: (%arg0: !kgen.pointer<struct<()>>) -> !kgen.pointer<struct<()>>
 lit.fn @ref_from_kgen_ptr<q: !lit.origin<false>>(%a: !kgen.pointer<!kgen.struct<()>>)
@@ -189,21 +203,6 @@ lit.fn @ref_from_kgen_ptr<q: !lit.origin<false>>(%a: !kgen.pointer<!kgen.struct<
   %ref = lit.ref.from_kgen_ptr %a : !kgen.pointer<!kgen.struct<()>>
                                   -> !lit.ref<@Struct, imm q>
   hlcf.return %ref: !lit.ref<@Struct, imm q>
-}
-
-// CHECK-LABEL: kgen.generator @ref_kgen_ptr_roundtrip
-// CHECK-SAME: (%arg0: !kgen.pointer<struct<(si32, ui32) memoryOnly>>)
-lit.fn @ref_kgen_ptr_roundtrip<q: !lit.origin<false>>
-  (%a: !lit.ref<!lit.struct<@PairStruct>, imm q>)
-  -> !lit.ref<!lit.struct<@PairStruct>, imm q> {
-  // Convert to kgen pointer - uses memoryOnly to match @PairStruct
-  // CHECK-NEXT: hlcf.return %arg0
-  %ptr = lit.ref.to_kgen_ptr %a : !lit.ref<!lit.struct<@PairStruct>, imm q>
-                                -> !kgen.pointer<!kgen.struct<(si32, ui32) memoryOnly>>
-  // Convert back to ref
-  %ref = lit.ref.from_kgen_ptr %ptr : !kgen.pointer<!kgen.struct<(si32, ui32) memoryOnly>>
-                                    -> !lit.ref<!lit.struct<@PairStruct>, imm q>
-  hlcf.return %ref: !lit.ref<!lit.struct<@PairStruct>, imm q>
 }
 
 lit.struct.decl @PairStruct {

@@ -60,13 +60,6 @@ _EXTRA_CONSTRAINTS = {
         "//:b200_gpu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    # PDL (griddepcontrol) is a compile-time no-op below SM90, where the test
-    # would only exercise stream ordering.
-    "test_rowwise_pdl_race.mojo": select({
-        "//:h100_gpu": [],
-        "//:b200_gpu": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
     "test_mha_decode_register_owners.mojo": ["//:nvidia_gpu"],
     # The filtered top-k select runs on NVIDIA only; elsewhere its launcher
     # keeps the shared select.
@@ -677,6 +670,12 @@ _EXTRA_CONSTRAINTS = {
         "//:b200_gpu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
+    # The SM100 attention kernel must wait for its PDL predecessor before it
+    # reads the ragged row offsets. B200-only.
+    "attention/test_mha_sm100_pdl_row_offsets.mojo": select({
+        "//:b200_gpu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
     # SM100 FA4 warp-specialized BM=32 (MMA_M=32) end-to-end: first live
     # elaboration of the packed-TMEM KV-ring + two-level combine datapath, driven
     # by the short-prompt (max_prompt_len<=32) WS dispatch route. B200-only.
@@ -859,7 +858,6 @@ _EXTRA_DEPS = {
         "//max:builtin_kernels",
         "//max:builtin_primitives",
     ],
-    "test_rowwise_pdl_race.mojo": ["//max:builtin_kernels"],
     "test_top_token_logit.mojo": [
         "//max:builtin_kernels",
         "//max/kernels/test/common/top_token_test_utils",
@@ -879,7 +877,6 @@ _EXTRA_DEPS = {
 # Helper modules compiled alongside a test's main file.
 _EXTRA_SRCS = {
     "test_rowwise_determinism.mojo": ["_rowwise_softmax.mojo"],
-    "test_rowwise_pdl_race.mojo": ["_rowwise_softmax.mojo"],
 }
 
 _GPU_MEMORY = {

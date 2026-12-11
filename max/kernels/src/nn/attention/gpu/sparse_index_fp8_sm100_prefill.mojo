@@ -136,6 +136,7 @@ from max.gpu.compute.arch.tcgen05 import (
 from std.bit import next_power_of_two
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
 from std.math import align_down, align_up, ceildiv, clamp, lcm
+from std.memory import MutOpaquePointer
 from std.sys import get_defined_dtype, get_defined_int, size_of
 from std.utils.index import Index
 from std.utils.static_tuple import StaticTuple
@@ -1906,7 +1907,7 @@ def _fp8_index_score_prefill_kernel_sm100[
             # `key_bound <= num_rows` always, so such a score is folded and then
             # discarded, never written.
             # Raw base of the score buffer.
-            var out_base = output.ptr
+            var out_base = output.unsafe_ptr()
 
             # One item per pass: each item is read off its slot's metadata, its
             # q-scales re-hoisted, then the slot freed for the load warp. Every ring

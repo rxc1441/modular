@@ -173,6 +173,46 @@ def take_if_case_optional_reg() -> Int:
     return -1
 
 
+@fieldwise_init
+struct BlockConfig(TrivialRegisterPassable):
+    var blocks: Int
+    var override: OptionalReg[Int]
+
+
+@no_inline
+def make_block_config(override: Int) -> BlockConfig:
+    return BlockConfig(512, OptionalReg(override))
+
+
+# MOCO-5494: the case body stores to the subject's parent while the payload
+# binding is live.
+@no_inline
+def store_parent_field_in_if_case(override: Int) -> Int:
+    var config = make_block_config(override)
+    if case .some(n) = config.override:
+        config.blocks = n
+    return config.blocks
+
+
+@no_inline
+def store_parent_field_in_if_case_var(override: Int) -> Int:
+    var config = make_block_config(override)
+    if case .some(var n) = config.override:
+        config.blocks = n
+    return config.blocks
+
+
+@no_inline
+def store_parent_field_in_match(override: Int) -> Int:
+    var config = make_block_config(override)
+    match config.override:
+        case .some(n):
+            config.blocks = n
+        case .none:
+            pass
+    return config.blocks
+
+
 def classify_if_clauses(enabled: Bool, opt: Optional[Int]) -> String:
     if enabled:
         if case .some(value) = opt:
@@ -310,6 +350,28 @@ def classify_int(x: Int) -> String:
             return "negative"
         case n:
             return String("other:", n)
+
+
+# After clustering the leading tests, a failed guard must still leave the
+# owned subject available to the fallback case.
+def guarded_owned_tuple(text: String) -> String:
+    match (0, text.copy()):
+        case (0, var value) if value.byte_length() > 5:
+            return String("long:", value)
+        case (1, _):
+            return "one"
+        case (_, var value):
+            return String("other:", value)
+
+
+def guarded_owned_optional(text: String) -> String:
+    match Optional(text.copy()):
+        case .some(var value) if value.byte_length() > 5:
+            return String("long:", value)
+        case .none:
+            return "none"
+        case var remaining:
+            return remaining^.or_else(String("missing"))
 
 
 def classify_point(p: Point) -> String:
@@ -479,6 +541,16 @@ def take_if_case_optional_linear_payload() -> Int:
         return payload^.take()
     else:
         abort("unreachable")
+
+
+def borrow_then_take_optional(value: Int) -> Int:
+    var optional = Optional(value)
+    var total = 0
+    if case .some(borrowed) = optional:
+        total = borrowed
+    if case .some(var owned) = optional^:
+        total += owned
+    return total
 
 
 def take_if_case_tuple_linear_payload() -> Int:
@@ -753,6 +825,15 @@ def test_literals_guards_or():
     # CHECK: other:10
     print(classify_int(10))
 
+    # CHECK: long:long enough
+    # CHECK-NEXT: other:short
+    # CHECK-NEXT: long:long enough
+    # CHECK-NEXT: short
+    print(guarded_owned_tuple("long enough"))
+    print(guarded_owned_tuple("short"))
+    print(guarded_owned_optional("long enough"))
+    print(guarded_owned_optional("short"))
+
 
 def test_tuples_and_structs():
     # CHECK-LABEL: == test_tuples_and_structs
@@ -909,8 +990,19 @@ def test_if_case():
 
     # CHECK: if-case-moved-linear: 42
     print("if-case-moved-linear:", take_if_case_optional_linear_payload())
+    # CHECK: if-case-borrow-then-take: 246
+    print("if-case-borrow-then-take:", borrow_then_take_optional(123))
     # CHECK: if-case-register-payload: 7
     print("if-case-register-payload:", take_if_case_optional_reg())
+    # CHECK: if-case-store-parent-field: 384
+    print("if-case-store-parent-field:", store_parent_field_in_if_case(384))
+    # CHECK: if-case-var-store-parent-field: 384
+    print(
+        "if-case-var-store-parent-field:",
+        store_parent_field_in_if_case_var(384),
+    )
+    # CHECK: match-store-parent-field: 384
+    print("match-store-parent-field:", store_parent_field_in_match(384))
     # CHECK: if-case-moved-tuple-linear: 17
     print("if-case-moved-tuple-linear:", take_if_case_tuple_linear_payload())
     # CHECK: if-case-register-tuple: 17

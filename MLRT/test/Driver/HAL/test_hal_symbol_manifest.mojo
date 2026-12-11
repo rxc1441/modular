@@ -31,7 +31,13 @@ from max._driver.max_license.hal.extensions.completion_flag import (
 )
 from max._driver.max_license.hal.extensions.cpu import CPUHALExtensions
 from max._driver.max_license.hal.extensions.cuda import CUDAHALExtensions
+from max._driver.max_license.hal.extensions.device_print import (
+    RawPluginDevicePrint,
+)
 from max._driver.max_license.hal.extensions.hip import HIPHALExtensions
+from max._driver.max_license.hal.extensions.host_register import (
+    RawPluginHostRegister,
+)
 from max._driver.max_license.hal.extensions.memory_async import (
     RawPluginMemoryAsync,
 )
@@ -45,6 +51,7 @@ from max._driver.max_license.hal.extensions.trace_capture import (
     RawPluginTraceCapture,
 )
 from max._driver.max_license.hal.extensions.traits import (
+    SupportsDevicePrintV1,
     SupportsOccupancyV1,
     SupportsTensorMapV1,
 )
@@ -72,7 +79,7 @@ def _add_bindings[G: HALSymbolGroup](mut entries: Set[String]):
     )
     comptime r = reflect[G]
     comptime for i in range(r.field_count()):
-        comptime T = r.field_at[i].T
+        comptime T = r.FieldAt[i].T
         comptime assert conforms_to(
             T, HALSymbol
         ), "every field of a symbol group binds one symbol"
@@ -95,6 +102,8 @@ def _bound_entries() -> Set[String]:
     _add_bindings[RawPluginCompletionFlagReset](entries)
     _add_bindings[RawPluginCompletionFlagAddress](entries)
     _add_bindings[RawPluginTraceCapture](entries)
+    _add_bindings[RawPluginHostRegister](entries)
+    _add_bindings[RawPluginDevicePrint](entries)
     return entries^
 
 
@@ -267,6 +276,7 @@ def test_extension_sets_load_their_plugins_optional_groups() raises:
     comptime assert conforms_to(HIPHALExtensions, SupportsOccupancyV1)
     comptime assert not conforms_to(MetalHALExtensions, SupportsTensorMapV1)
     comptime assert not conforms_to(MetalHALExtensions, SupportsOccupancyV1)
+    comptime assert conforms_to(MetalHALExtensions, SupportsDevicePrintV1)
     comptime assert not conforms_to(CPUHALExtensions, SupportsTensorMapV1)
     comptime assert not conforms_to(CPUHALExtensions, SupportsOccupancyV1)
 

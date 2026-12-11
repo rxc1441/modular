@@ -33,7 +33,7 @@ from .stream import Stream
 from .status import STATUS_SUCCESS, HALError
 
 from std.atomic import Atomic
-from std.collections import Dict
+from std.collections import Dict, Set
 from std.collections.optional import OptionalReg
 from std.memory import (
     ImmPointer,
@@ -47,16 +47,12 @@ from std.memory import (
 )
 from std.utils.lock import SpinWaiter
 
-from std.compile import CompiledFunctionInfo
-
-from std.compile.compile import _Info, _get_emission_kind_id
-
-from std.reflection import get_linkage_name
-
-from std.collections.string.string_span import _get_kgen_string
+from std.compile import CompiledFunctionInfo, compile_info
 
 from std.sys.info import CompilationTarget
 from std.os import abort
+from max.gpu.host._dump import _any_dump_requested, _dump_forms, _KernelDumps
+from std.reflection import get_linkage_name
 
 
 #
@@ -68,6 +64,12 @@ def _bundle_file_type[target: CompilationTarget]() -> StaticString:
     if target.is_triple["nvptx64-nvidia-cuda"]():
         return "cubin"
     return "object"
+
+
+def _comptime_assert_known_static_target[target: CompilationTarget]():
+    comptime assert not target._eq_triple_and_arch[
+        CompilationTarget._unknown()
+    ](), "this needs a static target, and this one is unknown"
 
 
 @fieldwise_init
@@ -119,6 +121,9 @@ struct _ContextCore(Movable):
     # code and name are static and a cached handle stays loaded until teardown,
     # so an address cannot come to name another function.
     var _function_alias: Dict[_FunctionAlias, FunctionHandle]
+    # The dump keys `_dump_once` has seen, so each kernel dumps once per
+    # context rather than on every launch.
+    var _dump_keys: Set[String]
     var _function_cache_lock: Pointer[Int64, MutUntrackedOrigin]
 
     def __deinit__(deinit self):
@@ -179,7 +184,6 @@ struct Context[target: CompilationTarget](
     # ===-------------------------------------------------------------------===#
 
     var _core: ArcPointer[_ContextCore]
-    var _extensions: ArcPointer[Self.HALExtensions]
 
     # ===-------------------------------------------------------------------===#
     # Life cycle methods
@@ -219,10 +223,10 @@ struct Context[target: CompilationTarget](
                 # context.
                 _function_cache=Dict[String, _CachedFunction](),
                 _function_alias=Dict[_FunctionAlias, FunctionHandle](),
+                _dump_keys=Set[String](),
                 _function_cache_lock=function_cache_lock,
             )
         )
-        self._extensions = device._extensions
 
     # ===-------------------------------------------------------------------===#
     # Methods
@@ -238,25 +242,21 @@ struct Context[target: CompilationTarget](
         """
         return self
 
-    def into_unknown_target(self) -> Self.Unknown:
-        """Returns this context with its static target erased.
+    def into_unknown_target(deinit self) -> Self.Unknown:
+        """Consumes this context and returns it with its static target erased.
 
         The erased context shares this context's state, and has an empty
-        extension set.
+        extension set. Copy the context first to keep using the original.
 
         Returns:
             This context, with an unknown target.
         """
-        ref raw = self._core[]._raw[]
         try:
-            return Self.Unknown(
-                self._core,
-                ArcPointer(
-                    Self.Unknown.HALExtensions(
-                        raw._raw._lib.borrow(), raw._raw.so_path
-                    )
-                ),
-            )
+            ref raw = self._core[]._raw[]
+            _ = raw._unsafe_mut_extension_cache().get_or_build[
+                Self.Unknown.HALExtensions
+            ](raw._raw._lib, raw._raw.so_path)
+            return Self.Unknown(self._core^)
         except e:
             abort(t"Context.into_unknown_target: {e}")
 
@@ -264,21 +264,35 @@ struct Context[target: CompilationTarget](
         """Returns the device this context was created on.
 
         Returns:
-            The device, sharing this context's extension set.
+            The device.
         """
-        return Device[Self.target](self._core[]._device, self._extensions)
+        try:
+            return Device[Self.target](unchecked_from_core=self._core[]._device)
+        except e:
+            abort(t"Context.device: {e}")
 
-    def extensions(
-        imm self,
-    ) -> ref[self._extensions] Self.HALExtensions:
-        """Returns a ref to the HAL extension carrier object that
-        lives on the `Device` this is peripherally derived from.
+    def extensions[
+        origin: ImmOrigin, //
+    ](ref[origin] self) -> ref[origin] Self.HALExtensions:
+        """Returns a ref to the HAL extension carrier object of the driver
+        this context belongs to.
 
         Returns:
             An immutable ref to the extension carrier.
         """
+        comptime assert not Self.target._eq_triple_and_arch[
+            CompilationTarget._unknown()
+        ](), (
+            "extensions() needs a static target, and this one is unknown;"
+            " recover the target first"
+        )
 
-        return self._extensions[]
+        return (
+            self._core[]
+            ._raw[]
+            ._unsafe_mut_extension_cache()
+            .get[Self.HALExtensions]()
+        )
 
     def handle[
         origin: Origin, //
@@ -392,25 +406,13 @@ struct Context[target: CompilationTarget](
         compile_options: StaticString = (Self.target.default_compile_options()),
         link_options: StaticString = "",
     ](self) -> CompiledFunctionInfo[fn_type, func, Self.target,]:
-        comptime emission_kind_id = _get_emission_kind_id[
-            "object"
-        ]().__mlir_index__()
-
-        var offload = __mlir_op.`kgen.compile_offload`[
-            target_type=Self.target._mlir_value,
-            emission_kind=emission_kind_id,
-            emission_option=_get_kgen_string[compile_options](),
-            emission_link_option=_get_kgen_string[link_options](),
-            func=func,
-            _type=_Info,
-        ]()
-
-        return CompiledFunctionInfo[fn_type, func, Self.target](
-            asm=StaticString(offload.asm),
-            function_name=get_linkage_name[func, target=Self.target](),
-            module_name=StaticString(offload.module_name),
+        return compile_info[
+            func,
             emission_kind="object",
-        )
+            target=Self.target,
+            compile_options=compile_options,
+            link_options=link_options,
+        ]()
 
     @inline(.always)
     def compile[
@@ -482,8 +484,8 @@ struct Context[target: CompilationTarget](
 
     def create_queue(
         self,
-    ) raises HALError -> ArcPointer[Queue[Self.target]]:
-        return Queue[Self.target]._create(self)
+    ) raises HALError -> Queue[Self.target]:
+        return Queue[Self.target](self)
 
     # ===-------------------------------------------------------------------===#
     # Stream operations
@@ -491,8 +493,8 @@ struct Context[target: CompilationTarget](
 
     def create_stream(
         self,
-    ) raises HALError -> ArcPointer[Stream[Self.target]]:
-        return Stream[Self.target]._create(self)
+    ) raises HALError -> Stream[Self.target]:
+        return Stream[Self.target](self)
 
     # ===-------------------------------------------------------------------===#
     # Memory operations
@@ -825,6 +827,57 @@ struct Context[target: CompilationTarget](
         """
         var info = self._compile_inner[type_of(func), func]()
         return self.get_or_load_function(info.asm, info.function_name)
+
+    @inline(.always)
+    def _dump_once[
+        func: Some[TrivialRegisterPassable],
+        *,
+        compile_options: StaticString,
+        link_options: StaticString,
+        dumps: _KernelDumps,
+    ](self) raises:
+        """Dumps the forms of `func` that `dumps` and the `DUMP_GPU_*` defines
+        request, the first time this context is asked to.
+
+        Every launch of a kernel asks again, and would write the same output.
+        A request for other dumps of the same kernel is a separate first time,
+        and a dump that raises is tried again by the next launch.
+
+        Parameters:
+            func: The kernel to dump.
+            compile_options: The compile options `func` is compiled with.
+            link_options: The link options `func` is compiled with.
+            dumps: Where to dump each form, and whether to print the `ptxas -v`
+                output.
+
+        Raises:
+            If a dump file can't be written, or a CUDA toolkit tool fails.
+        """
+        comptime dump = _dump_forms[
+            func,
+            target=Self.target,
+            compile_options=compile_options,
+            link_options=link_options,
+            dumps=dumps,
+        ]
+        comptime if _any_dump_requested[Self.target, dumps]():
+            # The symbol of `dump` names both the kernel and the dumps it asks
+            # for.
+            comptime key = get_linkage_name[dump]()
+            self._function_cache_lock_acquire()
+            var first = key not in self._core[]._dump_keys
+            if first:
+                self._core[]._dump_keys.add(String(key))
+            self._function_cache_lock_release()
+            if first:
+                try:
+                    dump()
+                except e:
+                    # A failed dump wrote nothing, so a later launch tries again.
+                    self._function_cache_lock_acquire()
+                    self._core[]._dump_keys.discard(String(key))
+                    self._function_cache_lock_release()
+                    raise e^
 
     def unload_function(self, func: FunctionHandle) raises HALError:
         self._core[]._raw[].unload_function(self._core[]._handle, func)

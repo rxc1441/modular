@@ -10,6 +10,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
+from std.memory import ImmOpaquePointer, OpaquePointer
+
 from . import *
 
 
@@ -26,18 +28,18 @@ struct RawPluginBase(HALSymbolGroup):
             status: Int64,
             message_buffer: MutPointer[Int8, _],
             message_buffer_size: Int64,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var create: HALFunction[
         "M_driver_create",
         def(
             version: MutPointer[DriverVersion, _],
             driver: OutParam[OptionalReg[DriverHandle], _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var destroy: HALFunction[
         "M_driver_destroy",
-        def(driver: DriverHandle) thin abi("C") -> PluginResultCode,
+        def(driver: DriverHandle) thin abi(.c) -> PluginResultCode,
     ]
     var property: HALFunction[
         "M_driver_property",
@@ -45,13 +47,13 @@ struct RawPluginBase(HALSymbolGroup):
             handle: DriverHandle,
             property_name: CStringSpan[_],
             value: OutParam[OpaquePointer[ImmUntrackedOrigin], _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var device_count: HALFunction[
         "M_driver_device_count",
         def(
             driver: DriverHandle, count: OutParam[Int64, _]
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var device_get: HALFunction[
         "M_driver_device_get",
@@ -59,17 +61,17 @@ struct RawPluginBase(HALSymbolGroup):
             driver: DriverHandle,
             device_id: Int64,
             device: OutParam[DeviceHandle, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var context_create: HALFunction[
         "M_driver_context_create",
         def(
             device: DeviceHandle, context: OutParam[ContextHandle, _]
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var context_destroy: HALFunction[
         "M_driver_context_destroy",
-        def(context: ContextHandle) thin abi("C") -> PluginResultCode,
+        def(context: ContextHandle) thin abi(.c) -> PluginResultCode,
     ]
     var context_memory_info: HALFunction[
         "M_driver_context_memory_info",
@@ -77,7 +79,7 @@ struct RawPluginBase(HALSymbolGroup):
             context: ContextHandle,
             free: OutParam[UInt64, _],
             total: OutParam[UInt64, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var memory_alloc_pinned: HALFunction[
         "M_driver_memory_alloc_pinned",
@@ -85,14 +87,14 @@ struct RawPluginBase(HALSymbolGroup):
             context: ContextHandle,
             size: UInt64,
             memory: OutParam[MemoryHandle, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var memory_free_pinned: HALFunction[
         "M_driver_memory_free_pinned",
         def(
             context: ContextHandle,
             memory: MemoryHandle,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var memory_alloc_sync: HALFunction[
         "M_driver_memory_alloc_sync",
@@ -100,14 +102,14 @@ struct RawPluginBase(HALSymbolGroup):
             context: ContextHandle,
             size: UInt64,
             memory: OutParam[MemoryHandle, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var memory_free_sync: HALFunction[
         "M_driver_memory_free_sync",
         def(
             context: ContextHandle,
             memory: MemoryHandle,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var memory_wrap: HALFunction[
         "M_driver_memory_wrap",
@@ -117,7 +119,7 @@ struct RawPluginBase(HALSymbolGroup):
             size: UInt64,
             owning: Bool,
             memory: OutParam[MemoryHandle, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var memory_unwrap: HALFunction[
         "M_driver_memory_unwrap",
@@ -125,19 +127,19 @@ struct RawPluginBase(HALSymbolGroup):
             context: ContextHandle,
             memory: MemoryHandle,
             address: OutParam[UInt64, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_create: HALFunction[
         "M_driver_queue_create",
         def(
             context: ContextHandle, queue: OutParam[QueueHandle, _]
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_destroy: HALFunction[
         "M_driver_queue_destroy",
         def(
             context: ContextHandle, queue: QueueHandle
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_copy_to_device: HALFunction[
         "M_driver_queue_copy_to_device",
@@ -147,7 +149,7 @@ struct RawPluginBase(HALSymbolGroup):
             queue: QueueHandle,
             dst: MemoryViewHandle[dst_origin],
             src: Pointer[UInt8, src_origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_copy_from_device: HALFunction[
         "M_driver_queue_copy_from_device",
@@ -157,7 +159,7 @@ struct RawPluginBase(HALSymbolGroup):
             queue: QueueHandle,
             dst: Pointer[UInt8, dst_origin],
             src: MemoryViewHandle[src_origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_copy_intra_device: HALFunction[
         "M_driver_queue_copy_intra_device",
@@ -167,7 +169,7 @@ struct RawPluginBase(HALSymbolGroup):
             queue: QueueHandle,
             dst: MemoryViewHandle[dst_origin],
             src: MemoryViewHandle[src_origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_copy_inter_device: HALFunction[
         "M_driver_queue_copy_inter_device",
@@ -178,7 +180,7 @@ struct RawPluginBase(HALSymbolGroup):
             dst: MemoryViewHandle[dst_origin],
             src: MemoryViewHandle[src_origin],
             src_context: ContextHandle,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var copy_to_device_sync: HALFunction[
         "M_driver_copy_to_device_sync",
@@ -188,7 +190,7 @@ struct RawPluginBase(HALSymbolGroup):
             context: ContextHandle,
             dst: MemoryViewHandle[dst_origin],
             src: Pointer[UInt8, src_origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var copy_from_device_sync: HALFunction[
         "M_driver_copy_from_device_sync",
@@ -198,7 +200,7 @@ struct RawPluginBase(HALSymbolGroup):
             context: ContextHandle,
             dst: Pointer[UInt8, dst_origin],
             src: MemoryViewHandle[src_origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var copy_intra_device_sync: HALFunction[
         "M_driver_copy_intra_device_sync",
@@ -208,7 +210,7 @@ struct RawPluginBase(HALSymbolGroup):
             context: ContextHandle,
             dst: MemoryViewHandle[dst_origin],
             src: MemoryViewHandle[src_origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var copy_inter_device_sync: HALFunction[
         "M_driver_copy_inter_device_sync",
@@ -219,7 +221,7 @@ struct RawPluginBase(HALSymbolGroup):
             dst: MemoryViewHandle[dst_origin],
             src: MemoryViewHandle[src_origin],
             src_context: ContextHandle,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var set_memory_sync: HALFunction[
         "M_driver_set_memory_sync",
@@ -229,7 +231,7 @@ struct RawPluginBase(HALSymbolGroup):
             context: ContextHandle,
             dst: MemoryViewHandle[dst_origin],
             value: UInt8,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var fill_sync: HALFunction[
         "M_driver_fill_sync",
@@ -240,7 +242,7 @@ struct RawPluginBase(HALSymbolGroup):
             dst: MemoryViewHandle[dst_origin],
             value: UInt64,
             value_size: UInt64,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_set_memory: HALFunction[
         "M_driver_queue_set_memory",
@@ -250,7 +252,7 @@ struct RawPluginBase(HALSymbolGroup):
             queue: QueueHandle,
             dst: MemoryViewHandle[dst_origin],
             value: UInt8,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_fill: HALFunction[
         "M_driver_queue_fill",
@@ -261,7 +263,7 @@ struct RawPluginBase(HALSymbolGroup):
             dst: MemoryViewHandle[dst_origin],
             value: UInt64,
             value_size: UInt64,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var event_create: HALFunction[
         "M_driver_event_create",
@@ -269,19 +271,19 @@ struct RawPluginBase(HALSymbolGroup):
             context: ContextHandle,
             flags: UInt32,
             event: OutParam[EventHandle, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var event_destroy: HALFunction[
         "M_driver_event_destroy",
         def(
             context: ContextHandle, event: EventHandle
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var event_synchronize: HALFunction[
         "M_driver_event_synchronize",
         def(
             context: ContextHandle, event: EventHandle
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var is_event_ready: HALFunction[
         "M_driver_is_event_ready",
@@ -289,7 +291,7 @@ struct RawPluginBase(HALSymbolGroup):
             context: ContextHandle,
             event: EventHandle,
             is_ready: OutParam[Bool, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var function_load: HALFunction[
         "M_driver_function_load",
@@ -299,13 +301,13 @@ struct RawPluginBase(HALSymbolGroup):
             function_name: CStringSpan[_],
             function_name_len: UInt64,
             function: OutParam[FunctionHandle, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var function_unload: HALFunction[
         "M_driver_function_unload",
         def(
             context: ContextHandle, function: FunctionHandle
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var function_property: HALFunction[
         "M_driver_function_property",
@@ -316,7 +318,7 @@ struct RawPluginBase(HALSymbolGroup):
             function: FunctionHandle,
             property_name: CStringSpan[_],
             value: OpaquePointer[value_origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var function_set_attribute: HALFunction[
         "M_driver_function_set_attribute",
@@ -325,7 +327,7 @@ struct RawPluginBase(HALSymbolGroup):
             function: FunctionHandle,
             attribute: Int32,
             value: Int32,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var device_property: HALFunction[
         "M_driver_device_property",
@@ -335,7 +337,7 @@ struct RawPluginBase(HALSymbolGroup):
             device: DeviceHandle,
             property_name: CStringSpan[_],
             value: OpaquePointer[value_origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var device_attribute: HALFunction[
         "M_driver_device_attribute",
@@ -343,7 +345,7 @@ struct RawPluginBase(HALSymbolGroup):
             device: DeviceHandle,
             attribute: Int32,
             value: OutParam[Int32, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var memory_property: HALFunction[
         "M_driver_memory_property",
@@ -353,31 +355,32 @@ struct RawPluginBase(HALSymbolGroup):
             memory: MemoryHandle,
             property_name: CStringSpan[_],
             value: OpaquePointer[value_origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_execute: HALFunction[
         "M_driver_queue_execute",
         def[
-            attr_origin: MutOrigin,
+            attr_origin: ImmOrigin,
             config_origin: MutOrigin,
-            args_origin: MutOrigin,
-            arg_sizes_origin: MutOrigin,
+            args_origin: ImmOrigin,
+            addrs_origin: ImmOrigin,
+            arg_sizes_origin: ImmOrigin,
         ](
             queue: QueueHandle,
             function: FunctionHandle,
             config: InternalHandle[
                 M_driver_queue_execute_config[attr_origin], config_origin
             ],
-            args: Pointer[OpaquePointer[MutUntrackedOrigin], args_origin],
+            args: Pointer[ImmOpaquePointer[addrs_origin], args_origin],
             arg_sizes: Pointer[UInt64, arg_sizes_origin],
             num_args: UInt32,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_record_event: HALFunction[
         "M_driver_queue_record_event",
         def(
             queue: QueueHandle, event: EventHandle
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_wait_for_events: HALFunction[
         "M_driver_queue_wait_for_events",
@@ -387,17 +390,17 @@ struct RawPluginBase(HALSymbolGroup):
             queue: QueueHandle,
             events: Pointer[EventHandle, events_origin],
             num_events: UInt32,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_synchronize: HALFunction[
         "M_driver_queue_synchronize",
-        def(queue: QueueHandle) thin abi("C") -> PluginResultCode,
+        def(queue: QueueHandle) thin abi(.c) -> PluginResultCode,
     ]
     var queue_is_stream: HALFunction[
         "M_driver_queue_is_stream",
         def(
             queue: QueueHandle, is_stream: OutParam[Bool, _]
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var queue_property: HALFunction[
         "M_driver_queue_property",
@@ -407,7 +410,7 @@ struct RawPluginBase(HALSymbolGroup):
             queue: QueueHandle,
             property_name: CStringSpan[_],
             value: OpaquePointer[value_origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var bundle_load: HALFunction[
         "M_driver_bundle_load",
@@ -424,14 +427,14 @@ struct RawPluginBase(HALSymbolGroup):
                 M_driver_bundle_compilation_options, opts_origin
             ],
             runtime_bundle: OutParam[RuntimeBundleHandle, _],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var bundle_unload: HALFunction[
         "M_driver_bundle_unload",
         def(
             context: ContextHandle,
             bundle: RuntimeBundleHandle,
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
 
 
@@ -443,19 +446,19 @@ struct RawPluginCurrentContext(HALSymbolGroup, TrivialRegisterPassable):
 
     var context_set_current: HALFunction[
         "M_driver_context_set_current",
-        def(context: ContextHandle) thin abi("C") -> PluginResultCode,
+        def(context: ContextHandle) thin abi(.c) -> PluginResultCode,
     ]
     var context_get_current_driver_context: HALFunction[
         "M_driver_context_get_current_driver_context",
         def(
             context: ContextHandle, driver_context: OutParam[Int, _]
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
     var context_set_current_driver_context: HALFunction[
         "M_driver_context_set_current_driver_context",
         def(
             context: ContextHandle, driver_context: Int
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]
 
 
@@ -473,5 +476,5 @@ struct RawPluginHostFunc(HALSymbolGroup, TrivialRegisterPassable):
             queue: QueueHandle,
             func: def(OpaquePointer[origin]) thin -> None,
             user_data: OpaquePointer[origin],
-        ) thin abi("C") -> PluginResultCode,
+        ) thin abi(.c) -> PluginResultCode,
     ]

@@ -54,7 +54,7 @@ from std.pathlib import Path
 from std.sys._libc import dlclose, dlerror, dlopen, dlsym
 from std.sys._libc_errno import ErrNo, get_errno, set_errno
 
-from std.memory import OwnedPointer, Pointer
+from std.memory import OpaquePointer, OwnedPointer, Pointer
 from std.memory.alloc import dealloc, ThinAllocation
 from std.memory.pointer import unsafe_cast
 
@@ -231,8 +231,14 @@ struct RTLD:
     """Do not delete the library when the process exits."""
 
 
-comptime DEFAULT_RTLD = RTLD.NOW | RTLD.GLOBAL
+comptime default_rtld = RTLD.NOW | RTLD.GLOBAL
 """Default runtime linker flags for dynamic library loading."""
+
+
+@doc_hidden
+@deprecated(use=default_rtld)
+comptime DEFAULT_RTLD = default_rtld
+"""Alias for `default_rtld`."""
 
 
 @fieldwise_init
@@ -254,7 +260,7 @@ struct _DLCallable[
     Notes:
         Each call reinterprets the symbol as a C function pointer whose
         signature is the call's argument types and forwards the arguments
-        individually, using the C ABI (`abi("C")`).
+        individually, using the C ABI (`abi(.c)`).
     """
 
     var _opaque: Pointer[NoneType, MutUntrackedOrigin]
@@ -287,7 +293,7 @@ struct _DLCallable[
         # cannot be directly reinterpreted as a function-pointer value
         # (`.unsafe_bitcast` only changes the pointee type).
         var typed_fn = Pointer(to=self._opaque).unsafe_bitcast[
-            def(*a: *Ts) thin abi("C") -> Self.ReturnType
+            def(*a: *Ts) thin abi(.c) -> Self.ReturnType
         ]()[]
         # The `_lib` field's origin parameter keeps `OwnedDLHandle` borrowed
         # for the lifetime of `self`, which spans this entire method — so
@@ -322,7 +328,7 @@ struct OwnedDLHandle(Boolable, Movable):
     # ===-------------------------------------------------------------------===#
 
     @inline(.always)
-    def __init__(out self, flags: Int = DEFAULT_RTLD) raises:
+    def __init__(out self, flags: Int = default_rtld) raises:
         """Initialize an owned handle to all global symbols in the current
         process.
 
@@ -336,7 +342,7 @@ struct OwnedDLHandle(Boolable, Movable):
 
     def __init__[
         PathLike: stdPathLike, //
-    ](out self, path: PathLike, flags: Int = DEFAULT_RTLD) raises:
+    ](out self, path: PathLike, flags: Int = default_rtld) raises:
         """Initialize an OwnedDLHandle by loading the dynamic library at the
         given path.
 
@@ -441,14 +447,14 @@ struct OwnedDLHandle(Boolable, Movable):
             If the symbol cannot be resolved in the dynamic library.
         """
         # The type parameter used to be the full function pointer type
-        # (e.g. `def(Float64) abi("C") -> Float64`). It is now just the
+        # (e.g. `def(Float64) abi(.c) -> Float64`). It is now just the
         # return type, matching `OwnedDLHandle.call`. Catch the old shape
         # at compile time to give users a clear migration pointer instead
         # of a confusing "function is not called" warning + silent no-op.
         comptime assert not __fn_type_is_cabi[ReturnType](), (
             "OwnedDLHandle.get_function now takes the return type only,"
             " not the full function type. For scalar args/returns, change"
-            ' `get_function[def(Arg) abi("C") -> Ret](name)` to'
+            " `get_function[def(Arg) abi(.c) -> Ret](name)` to"
             " `get_function[Ret](name)`."
         )
         guard case .some(ptr) = self._handle.get_symbol[NoneType](
@@ -582,17 +588,17 @@ struct OwnedDLHandle(Boolable, Movable):
 
 
 def __fn_type_is_cabi[T: AnyType]() -> Bool:
-    """Returns `True` if `T` is a function pointer type with the `abi("C")` effect.
+    """Returns `True` if `T` is a function pointer type with the `abi(.c)` effect.
 
     This is used to enforce that `DLHandle.get_function` is called with an
     explicit C-ABI function pointer type.  A plain Mojo function type (without
-    `abi("C")`) returns `False`.
+    `abi(.c)`) returns `False`.
 
     Parameters:
         T: The type to check.
 
     Returns:
-        `True` if `T` has the `abi("C")` effect, `False` otherwise.
+        `True` if `T` has the `abi(.c)` effect, `False` otherwise.
     """
     return __mlir_attr[
         `#kgen.fn_type_is_cabi<`,
@@ -622,7 +628,7 @@ struct _DLHandle(Boolable, ImplicitlyCopyable, RegisterPassable):
     """The handle to the dynamic library."""
 
     @inline(.always)
-    def __init__(out self, flags: Int = DEFAULT_RTLD) raises:
+    def __init__(out self, flags: Int = default_rtld) raises:
         """Initialize a dynamic library handle to all global symbols in the
         current process.
 
@@ -642,7 +648,7 @@ struct _DLHandle(Boolable, ImplicitlyCopyable, RegisterPassable):
 
     def __init__[
         PathLike: stdPathLike, //
-    ](out self, path: PathLike, flags: Int = DEFAULT_RTLD) raises:
+    ](out self, path: PathLike, flags: Int = default_rtld) raises:
         """Initialize a DLHandle object by loading the dynamic library at the
         given path.
 
@@ -739,13 +745,13 @@ struct _DLHandle(Boolable, ImplicitlyCopyable, RegisterPassable):
 
         Constraints:
             `T` must be a function pointer type annotated with
-            `abi("C")` (e.g. `def(Float64) thin abi("C") -> Float64`). Using a
+            `abi(.c)` (e.g. `def(Float64) thin abi(.c) -> Float64`). Using a
             plain Mojo function type causes silent ABI corruption for struct
             arguments and return values.
         """
         comptime assert __fn_type_is_cabi[T](), (
-            'T must be a C-ABI function pointer type: use abi("C") on'
-            ' the function type, e.g. `def(Float64) thin abi("C") -> Float64`'
+            "T must be a C-ABI function pointer type: use abi(.c) on"
+            " the function type, e.g. `def(Float64) thin abi(.c) -> Float64`"
         )
 
         return self._get_function[T](cstr_name=name.as_c_string_span())
@@ -892,7 +898,7 @@ struct _DLHandle(Boolable, ImplicitlyCopyable, RegisterPassable):
         # `_DLCallable.__call__`. The call is synchronous, so the handle stays
         # alive across it without a borrow.
         return self._get_function[
-            name, def(*a: *Ts) thin abi("C") -> ReturnType
+            name, def(*a: *Ts) thin abi(.c) -> ReturnType
         ]()(*args)
 
 
@@ -962,7 +968,7 @@ def _try_find_dylib[
     """
     # Convert the variadic pack to a list.
     return _try_find_dylib[name](
-        List(length=len(paths), fill_with=lambda (i: Int) -> Path: paths[i])
+        List[Path](length=len(paths), fill_with=lambda i: paths[i])
     )
 
 
@@ -1058,8 +1064,8 @@ struct _Global[
     def _init_wrapper() -> (
         Optional[Pointer[NoneType, UntrackedOrigin[mut=True]]]
     ):
-        var ptr = OwnedPointer(
-            init_with=lambda () -> Self.StorageType: Self.init_fn()
+        var ptr = OwnedPointer[Self.StorageType](
+            init_with=lambda (): Self.init_fn()
         )
 
         var storage = ptr^.unsafe_take_allocation().unsafe_leak()

@@ -16,7 +16,7 @@ from std.sys.info import simd_width_of
 from std.sys import align_of, size_of
 from std.math import ceildiv
 from std.math.uutils import udivmod
-from std.memory import ThinAllocation, dealloc
+from std.memory import alloc, ThinAllocation, dealloc
 from std.memory.alloc import Layout as AllocLayout
 
 from std.algorithm.functional import unswitch
@@ -3549,7 +3549,7 @@ def generic_fused_qk_rope_bshd_paged_ragged[
     *,
     interleaved: Bool,
     has_position_ids: Bool,
-    mrope_types: TypeList[Trait=CoordLike, ...] = TypeList.of[
+    mrope_types: TypeList[Trait=CoordLike, ...] = TypeList.Of[
         Trait=CoordLike
     ](),
     mrope_section: Optional[Coord[*mrope_types]] = None,

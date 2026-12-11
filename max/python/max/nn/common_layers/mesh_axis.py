@@ -176,4 +176,13 @@ def dcp_axis(mesh: DeviceMesh) -> int:
     )
 
 
-__all__ = ["DCP", "DP", "EP", "TP", "dcp_axis"]
+def replica_size(mesh: DeviceMesh) -> int:
+    """Returns the number of devices one data-parallel replica spans.
+
+    The count is the size of the mesh's ``tp`` axis, or 1 when the mesh has
+    no ``tp`` axis.
+    """
+    return mesh.axis_size(TP) if TP in mesh.axis_names else 1
+
+
+__all__ = ["DCP", "DP", "EP", "TP", "dcp_axis", "replica_size"]

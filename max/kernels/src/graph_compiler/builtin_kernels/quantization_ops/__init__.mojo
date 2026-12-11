@@ -46,7 +46,6 @@ from builtin_kernels.rowwise_normalization import (
     rms_norm_quantize_dynamic_scaled_fp8_dual,
 )
 from std.utils.coord import ComptimeInt, DynamicCoord
-from std.utils.index import IndexList
 from linalg.fp8_quantization import (
     quantize_dynamic_scaled_fp8,
     quantize_dynamic_scaled_fp8_grouped_mx,
@@ -131,7 +130,6 @@ from std.logger import Logger
 
 comptime logger = Logger()
 
-from std.utils import IndexList
 
 # ===-----------------------------------------------------------------------===#
 
@@ -597,12 +595,12 @@ struct ResizeBicubic:
 
 def _as_planes[
     dtype: DType, //
-](tensor: TileTensor[dtype, ...]) -> IndexList[3]:
+](tensor: TileTensor[dtype, ...]) -> DynamicCoord[.int, 3]:
     """Returns the shape of an NCHW tensor viewed as [N * C, H, W]."""
-    var shape = rebind[IndexList[4]](
-        coord_to_index_list(tensor.layout.shape_coord())
+    var shape = tensor.layout.shape_coord()
+    return DynamicCoord[.int, 3](
+        Int(shape[0]) * Int(shape[1]), Int(shape[2]), Int(shape[3])
     )
-    return IndexList[3](shape[0] * shape[1], shape[2], shape[3])
 
 
 @extensibility.register_shape_function("mo.resize.bicubic")
@@ -1375,7 +1373,7 @@ struct Struct_moe_sort_gather_quantize_dynamic_block_scaled:
             MutPointer[Scalar[.bfloat16], MutAnyOrigin]
         ] = None
         comptime if CAST_COLS > 0:
-            window_p = window_tt.as_unsafe_any_origin().ptr
+            window_p = window_tt.as_unsafe_any_origin().unsafe_ptr()
         var topk_ids_tt = topk_ids.to_tile_tensor[.int32]()
         var num_slots = Int(topk_ids_tt.dim(0))
         # The fused and source-scatter kernels are instantiated behind
@@ -1409,12 +1407,25 @@ struct Struct_moe_sort_gather_quantize_dynamic_block_scaled:
                 )
                 fused_served = True
         if not fused_served:
+            # The large-P arm: quantize each unique token row once and fan
+            # the bytes out through `restore_token_order` -- one bf16 read
+            # per token instead of one per sorted row -- and round the
+            # trailing window in the same CTA, saving the separate cast
+            # launch the sorted-row arm still needs. Rows too wide for the
+            # source-major CTA keep the sorted-row kernel.
+            # 1024 is the device's max block size: the source-scatter
+            # kernel's one-CTA-per-source-row launch cannot stride columns.
+            comptime source_arm = (
+                NUM_COLS // 8 <= 1024
+                and moe_source_scatter_quantize_supported(NUM_COLS)
+            )
             comptime if CAST_COLS > 0:
-                moe_cast_window_bf16[
-                    in_dtype=type_of(input).dtype,
-                    num_cols=NUM_COLS,
-                    cast_cols=CAST_COLS,
-                ](context, window_tt, input_tt)
+                comptime if not source_arm:
+                    moe_cast_window_bf16[
+                        in_dtype=type_of(input).dtype,
+                        num_cols=NUM_COLS,
+                        cast_cols=CAST_COLS,
+                    ](context, window_tt, input_tt)
             moe_create_indices[input_type=DType.int32](
                 order_tt,
                 start_tt,
@@ -1424,33 +1435,18 @@ struct Struct_moe_sort_gather_quantize_dynamic_block_scaled:
                 topk_ids_tt,
                 context,
             )
-            # The large-P arm: quantize each unique token row once and fan
-            # the bytes out through `restore_token_order` -- one bf16 read
-            # per token instead of one per sorted row. Rows too wide for
-            # the source-major CTA keep the sorted-row kernel.
-            # 1024 is the device's max block size: the source-scatter
-            # kernel's one-CTA-per-source-row launch cannot stride columns.
-            comptime if NUM_COLS // 8 <= 1024:
-                if moe_source_scatter_quantize_supported(NUM_COLS):
-                    moe_source_scatter_quantize_mx_amd[num_cols=NUM_COLS](
-                        context,
-                        output_tt,
-                        scales_tt,
-                        input_tt,
-                        restore_token_order.to_tile_tensor[
-                            .uint32, mut=False
-                        ](),
-                        TOPK,
-                    )
-                else:
-                    moe_gather_quantize_mx_amd(
-                        context,
-                        output_tt,
-                        scales_tt,
-                        input_tt,
-                        token_expert_order.to_tile_tensor[.uint32, mut=False](),
-                        TOPK,
-                    )
+            comptime if source_arm:
+                moe_source_scatter_quantize_mx_amd[
+                    num_cols=NUM_COLS, cast_cols=CAST_COLS
+                ](
+                    context,
+                    output_tt,
+                    scales_tt,
+                    input_tt,
+                    restore_token_order.to_tile_tensor[.uint32, mut=False](),
+                    TOPK,
+                    window=window_p,
+                )
             else:
                 moe_gather_quantize_mx_amd(
                     context,
@@ -2871,7 +2867,7 @@ struct QuantizeDynamicScaledFloat8RowBounded:
         # `row_offsets` is the grouped-matmul prefix sum, so its last entry is
         # the total row count across all groups.
         var offsets = row_offsets.to_tile_tensor[.uint32]().as_imm()
-        var row_limit = offsets.ptr.unsafe_offset(
+        var row_limit = offsets.unsafe_ptr().unsafe_offset(
             Int(row_offsets.shape()[0].value()) - 1
         )
 

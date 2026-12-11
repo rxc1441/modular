@@ -29,6 +29,7 @@ from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
 from std.builtin.int import index as _index
 from std.builtin.rebind import downcast
 from std.collections._conditional import _ComptimeConditional
+from std.memory import MutOpaquePointer
 from std.memory import unsafe_stack_allocation as _std_stack_allocation
 from std.memory.pointer import unsafe_cast
 from max.gpu.host import DeviceBuffer, DeviceContext, DevicePointer, HostBuffer
@@ -38,7 +39,7 @@ from layout._fillers import BATCH_SIZE
 from std.sys import prefetch
 from std.sys.intrinsics import PrefetchOptions
 from std.utils import StaticTuple, Variant
-from std.utils.coord import Coord, DynamicCoord, _coerce_dynamic
+from std.utils.coord import Coord, DynamicCoord, _coerce_dynamic, coord
 
 from .swizzle import Swizzle
 
@@ -46,7 +47,6 @@ from .tensor_engine import (
     DeviceArgEngine,
     DevicePointerEngine,
     StaticTileOffset,
-    StorageIO,
     TensorOps,
     TensorEngine,
     TileIO,
@@ -605,13 +605,13 @@ comptime _SlicedLayout[
     layout: TensorLayout,
 ] = Layout[
     shape_types=_IntToComptimeInt[
-        *ParameterList.tabulate[
+        *ParameterList.Tabulate[
             _count_slice_dims[slices](),
             _indexed_extent_at[slices, layout, _],
         ]()
     ],
     stride_types=_IntToComptimeInt[
-        *ParameterList.tabulate[
+        *ParameterList.Tabulate[
             _count_slice_dims[slices](),
             _sliced_stride_at[slices, layout, _],
         ]()
@@ -623,6 +623,17 @@ Its rank is the number of slice arguments, since every `Int` argument drops
 its axis. Extents are the sliced subranges and strides are inherited from the
 surviving axes; the element offsets the slices start at live in the view's
 storage handle, not here."""
+
+comptime _static_extent_at[layout: TensorLayout, i: Int] = (
+    layout.static_shape[i]
+)
+"""Tabulator for `ParameterList.Tabulate` that reads static extent `i` of
+`layout`."""
+
+comptime _static_extents[layout: TensorLayout] = ParameterList.Tabulate[
+    layout.rank, _static_extent_at[layout, _]
+]()
+"""The static extents of `layout`, one per dimension."""
 
 comptime ImmTileTensor[
     dtype: DType,
@@ -812,7 +823,7 @@ struct TileTensor[
         tile_shape_types: TypeList[Trait=CoordLike, ...],
         *,
         linear_idx_type: DType = .int,
-        coord_types: TypeList[Trait=CoordLike, ...] = TypeList.splat[
+        coord_types: TypeList[Trait=CoordLike, ...] = TypeList.Splat[
             Trait=CoordLike, Self.rank, Scalar[linear_idx_type]
         ](),
     ] = TileTensor[
@@ -854,7 +865,7 @@ struct TileTensor[
     ] if conforms_to(
         Self.Engine, StaticTileOffset
     ) else Self.Engine.OffsetResultType[
-        TypeList.of[Scalar[linear_idx_type]]()
+        TypeList.Of[Scalar[linear_idx_type]]()
     ]
     """The engine of a tile of this tensor.
 
@@ -941,12 +952,12 @@ struct TileTensor[
     @staticmethod
     def _is_convertible_to_device_type[T: AnyType]() -> Bool:
         comptime if Self.mut:
-            return TypeList.of[
+            return TypeList.Of[
                 Self,
                 Self.OriginCastType[ImmOrigin(Self.origin)],
             ]().contains[T]()
         else:
-            return TypeList.of[Self]().contains[T]()
+            return TypeList.Of[Self]().contains[T]()
 
     @doc_hidden
     @staticmethod
@@ -1275,6 +1286,7 @@ struct TileTensor[
 
     @doc_hidden
     @inline(.always)
+    @deprecated(use=unsafe_ptr)
     def __getattr_param__[
         name: StringLiteral
     ](
@@ -1325,7 +1337,7 @@ struct TileTensor[
     def _offset_storage(
         self, offset: Some[CoordLike]
     ) -> Self.Engine.OffsetResultType[
-        TypeList.of[type_of(offset)]()
+        TypeList.Of[type_of(offset)]()
     ].StorageType[Self.dtype, Self.origin, Self.address_space]:
         """Advances `self`'s storage handle by `offset` elements via the
         engine.
@@ -1340,17 +1352,25 @@ struct TileTensor[
         non_temporal: Bool,
     ](self, offset: Some[Indexer]) -> SIMD[Self.dtype, width]:
         """Loads `width` elements at `offset` through the engine's raw
-        pointer, or through `StorageIO.load` for an engine whose storage has
-        none."""
-        comptime if conforms_to(Self.Engine, StorageIO):
-            return downcast[Self.Engine, StorageIO].load[
-                width=width,
-                alignment=alignment,
-                invariant=invariant,
-                non_temporal=non_temporal,
-            ](self._storage, _index(offset))
+        pointer, or as a `width`-element window through `TileIO.load` for an
+        engine that conforms to it."""
+        comptime if conforms_to(Self.Engine, TileIO):
+            comptime dims = ParameterList.Of[_index(width)]()
+            comptime Value = downcast[Self.Engine, TileIO].TileValueType[
+                Self.dtype, dims, Self.address_space
+            ]
+            comptime assert Value == SIMD[Self.dtype, width], (
+                "TileTensor: the engine has no element access in this"
+                " address space; `load[*dims](at=coord)` loads a window and"
+                " `load()` the whole tile"
+            )
+            return rebind[SIMD[Self.dtype, width]](
+                downcast[Self.Engine, TileIO].load[*dims](
+                    (self._storage, self.layout), Coord(_index(offset))
+                )
+            )
         else:
-            return self.ptr.unsafe_load[
+            return self.unsafe_ptr().unsafe_load[
                 width=width,
                 alignment=alignment,
                 invariant=invariant,
@@ -1363,16 +1383,29 @@ struct TileTensor[
         non_temporal: Bool = False,
     ](self, offset: Some[Indexer], value: SIMD[Self.dtype, _]) where Self.mut:
         """Stores `value` at `offset` through the engine's raw pointer, or
-        through `StorageIO.store` for an engine whose storage has none."""
+        as a window of its width through `TileIO.store` for an engine that
+        conforms to it."""
         # `where Self.mut` does not narrow `Self.origin`'s mutability
         # parameter to `True`, so cast to the mutable storage or pointer type
         # `store` requires.
-        comptime if conforms_to(Self.Engine, StorageIO):
-            downcast[Self.Engine, StorageIO].store[
-                alignment=alignment, non_temporal=non_temporal
-            ](self._unsafe_storage_cast[to_mut=True](), _index(offset), value)
+        comptime if conforms_to(Self.Engine, TileIO):
+            comptime width = type_of(value).length
+            comptime dims = ParameterList.Of[_index(width)]()
+            comptime Value = downcast[Self.Engine, TileIO].TileValueType[
+                Self.dtype, dims, Self.address_space
+            ]
+            comptime assert Value == SIMD[Self.dtype, width], (
+                "TileTensor: the engine has no element access in this"
+                " address space; `store[*dims](value, at=coord)` stores a"
+                " window and `store(value)` the whole tile"
+            )
+            downcast[Self.Engine, TileIO].store[*dims](
+                (self._unsafe_storage_cast[to_mut=True](), self.layout),
+                Coord(_index(offset)),
+                rebind[Value](value),
+            )
         else:
-            self.ptr.unsafe_mut_cast[True]().unsafe_store[
+            self.unsafe_ptr().unsafe_mut_cast[True]().unsafe_store[
                 alignment=alignment, non_temporal=non_temporal
             ](offset, value)
 
@@ -1549,7 +1582,7 @@ struct TileTensor[
         self,
         a0: _IndexOrSlice[...],
     ) -> Self._SubscriptViewType[
-        TypeList.of[Trait=_IndexOrSliceLike, type_of(a0)]()
+        TypeList.Of[Trait=_IndexOrSliceLike, type_of(a0)]()
     ]:
         """Fix or narrow each dimension, returning a view.
 
@@ -1622,7 +1655,7 @@ struct TileTensor[
         a0: _IndexOrSlice[...],
         a1: _IndexOrSlice[...],
     ) -> Self._SubscriptViewType[
-        TypeList.of[Trait=_IndexOrSliceLike, type_of(a0), type_of(a1)]()
+        TypeList.Of[Trait=_IndexOrSliceLike, type_of(a0), type_of(a1)]()
     ]:
         """Fixes or narrows each of 2 dimensions, returning a view.
 
@@ -1644,7 +1677,7 @@ struct TileTensor[
         a1: _IndexOrSlice[...],
         a2: _IndexOrSlice[...],
     ) -> Self._SubscriptViewType[
-        TypeList.of[
+        TypeList.Of[
             Trait=_IndexOrSliceLike, type_of(a0), type_of(a1), type_of(a2)
         ]()
     ]:
@@ -1670,7 +1703,7 @@ struct TileTensor[
         a2: _IndexOrSlice[...],
         a3: _IndexOrSlice[...],
     ) -> Self._SubscriptViewType[
-        TypeList.of[
+        TypeList.Of[
             Trait=_IndexOrSliceLike,
             type_of(a0),
             type_of(a1),
@@ -1702,7 +1735,7 @@ struct TileTensor[
         a3: _IndexOrSlice[...],
         a4: _IndexOrSlice[...],
     ) -> Self._SubscriptViewType[
-        TypeList.of[
+        TypeList.Of[
             Trait=_IndexOrSliceLike,
             type_of(a0),
             type_of(a1),
@@ -1737,7 +1770,7 @@ struct TileTensor[
         a4: _IndexOrSlice[...],
         a5: _IndexOrSlice[...],
     ) -> Self._SubscriptViewType[
-        TypeList.of[
+        TypeList.Of[
             Trait=_IndexOrSliceLike,
             type_of(a0),
             type_of(a1),
@@ -2025,38 +2058,111 @@ struct TileTensor[
         )
 
     @inline(.always)
+    def load[
+        *dims: Int
+    ](self, *, at: Coord) -> downcast[Self.Engine, TileIO].TileValueType[
+        Self.dtype, dims, Self.address_space
+    ] where conforms_to(Self.Engine, TileIO):
+        """Loads the window of extents `dims` at `at` into the engine's
+        register value type.
+
+        Only available when the engine conforms to `TileIO`, which decides
+        the windows and offsets it supports. `at` is a keyword argument, so
+        that a call to the element-granular `load(coord)` never selects this
+        overload. The engine receives `at` as written, not the linear index
+        the layout computes from it.
+
+        Parameters:
+            dims: The extents of the window, one per dimension.
+
+        Args:
+            at: The coordinates of the window's first element.
+
+        Returns:
+            The window's contents, as the engine's value type for a window
+            of extents `dims`.
+        """
+        comptime assert (
+            Self.is_compatible_with[at.Ts]
+            or at.rank == Self.flat_rank
+            or at.rank == 1
+        )
+
+        return Self.Engine.load[*dims]((self._storage, self.layout), at)
+
+    @inline(.always)
+    def store[
+        *dims: Int
+    ](
+        self,
+        value: downcast[Self.Engine, TileIO].TileValueType[
+            Self.dtype, dims, Self.address_space
+        ],
+        *,
+        at: Coord,
+    ) where Self.mut and conforms_to(Self.Engine, TileIO):
+        """Stores an engine register value over the window of extents `dims`
+        at `at`.
+
+        Only available when the engine conforms to `TileIO`, which decides
+        the windows and offsets it supports. `at` is a keyword argument, so
+        that a call to the element-granular `store(coord, value)` never
+        selects this overload. The engine receives `at` as written, not the
+        linear index the layout computes from it.
+
+        Parameters:
+            dims: The extents of the window, one per dimension.
+
+        Args:
+            value: The register value to store.
+            at: The coordinates of the window's first element.
+        """
+        comptime assert (
+            Self.is_compatible_with[at.Ts]
+            or at.rank == Self.flat_rank
+            or at.rank == 1
+        )
+
+        Self.Engine.store[*dims](
+            (self._unsafe_storage_cast[to_mut=True](), self.layout), at, value
+        )
+
+    @inline(.always)
     def load(
         self,
     ) -> downcast[Self.Engine, TileIO].TileValueType[
-        Self.dtype
+        Self.dtype, _static_extents[Self.LayoutType], Self.address_space
     ] where conforms_to(Self.Engine, TileIO):
         """Loads the whole tile into the engine's register value type.
 
-        Only available when the engine conforms to `TileIO`. The
-        coordinate-taking `load` overload is the element-granular path and is
-        unaffected.
+        Only available when the engine conforms to `TileIO`.
 
         Returns:
-            The tile's contents as `Engine.TileValueType[dtype]`.
+            The tile's contents, as the engine's value type for a window of
+            the tile's extents.
         """
-        return Self.Engine.load_tile((self._storage, self.layout))
+        return Self.Engine.load[*_static_extents[Self.LayoutType]](
+            (self._storage, self.layout), coord[0]
+        )
 
     @inline(.always)
     def store(
         self,
-        value: downcast[Self.Engine, TileIO].TileValueType[Self.dtype],
+        value: downcast[Self.Engine, TileIO].TileValueType[
+            Self.dtype, _static_extents[Self.LayoutType], Self.address_space
+        ],
     ) where Self.mut and conforms_to(Self.Engine, TileIO):
         """Stores an engine register value over the whole tile.
 
-        Only available when the engine conforms to `TileIO`. The
-        coordinate-taking `store` overload is the element-granular path and
-        is unaffected.
+        Only available when the engine conforms to `TileIO`.
 
         Args:
             value: The register value to store.
         """
-        Self.Engine.store_tile(
-            (self._unsafe_storage_cast[to_mut=True](), self.layout), value
+        Self.Engine.store[*_static_extents[Self.LayoutType]](
+            (self._unsafe_storage_cast[to_mut=True](), self.layout),
+            coord[0],
+            value,
         )
 
     @inline(.nodebug)
@@ -2481,13 +2587,16 @@ struct TileTensor[
         # cleanly; without it the inferred dtype is a comptime expression that
         # fails to unify across the two pointer arguments.
         var dst_ptr = (
-            self.ptr.unsafe_address_space_cast[.shared]()
+            self.unsafe_ptr()
+            .unsafe_address_space_cast[.shared]()
             .unsafe_mut_cast[True]()
             .unsafe_bitcast[Scalar[Self.dtype]]()
         )
-        var src_ptr = src.ptr.unsafe_address_space_cast[
-            .global
-        ]().unsafe_bitcast[Scalar[Self.dtype]]()
+        var src_ptr = (
+            src.unsafe_ptr()
+            .unsafe_address_space_cast[.global]()
+            .unsafe_bitcast[Scalar[Self.dtype]]()
+        )
 
         comptime for i in range(num_vecs):
             var src_idx = src.layout[linear_idx_type=src.linear_idx_type](
@@ -2681,7 +2790,7 @@ struct TileTensor[
     def tile[
         *tile_sizes: Int, stride_layout: TensorLayout
     ](self, coordinates: Coord) -> Self.OffsetViewType[
-        TypeList.of[Scalar[Self.linear_idx_type]](),
+        TypeList.Of[Scalar[Self.linear_idx_type]](),
         Layout[
             shape_types=_IntToComptimeInt[*tile_sizes],
             stride_types=stride_layout._shape_types,
@@ -2771,7 +2880,7 @@ struct TileTensor[
         *tile_sizes: Int
     ](self, coordinates: Coord) -> Tuple[
         Self.OffsetViewType[
-            TypeList.of[Int](),
+            TypeList.Of[Int](),
             Layout[
                 shape_types=_IntToComptimeInt[*tile_sizes],
                 stride_types=Self.LayoutType._stride_types,
@@ -2803,7 +2912,7 @@ struct TileTensor[
         *tile_sizes: Int, stride_layout: TensorLayout
     ](self, coordinates: Coord) -> Tuple[
         Self.OffsetViewType[
-            TypeList.of[Int](),
+            TypeList.Of[Int](),
             Layout[
                 shape_types=_IntToComptimeInt[*tile_sizes],
                 stride_types=stride_layout._shape_types,
@@ -2970,7 +3079,7 @@ struct TileTensor[
         thread_layout: Layout,
         swizzle: Optional[Swizzle] = None,
     ](self, thread_id: Int) -> Self.OffsetViewType[
-        TypeList.of[Scalar[Self.linear_idx_type]](),
+        TypeList.Of[Scalar[Self.linear_idx_type]](),
         Layout[
             shape_types=_Divide[
                 Self.LayoutType._shape_types,
@@ -3022,7 +3131,7 @@ struct TileTensor[
                     Self.LayoutType._stride_types, thread_layout.shape_types
                 ],
             ],
-            Engine=Self.Engine.OffsetResultType[TypeList.of[Int]()],
+            Engine=Self.Engine.OffsetResultType[TypeList.Of[Int]()],
             address_space=Self.address_space,
         ],
         DynamicCoord[.int, thread_layout.shape_types.length],
@@ -3211,7 +3320,7 @@ struct TileTensor[
             Self.LayoutType._stride_types,
         ],
         ImmOrigin(Self.origin),
-        Engine=Self.Engine.OffsetResultType[TypeList.of[Int]()],
+        Engine=Self.Engine.OffsetResultType[TypeList.Of[Int]()],
         address_space=Self.address_space,
         linear_idx_type=Self.linear_idx_type,
     ]
@@ -3316,7 +3425,7 @@ struct TileTensor[
             Self.LayoutType._stride_types,
         ],
         ImmOrigin(Self.origin),
-        Engine=Self.Engine.OffsetResultType[TypeList.of[Int]()],
+        Engine=Self.Engine.OffsetResultType[TypeList.Of[Int]()],
         address_space=Self.address_space,
         linear_idx_type=Self.linear_idx_type,
     ]
@@ -3432,7 +3541,7 @@ struct TileTensor[
     def slice[
         *slices: _IndexOrSlice[]
     ](self) -> Self.OffsetViewType[
-        TypeList.of[_SlicedOffset[slices, Self.LayoutType]](),
+        TypeList.Of[_SlicedOffset[slices, Self.LayoutType]](),
         _SlicedLayout[slices, Self.LayoutType],
     ] where (slices.length == Self.flat_rank and Self.all_dims_known):
         """Extract a view of the tensor, fixing or subslicing each dimension.
@@ -3917,28 +4026,6 @@ struct TileTensor[
             self.layout,
         }
 
-    @doc_hidden
-    @inline(.nodebug)
-    @deprecated(use=as_unsafe_any_origin)
-    def as_any_origin(self) -> Self.OriginCastType[AnyOrigin[mut=Self.mut]]:
-        return self.as_unsafe_any_origin()
-
-    @inline(.always)
-    @deprecated(use=as_imm)
-    def as_immut(
-        self,
-    ) -> Self.OriginCastType[ImmOrigin(Self.origin)]:
-        """
-        Return an immutable version of this tensor.
-
-        Returns:
-            A `TileTensor` covering the same elements, but without mutability.
-        """
-        return {
-            self._unsafe_storage_cast[to_origin=ImmOrigin(Self.origin)](),
-            self.layout,
-        }
-
     @inline(.always)
     def as_imm(self) -> Self.OriginCastType[ImmOrigin(Self.origin)]:
         """
@@ -4032,7 +4119,7 @@ struct TileTensor[
         ), "DeviceBuffer is only used on GENERIC address space"
         return DeviceBuffer[Self.dtype](
             ctx,
-            self.ptr,
+            self.unsafe_ptr(),
             self.num_elements(),
             owning=False,
         )
@@ -4671,7 +4758,7 @@ def _distribute[
     data_layout_tensor: TileTensor,
     thread_id: Int,
 ) -> data_layout_tensor.OffsetViewType[
-    TypeList.of[Scalar[data_layout_tensor.linear_idx_type]](),
+    TypeList.Of[Scalar[data_layout_tensor.linear_idx_type]](),
     Layout[
         shape_types=_Divide[
             data_layout_tensor.LayoutType._shape_types,
@@ -4773,7 +4860,7 @@ def _distribute_with_offset[
     thread_id: Int,
 ) -> Tuple[
     data_layout_tensor.OffsetViewType[
-        TypeList.of[Int](),
+        TypeList.Of[Int](),
         Layout[
             shape_types=_Divide[
                 data_layout_tensor.LayoutType._shape_types,
@@ -4856,7 +4943,7 @@ def _distribute_with_offset[
         stride_types=NewStrideTypes,
     ]
     return (
-        data_layout_tensor.OffsetViewType[TypeList.of[Int](), ResultLayout](
+        data_layout_tensor.OffsetViewType[TypeList.Of[Int](), ResultLayout](
             data_layout_tensor._offset_storage(swizzled_offset),
             layout,
         ),
@@ -5055,7 +5142,7 @@ def _tile_with_offset[
     tile_coords: Coord[*coord_types],
 ) -> Tuple[
     data_layout_tensor.OffsetViewType[
-        TypeList.of[Int](),
+        TypeList.Of[Int](),
         Layout[
             shape_types=tile_shape_types,
             stride_types=data_layout_tensor.LayoutType._stride_types,
@@ -5097,7 +5184,7 @@ def _tile_with_offset[
 
     return (
         data_layout_tensor.OffsetViewType[
-            TypeList.of[Int](),
+            TypeList.Of[Int](),
             Layout[
                 shape_types=tile_shape_types,
                 stride_types=data_layout_tensor.LayoutType._stride_types,
@@ -5124,7 +5211,7 @@ def _tile[
     tile_shape: Coord[*tile_shape_types],
     tile_coords: Coord[*coord_types],
 ) -> data_layout_tensor.OffsetViewType[
-    TypeList.of[Scalar[data_layout_tensor.linear_idx_type]](),
+    TypeList.Of[Scalar[data_layout_tensor.linear_idx_type]](),
     Layout[
         shape_types=tile_shape_types,
         stride_types=stride_layout._shape_types,
@@ -5156,7 +5243,7 @@ def _tile[
     )
 
     return data_layout_tensor.OffsetViewType[
-        TypeList.of[Scalar[data_layout_tensor.linear_idx_type]](),
+        TypeList.Of[Scalar[data_layout_tensor.linear_idx_type]](),
         Layout[
             shape_types=tile_shape_types,
             stride_types=stride_layout._shape_types,
@@ -5181,7 +5268,7 @@ def _tile_with_offset[
     tile_coords: Coord[*coord_types],
 ) -> Tuple[
     data_layout_tensor.OffsetViewType[
-        TypeList.of[Int](),
+        TypeList.Of[Int](),
         Layout[
             shape_types=tile_shape_types,
             stride_types=stride_layout._shape_types,
@@ -5216,7 +5303,7 @@ def _tile_with_offset[
 
     return (
         data_layout_tensor.OffsetViewType[
-            TypeList.of[Int](),
+            TypeList.Of[Int](),
             Layout[
                 shape_types=tile_shape_types,
                 stride_types=stride_layout._shape_types,
@@ -5341,7 +5428,7 @@ def _vectorize[
                 address_space=data_layout_tensor.address_space,
                 origin=data_layout_tensor.origin,
             ]
-        ](data_layout_tensor.ptr),
+        ](data_layout_tensor.unsafe_ptr()),
         new_layout,
     }
 
@@ -5379,7 +5466,7 @@ comptime _StaticSplitShape[
     count: Int,
     axis: Int,
     element_types: TypeList[Trait=CoordLike, ...],
-] = TypeList.tabulate[
+] = TypeList.Tabulate[
     element_types.length,
     _StaticSplitShapeTabulator[count, axis, element_types, _],
 ]
@@ -5397,7 +5484,7 @@ comptime _DynamicSplitShape[
     dtype: DType,
     axis: Int,
     element_types: TypeList[Trait=CoordLike, ...],
-] = TypeList.tabulate[
+] = TypeList.Tabulate[
     element_types.length,
     _DynamicSplitShapeTabulator[dtype, axis, element_types, _],
 ]
@@ -5432,7 +5519,7 @@ comptime _ArgHeadTabulator[
 
 comptime _KeptArgs[
     args: TypeList[Trait=_IndexOrSliceLike, ...], up_to: Int = args.length
-] = TypeList.tabulate[up_to, _ArgHeadTabulator[args, _]]().filter_idx[
+] = TypeList.Tabulate[up_to, _ArgHeadTabulator[args, _]]().FilterIdx[
     _KeepsAxis
 ]()
 """The arguments among the first `up_to` that keep their axis, in order."""
@@ -5486,9 +5573,9 @@ comptime _SubscriptShape[
     args: TypeList[Trait=_IndexOrSliceLike, ...],
     layout: TensorLayout,
     dtype: DType,
-] = TypeList.tabulate[
+] = TypeList.Tabulate[
     args.length, _ExtentTabulator[args, layout, dtype, _]
-]().filter_idx[
+]().FilterIdx[
     _KeepWhereArgKeepsAxis[args, _, _]
 ]
 """The extents of the axes a subscript keeps."""
@@ -5497,7 +5584,7 @@ comptime _SubscriptShape[
 comptime _SubscriptStride[
     args: TypeList[Trait=_IndexOrSliceLike, ...],
     stride_types: TypeList[Trait=CoordLike, ...],
-] = stride_types.filter_idx[_KeepWhereArgKeepsAxis[args, _, _]]
+] = stride_types.FilterIdx[_KeepWhereArgKeepsAxis[args, _, _]]
 """Strides are inherited whole -- neither fixing an axis nor narrowing one
 changes the step between the elements that survive."""
 
@@ -5545,7 +5632,7 @@ comptime _SubscriptOffset[
     args: TypeList[Trait=_IndexOrSliceLike, ...],
     layout: TensorLayout,
     dtype: DType,
-] = TypeList.of[
+] = TypeList.Of[
     Trait=CoordLike,
     ComptimeInt[_subscript_static_offset[args, layout]()],
     Scalar[dtype],
@@ -5566,7 +5653,7 @@ comptime _ReturnBool[value: Bool]: Bool = value
 comptime _IsRowMajor[
     shape_types: TypeList[Trait=CoordLike, ...],
     stride_types: TypeList[Trait=CoordLike, ...],
-]: Bool = ParameterList.tabulate[
+]: Bool = ParameterList.Tabulate[
     stride_types.length,
     _IsRowMajorTabulator[_RowMajor[*shape_types], stride_types, _],
 ]().all[

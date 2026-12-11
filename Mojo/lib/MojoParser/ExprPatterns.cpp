@@ -686,14 +686,27 @@ LogicalResult ListLiteralNode::buildCheckList(
   return success();
 }
 
+/// True when `type` conforms to `EnumLike`.
+static bool isEnumLikeType(SharedState &shared, ASTType type, SMLoc loc,
+                           TypedAttr assumptions) {
+  TraitASTDecl *traitDecl = shared.lookupEnumLikeTrait(loc);
+  if (!traitDecl)
+    return false;
+  return type
+      .doesConformTo(
+          TraitType::get(getFullyResolvedSymbolRef(traitDecl->getOp())), shared,
+          assumptions)
+      .isTrue();
+}
+
 LogicalResult
 CallNode::buildCheckList(PatternMatchBuilder &builder, CValue subject,
                          const PatternPath *path,
                          SmallVectorImpl<const PatternCommand *> &out) const {
   ASTType subjectType = path->type;
 
-  if (subjectType.provenConformsToBuiltinTrait(
-          "EnumLike", getLoc(), builder.shared, builder.shared.noAssumptions))
+  if (isEnumLikeType(builder.shared, subjectType, getLoc(),
+                     builder.shared.noAssumptions))
     return buildEnumCheckList(builder, subject, path, out);
 
   IREmitter emitter = builder.getParamEmitter();
@@ -814,9 +827,8 @@ LogicalResult LIT::checkEnumCaseNamesReadable(PatternMatchBuilder &builder,
                                               const PatternPath *rootPath,
                                               SMLoc loc) {
   ASTType subjectType = rootPath->type;
-  if (!subjectType.provenConformsToBuiltinTrait(
-          "EnumLike", loc, builder.shared,
-          builder.declScope.getScopeAssumptions()))
+  if (!isEnumLikeType(builder.shared, subjectType, loc,
+                      builder.declScope.getScopeAssumptions()))
     return success();
   IREmitter emitter = builder.getParamEmitter();
   // A failed reading already reported its error.
@@ -1133,8 +1145,8 @@ LogicalResult AttributeRefNode::buildCheckList(
     PatternMatchBuilder &builder, CValue subject, const PatternPath *path,
     SmallVectorImpl<const PatternCommand *> &out) const {
   ASTType subjectType = path->type;
-  if (subjectType.provenConformsToBuiltinTrait(
-          "EnumLike", getLoc(), builder.shared, builder.shared.noAssumptions)) {
+  if (isEnumLikeType(builder.shared, subjectType, getLoc(),
+                     builder.shared.noAssumptions)) {
     IREmitter emitter = builder.getParamEmitter();
     if (subject && failed(checkEnumCaseTypeBase(emitter, subject, base, this)))
       return failure();
@@ -1156,8 +1168,8 @@ LogicalResult InferredAttributeRefNode::buildCheckList(
     PatternMatchBuilder &builder, CValue subject, const PatternPath *path,
     SmallVectorImpl<const PatternCommand *> &out) const {
   ASTType subjectType = path->type;
-  if (subjectType.provenConformsToBuiltinTrait(
-          "EnumLike", getLoc(), builder.shared, builder.shared.noAssumptions)) {
+  if (isEnumLikeType(builder.shared, subjectType, getLoc(),
+                     builder.shared.noAssumptions)) {
     IREmitter emitter = builder.getParamEmitter();
     auto caseIndex = lookupEnumCaseIndex(emitter, subjectType, *this, this);
     if (!caseIndex)
@@ -1177,25 +1189,32 @@ LogicalResult InferredAttributeRefNode::buildCheckList(
 // PatternCommandList emission
 //===----------------------------------------------------------------------===//
 
-/// Return element `index`, of type `elementType`, of `payload`, a `Tuple`
-/// payload in memory, projected as `Tuple.__getitem_param__` does.
-static CValue emitEnumPayloadElement(IREmitter &emitter, CValue payload,
-                                     size_t index, ASTType elementType,
-                                     const ExprNode *expr) {
+/// Project an element of a memory-backed enum payload, preserving the
+/// payload's origin.
+static Value emitEnumPayloadElementRef(IREmitter &emitter, CValue payload,
+                                       size_t index, ASTType elementType,
+                                       const ExprNode *expr) {
   SyntheticNode payloadNode(expr->getLoc(), payload);
   AttributeRefNode storageRef(&payloadNode, expr->getLoc(), "_mlir_value");
   CValue storage = emitter.emitExprCValue(&storageRef, EC_AttributeRefBase);
   if (!storage)
     return {};
-  Location loc = expr->getLocation(emitter);
-  Value storagePtr = RefToPointerOp::create(*emitter.builder, loc,
-                                            storage.getMValueReference());
-  Value eltPtr =
-      KGEN::StructGEPOp::create(*emitter.builder, loc, storagePtr, index);
+  auto indexAttr =
+      IntegerAttr::get(IndexType::get(emitter.getContext()), index);
   auto eltRefType = cast<RefType>(payload.getMValueReference().getType())
                         .getWithElement(elementType.mlirType);
+  return RefStructGEROp::create(*emitter.builder, expr->getLocation(emitter),
+                                eltRefType, indexAttr,
+                                storage.getMValueReference());
+}
+
+static CValue emitEnumPayloadElement(IREmitter &emitter, CValue payload,
+                                     size_t index, ASTType elementType,
+                                     const ExprNode *expr) {
   Value eltRef =
-      RefFromKgenPtrOp::create(*emitter.builder, loc, eltRefType, eltPtr);
+      emitEnumPayloadElementRef(emitter, payload, index, elementType, expr);
+  if (!eltRef)
+    return {};
   if (payload.getIfMLValue())
     return MLValue(eltRef);
   if (payload.getIfMBPValue())
@@ -1467,19 +1486,24 @@ PatternEmitState::getConsumedBindingValues(IREmitter &emitter,
     return success();
   Location loc = expr->getLocation(emitter);
   if (!tupleElements) {
+    CValue payload = getPathValue(emitter, ownerParent, expr);
+    if (!payload)
+      return failure();
     for (const PatternPath &childPath : children) {
-      CValue child = getPathValue(emitter, &childPath, expr);
-      auto childRef = child.getMValueReference();
-      if (!childRef)
+      Value elementRef = emitEnumPayloadElementRef(
+          emitter, payload, childPath.index, childPath.type, expr);
+      if (!elementRef)
         return failure();
+      Value pointer = RefToPointerOp::create(*emitter.builder, loc, elementRef);
 
       // Move the projected value into independent storage before disarming the
       // aggregate. This keeps the result an RValue without tying its physical
       // storage lifetime to the aggregate's temporary.
-      Value pointer = RefToPointerOp::create(*emitter.builder, loc, childRef);
+      // Earlier borrows must still resolve to the aggregate's origin even
+      // though this temporary owner shares its storage.
+      auto originName = emitter.getDeclScope().mangleParamName("pattern_child");
       Value ownedSource = RefFromPointerOp::create(
-          *emitter.builder, loc, pointer,
-          cast<RefType>(rootRef.getType()).getOrigin(),
+          *emitter.builder, loc, pointer, originName,
           StringAttr::get(emitter.getContext(), "(pattern child)"),
           /*startsUninit=*/false, /*endsUninit=*/true);
       RValue owned = emitter.emitIndependentRValue({MRValue(ownedSource), expr},
@@ -2288,9 +2312,8 @@ static bool collectFiniteDims(PatternMatchBuilder &builder,
                               const PatternPath *path, SMLoc loc,
                               SmallVectorImpl<MatchCoveringDim> &dims) {
   ASTType type = path->type;
-  if (type.provenConformsToBuiltinTrait(
-          "EnumLike", loc, builder.shared,
-          builder.declScope.getScopeAssumptions())) {
+  if (isEnumLikeType(builder.shared, type, loc,
+                     builder.declScope.getScopeAssumptions())) {
     IREmitter emitter = builder.getParamEmitter();
     auto names = getEnumCaseNames(emitter, type, loc);
     auto isExhaustive = getEnumIsExhaustive(emitter, type, loc);
@@ -2352,9 +2375,8 @@ static MatchCoveringSpace *createRootCoveringSpace(PatternMatchBuilder &builder,
   ASTType subjectType = rootPath->type;
 
   // EnumLike root → closed or open constructor space.
-  if (subjectType.provenConformsToBuiltinTrait(
-          "EnumLike", matchLoc, builder.shared,
-          builder.declScope.getScopeAssumptions())) {
+  if (isEnumLikeType(builder.shared, subjectType, matchLoc,
+                     builder.declScope.getScopeAssumptions())) {
     IREmitter emitter = builder.getParamEmitter();
     auto names = getEnumCaseNames(emitter, subjectType, matchLoc);
     auto isExhaustive = getEnumIsExhaustive(emitter, subjectType, matchLoc);

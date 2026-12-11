@@ -22,9 +22,9 @@ from std.memory import unsafe_memcmp
 from std.bit import byte_swap
 from std.math import iota
 from std.traits import (
-    IsTriviallyCopyable,
-    IsTriviallyDeinitable,
-    IsTriviallyMovable,
+    is_trivially_copyable,
+    is_trivially_deinitable,
+    is_trivially_movable,
 )
 from std.sys import _libc as libc
 from std.ffi import external_call
@@ -41,6 +41,7 @@ from std.sys import (
 )
 
 from std.algorithm import vectorize
+from std.memory.alloc import Layout, alloc, dealloc
 
 # ===-----------------------------------------------------------------------===#
 # memcmp
@@ -56,8 +57,8 @@ def _memcmp_impl_unconstrained[
     count: Int,
 ) -> Int:
     for i in range(count):
-        var s1i = s1[unsafe_offset=i]
-        var s2i = s2[unsafe_offset=i]
+        var s1i = s1.unsafe_offset(i)[]
+        var s2i = s2.unsafe_offset(i)[]
         if s1i != s2i:
             return 1 if s1i > s2i else -1
     return 0
@@ -171,8 +172,8 @@ def _memcmp_opt_impl_unconstrained[
                     s1.unsafe_bitcast[Byte](), s2.unsafe_bitcast[Byte](), count
                 )
         for i in range(count):
-            var s1i = s1[unsafe_offset=i]
-            var s2i = s2[unsafe_offset=i]
+            var s1i = s1.unsafe_offset(i)[]
+            var s2i = s2.unsafe_offset(i)[]
             if s1i != s2i:
                 return 1 if s1i > s2i else -1
         return 0
@@ -271,12 +272,12 @@ def _memcpy_impl(
     if n < 5:
         if n == 0:
             return
-        dest_data[unsafe_offset=0] = src_data[unsafe_offset=0]
-        dest_data[unsafe_offset=n - 1] = src_data[unsafe_offset=n - 1]
+        dest_data.unsafe_offset(0)[] = src_data.unsafe_offset(0)[]
+        dest_data.unsafe_offset(n - 1)[] = src_data.unsafe_offset(n - 1)[]
         if n <= 2:
             return
-        dest_data[unsafe_offset=1] = src_data[unsafe_offset=1]
-        dest_data[unsafe_offset=n - 2] = src_data[unsafe_offset=n - 2]
+        dest_data.unsafe_offset(1)[] = src_data.unsafe_offset(1)[]
+        dest_data.unsafe_offset(n - 2)[] = src_data.unsafe_offset(n - 2)[]
         return
 
     if n <= 16:
@@ -384,29 +385,21 @@ def unsafe_memmove[
         count: The number of elements to copy.
     """
     var n = count * size_of[T]()
-    # The interpreter does not support `llvm.memmove`
+    # The interpreter cannot evaluate `llvm.memmove`, but it runs
+    # `llvm.memcpy` natively. A copy through a temporary buffer takes two
+    # calls for any overlap. A chunked copy takes one call per
+    # `dest - src` bytes, which is slow for small shifts.
     if __is_run_in_comptime_interpreter:
-        var distance = Int(dest) - Int(src)
-        if distance == 0:
+        if n == 0 or Int(dest) == Int(src):
             return
-        var chunk = abs(distance)
-        var dest_bytes = dest.unsafe_bitcast[Byte]()
-        var src_bytes = src.unsafe_bitcast[Byte]()
-        if distance > 0:
-            for end in range(n, 0, -chunk):
-                var start = max(end - chunk, 0)
-                unsafe_memcpy(
-                    dest=dest_bytes.unsafe_offset(start),
-                    src=src_bytes.unsafe_offset(start),
-                    count=end - start,
-                )
-        else:
-            for start in range(0, n, chunk):
-                unsafe_memcpy(
-                    dest=dest_bytes.unsafe_offset(start),
-                    src=src_bytes.unsafe_offset(start),
-                    count=min(chunk, n - start),
-                )
+        var tmp = alloc(Layout[Byte](length=n))
+        unsafe_memcpy(
+            dest=tmp.unsafe_ptr(), src=src.unsafe_bitcast[Byte](), count=n
+        )
+        unsafe_memcpy(
+            dest=dest.unsafe_bitcast[Byte](), src=tmp.unsafe_ptr(), count=n
+        )
+        dealloc(tmp^)
     else:
         llvm_intrinsic["llvm.memmove", NoneType](
             # <dest>, <src>, <len>, <isvolatile>
@@ -424,6 +417,16 @@ def unsafe_memmove[
 
 @inline(.nodebug)
 def _memset_impl(ptr: MutPointer[Byte, ...], value: Byte, count: Int):
+    # On the CPU, `llvm.memset` becomes the libc `memset`, which fills whole
+    # vectors for any length. A vector loop of our own leaves scalar stores
+    # for the tail and is not recognized as a `memset`. The comptime
+    # interpreter cannot evaluate `llvm.memset`, and GPUs keep the vector
+    # loop, as `_memcpy_impl` does.
+    comptime if not is_gpu():
+        if not __is_run_in_comptime_interpreter:
+            llvm_intrinsic["llvm.memset", NoneType](ptr, value, count, False)
+            return
+
     def fill[width: Int](offset: Int) {imm}:
         ptr.unsafe_store(offset, SIMD[.uint8, width](value))
 
@@ -511,7 +514,7 @@ def _malloc[
         Pointer[T, MutUntrackedOrigin, address_space=.generic]
     ],
 ):
-    comptime MlirPointerType = type_of(result).T._mlir_type
+    comptime MlirPointerType = type_of(result).T._mlir_kgen_pointer_type
     var mlir_pointer: MlirPointerType
 
     comptime if is_gpu():
@@ -559,7 +562,7 @@ def _free(ptr: Optional[MutPointer[...]]):
             ]()[]
         )
     else:
-        comptime KgenPointerType = type_of(ptr).T._mlir_type
+        comptime KgenPointerType = type_of(ptr).T._mlir_kgen_pointer_type
         # SAFETY: Due to the niche optimization, `Optional[Pointer]` is
         # represented exactly as the `KgenPointerType` so we can do a bit-cast.
         var kgen_pointer = Pointer(to=ptr).unsafe_bitcast[KgenPointerType]()[]
@@ -620,7 +623,7 @@ def unsafe_uninit_move_n[
         behavior.
     """
 
-    comptime if IsTriviallyMovable[T]:
+    comptime if is_trivially_movable[T]:
         comptime if overlapping:
             unsafe_memmove(dest=dest, src=src, count=count)
         else:
@@ -686,7 +689,7 @@ def unsafe_uninit_copy_n[
         behavior.
     """
 
-    comptime if IsTriviallyCopyable[T]:
+    comptime if is_trivially_copyable[T]:
         comptime if overlapping:
             unsafe_memmove(dest=dest, src=src, count=count)
         else:
@@ -725,7 +728,7 @@ def unsafe_destroy_n[T: Deinitable](pointer: MutPointer[T, _], count: Int):
         must not be read or destroyed again until re-initialized.
     """
 
-    comptime if IsTriviallyDeinitable[T]:
+    comptime if is_trivially_deinitable[T]:
         # Trivial destructors don't need to be called!
         pass
     else:

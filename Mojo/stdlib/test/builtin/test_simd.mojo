@@ -144,7 +144,7 @@ def test_cast_init() raises:
         Float32(Float64(123456789.123456789)), Float32(123456789.123456789)
     )
 
-    # Float to int/uint floors
+    # Float to int/uint truncates toward zero
     assert_equal(Int64(Float64(42.2)), Int64(42))
 
     # Pass a scalar to initialize a SIMD vector with more elements
@@ -434,7 +434,7 @@ def test_issue_20421() raises:
     var allocation = alloc(a_layout).into_managed()
     var ptr = allocation.unsafe_ptr()
     for i in range(16 * 64):
-        ptr[unsafe_offset=i] = UInt8(i & 255)
+        ptr.unsafe_offset(i)[] = UInt8(i & 255)
     var av16 = (
         ptr.unsafe_offset(128 + 64 + 4)
         .unsafe_bitcast[Int32]()
@@ -2060,6 +2060,14 @@ def test_split() raises:
     var tup8 = SIMD[.uint, 8](1, 2, 3, 4, 5, 6, 7, 8).split()
     assert_equal(tup8[0], type_of(tup8[0])(1, 2, 3, 4))
     assert_equal(tup8[1], type_of(tup8[1])(5, 6, 7, 8))
+
+    # The halves have a concrete width, so they compare with a plain SIMD type.
+    var first, second = SIMD[.int32, 4](1, 2, 3, 4).split()
+    assert_equal(first, SIMD[.int32, 2](1, 2))
+    assert_equal(second, SIMD[.int32, 2](3, 4))
+    var lo, hi = SIMD[.uint8, 8](1, 2, 3, 4, 5, 6, 7, 8).split()
+    assert_equal(lo, SIMD[.uint8, 4](1, 2, 3, 4))
+    assert_equal(hi, SIMD[.uint8, 4](5, 6, 7, 8))
 
 
 def test_contains() raises:

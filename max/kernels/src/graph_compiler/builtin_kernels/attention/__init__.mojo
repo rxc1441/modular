@@ -152,14 +152,16 @@ from extensibility import (
     _MutableInputTensor as MutableInputTensor,
 )
 from std.logger import Logger
+from std.memory import MutOpaquePointer
+from std.sys import simd_width_of
 
 comptime logger = Logger()
 
-from std.utils import IndexList
 
 # ===-----------------------------------------------------------------------===#
 from builtin_kernels.rowwise_normalization import layer_norm_warp_lane
 from max.gpu import WARP_SIZE, lane_id
+from max.gpu.primitives import warp
 from nn.attention.gpu.mla_index_kpool import (
     kpool_append_ragged_paged,
     kpool_append_ragged_paged_knorm,
@@ -521,8 +523,11 @@ def _kpool_normed_key_lane[
 
     Lane `l` of the calling warp gets channels `[KPOOL_KNORM_LANE * l,
     KPOOL_KNORM_LANE * (l + 1))`, with the bits
-    `mo.composite.reduce.layer_norm` stores for them (`layer_norm_warp_lane`).
-    Every lane of the warp must call it.
+    `mo.composite.reduce.layer_norm` stores for them. The norm holds the key
+    as that kernel does (`layer_norm_warp_lane`): `head_dim / width` lanes at
+    the dtype's SIMD width, each further group of lanes on the same key. A
+    shuffle then hands each lane its channels. Every lane of the warp must
+    call it.
 
     Parameters:
         dtype: The keys' dtype (inferred).
@@ -542,19 +547,30 @@ def _kpool_normed_key_lane[
     comptime assert (
         head_dim == WARP_SIZE * KPOOL_KNORM_LANE
     ), "a key is one warp pass of KPOOL_KNORM_LANE channels a lane"
-    var col = Int(lane_id()) * KPOOL_KNORM_LANE
-    return layer_norm_warp_lane[
-        width=KPOOL_KNORM_LANE, warps_per_block=head_dim // WARP_SIZE
+    comptime width = simd_width_of[dtype]()
+    comptime lanes = head_dim // width
+    comptime per_lane = width // KPOOL_KNORM_LANE
+    comptime assert (
+        width % KPOOL_KNORM_LANE == 0 and lanes * width == head_dim
+    ), "the norm's lanes hold whole KPOOL_KNORM_LANE pieces"
+    var lane = Int(lane_id())
+    var col = (lane % lanes) * width
+    var normed = layer_norm_warp_lane[
+        width=width, warps_per_block=head_dim // WARP_SIZE, lanes=lanes
     ](
-        rebind[SIMD[dtype, KPOOL_KNORM_LANE]](
-            k.load[width=KPOOL_KNORM_LANE, element_alignment=KPOOL_KNORM_LANE](
-                Coord(row, col)
-            )
+        rebind[SIMD[dtype, width]](
+            k.load[width=width, element_alignment=width](Coord(row, col))
         ),
-        gamma.load[width=KPOOL_KNORM_LANE](Coord(col)),
-        beta.load[width=KPOOL_KNORM_LANE](Coord(col)),
+        gamma.load[width=width](Coord(col)),
+        beta.load[width=width](Coord(col)),
         epsilon,
     )
+    var held = warp.shuffle_idx(normed, UInt32(lane // per_lane))
+    var piece = held.slice[KPOOL_KNORM_LANE]()
+    comptime for j in range(1, per_lane):
+        if lane % per_lane == j:
+            piece = held.slice[KPOOL_KNORM_LANE, offset=j * KPOOL_KNORM_LANE]()
+    return piece
 
 
 @extensibility.register("attention.mla.kpool.seed_tail.knorm")
@@ -1361,7 +1377,7 @@ def _split_record_pointer(
     record: TileTensor[mut=False, DType.uint32, address_space=.generic, ...],
 ) -> ImmPointer[UInt32, ImmAnyOrigin]:
     """Returns the host pointer the split ops read the record through."""
-    return record.ptr.as_imm().unsafe_origin_cast[ImmAnyOrigin]()
+    return record.unsafe_ptr().as_imm().unsafe_origin_cast[ImmAnyOrigin]()
 
 
 @inline(.always)
@@ -5532,9 +5548,11 @@ def _mha_ragged_mixed_step_split[
         comptime for view_idx in range(2):
             comptime in_tail = view_idx == 1
             var view = split.tail if in_tail else split.head
-            var row_offsets = input_row_offsets.ptr.unsafe_mut_cast[
-                True
-            ]().unsafe_origin_cast[MutAnyOrigin]()
+            var row_offsets = (
+                input_row_offsets.unsafe_ptr()
+                .unsafe_mut_cast[True]()
+                .unsafe_origin_cast[MutAnyOrigin]()
+            )
             var rebased: Optional[DeviceBuffer[.uint32]] = None
             comptime if in_tail:
                 var rebased_buf = rebase_row_offsets[with_cache_offsets=False](
@@ -5555,14 +5573,16 @@ def _mha_ragged_mixed_step_split[
                 view.lengths_slot,
             )
             var q_view = TileTensor(
-                q.ptr.unsafe_offset(view.first_token * q_row_width),
+                q.unsafe_ptr().unsafe_offset(view.first_token * q_row_width),
                 tt_row_major(view.tokens, Idx[num_heads], Idx[q_depth]),
             ).as_imm()
             var offsets_view = TileTensor(
                 row_offsets, tt_row_major(view.rows + 1)
             ).as_imm()
             var output_view = TileTensor(
-                output.ptr.unsafe_offset(view.first_token * out_row_width),
+                output.unsafe_ptr().unsafe_offset(
+                    view.first_token * out_row_width
+                ),
                 tt_row_major(view.tokens, Idx[num_heads], Idx[out_depth]),
             )
             var decode_metadata: MHADecodeDispatchMetadata
@@ -5923,7 +5943,8 @@ trait _MLADecodeRaggedPagedScaledOp:
         var q_scale_ptr = (
             q_scales.to_tile_tensor[.float32]()
             .as_imm()
-            .ptr.unsafe_mut_cast[True]()
+            .unsafe_ptr()
+            .unsafe_mut_cast[True]()
             .unsafe_origin_cast[MutAnyOrigin]()
         )
 
@@ -6596,9 +6617,11 @@ def _sparse_indices_ptr[
         or Int(sparse_indices.dim[1]()) != indices_stride
     ):
         raise Error("sparse_indices must be [query tokens, indices_stride]")
-    return sparse_indices.ptr.unsafe_mut_cast[True]().unsafe_origin_cast[
-        MutAnyOrigin
-    ]()
+    return (
+        sparse_indices.unsafe_ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutAnyOrigin]()
+    )
 
 
 @inline(.always)
@@ -6959,10 +6982,10 @@ trait _MLADecodeGraphPagedFP8SparseOp:
                 )
 
         var topk_lengths_ptr = maybe_null_pointer[has_topk_lengths](
-            topk_lengths.to_tile_tensor[.int32]().ptr
+            topk_lengths.to_tile_tensor[.int32]().unsafe_ptr()
         )
         var attn_sink_ptr = maybe_null_pointer[has_attn_sink](
-            attn_sink.to_tile_tensor[.float32]().ptr
+            attn_sink.to_tile_tensor[.float32]().unsafe_ptr()
         )
         # Rows the indexer computed for their own token are packed to a
         # closed-form length (`SparseRowLayout`), which the mask applies
@@ -6972,10 +6995,11 @@ trait _MLADecodeGraphPagedFP8SparseOp:
         # `selection_lag` bounds, and the fold does not launch.
         var logical_indices_ptr = OptionalReg[MutPointer[Int32, MutAnyOrigin]]()
         comptime if index_share:
-            if max_prompt_length.to_tile_tensor[.uint32]().ptr[0] > 1:
+            if max_prompt_length.to_tile_tensor[.uint32]().unsafe_ptr()[0] > 1:
                 logical_indices_ptr = (
                     sparse_indices.to_tile_tensor[.int32]()
-                    .ptr.unsafe_mut_cast[True]()
+                    .unsafe_ptr()
+                    .unsafe_mut_cast[True]()
                     .unsafe_origin_cast[MutAnyOrigin]()
                 )
 
@@ -7522,10 +7546,10 @@ trait _MLADecodeGraphBF16PagedSparseOp:
                 )
 
         var topk_lengths_ptr = maybe_null_pointer[has_topk_lengths](
-            topk_lengths.to_tile_tensor[.int32]().ptr
+            topk_lengths.to_tile_tensor[.int32]().unsafe_ptr()
         )
         var attn_sink_ptr = maybe_null_pointer[has_attn_sink](
-            attn_sink.to_tile_tensor[.float32]().ptr
+            attn_sink.to_tile_tensor[.float32]().unsafe_ptr()
         )
 
         comptime mla_page_size = type_of(kv_blocks)._shape_types[3].static_value
@@ -7772,10 +7796,10 @@ trait _MLADecodeGraphBF16PagedSparseNVFP4Op:
         var num_tokens = Int(q.shape()[0].value())
 
         var topk_lengths_ptr = maybe_null_pointer[has_topk_lengths](
-            topk_lengths.to_tile_tensor[.int32]().ptr
+            topk_lengths.to_tile_tensor[.int32]().unsafe_ptr()
         )
         var attn_sink_ptr = maybe_null_pointer[has_attn_sink](
-            attn_sink.to_tile_tensor[.float32]().ptr
+            attn_sink.to_tile_tensor[.float32]().unsafe_ptr()
         )
 
         with Trace[TraceLevel.OP, target=context.target.device_kind_label()](
@@ -8954,14 +8978,16 @@ trait _MLAPrefillGraphDecodePagedFP8SparseOp:
                 Int(topk_lengths.shape()[0].value()),
                 Int(input_row_offsets.shape()[0].value()) - 1,
                 num_tokens,
-                Int(max_prompt_length.to_tile_tensor[.uint32]().ptr[0]),
+                Int(
+                    max_prompt_length.to_tile_tensor[.uint32]().unsafe_ptr()[0]
+                ),
             )
 
         var topk_lengths_ptr = maybe_null_pointer[has_topk_lengths](
-            topk_lengths.to_tile_tensor[.int32]().ptr
+            topk_lengths.to_tile_tensor[.int32]().unsafe_ptr()
         )
         var attn_sink_ptr = maybe_null_pointer[has_attn_sink](
-            attn_sink.to_tile_tensor[.float32]().ptr
+            attn_sink.to_tile_tensor[.float32]().unsafe_ptr()
         )
 
         with Trace[TraceLevel.OP, target=context.target.device_kind_label()](
@@ -9885,14 +9911,16 @@ trait _MLAPrefillGraphDecodePagedSparseOp:
                 Int(topk_lengths.shape()[0].value()),
                 Int(input_row_offsets.shape()[0].value()) - 1,
                 num_tokens,
-                Int(max_prompt_length.to_tile_tensor[.uint32]().ptr[0]),
+                Int(
+                    max_prompt_length.to_tile_tensor[.uint32]().unsafe_ptr()[0]
+                ),
             )
 
         var topk_lengths_ptr = maybe_null_pointer[has_topk_lengths](
-            topk_lengths.to_tile_tensor[.int32]().ptr
+            topk_lengths.to_tile_tensor[.int32]().unsafe_ptr()
         )
         var attn_sink_ptr = maybe_null_pointer[has_attn_sink](
-            attn_sink.to_tile_tensor[.float32]().ptr
+            attn_sink.to_tile_tensor[.float32]().unsafe_ptr()
         )
 
         with Trace[TraceLevel.OP, target=context.target.device_kind_label()](
@@ -10207,14 +10235,16 @@ trait _MLAPrefillGraphDecodePagedSparseNVFP4Op:
                 Int(topk_lengths.shape()[0].value()),
                 Int(input_row_offsets.shape()[0].value()) - 1,
                 num_tokens,
-                Int(max_prompt_length.to_tile_tensor[.uint32]().ptr[0]),
+                Int(
+                    max_prompt_length.to_tile_tensor[.uint32]().unsafe_ptr()[0]
+                ),
             )
 
         var topk_lengths_ptr = maybe_null_pointer[has_topk_lengths](
-            topk_lengths.to_tile_tensor[.int32]().ptr
+            topk_lengths.to_tile_tensor[.int32]().unsafe_ptr()
         )
         var attn_sink_ptr = maybe_null_pointer[has_attn_sink](
-            attn_sink.to_tile_tensor[.float32]().ptr
+            attn_sink.to_tile_tensor[.float32]().unsafe_ptr()
         )
 
         with Trace[TraceLevel.OP, target=context.target.device_kind_label()](

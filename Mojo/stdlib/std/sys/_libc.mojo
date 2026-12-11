@@ -24,11 +24,15 @@ from std.ffi import (
     c_size_t,
     c_pid_t,
     c_uint,
+    c_ulong,
     external_call,
     CStringSpan,
 )
+from std.memory import ImmOpaquePointer, MaybeUninit, MutOpaquePointer
 from std.sys import CompilationTarget
 from std.sys.info import platform_map
+from std.testing._ffi import CField
+from std.utils import StaticTuple
 
 # ===-----------------------------------------------------------------------===#
 # stdlib.h — core C standard library operations
@@ -234,6 +238,22 @@ def vfork() -> c_int:
     return external_call["vfork", c_int]()
 
 
+@inline(.always)
+def fork() -> c_pid_t:
+    """[`fork()`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/fork.html)
+    — create a new process.
+    """
+    return external_call["fork", c_pid_t]()
+
+
+@inline(.always)
+def _exit(status: c_int) -> Never:
+    """[`_exit()`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/_exit.html)
+    — terminate the process without running atexit handlers or flushing stdio.
+    """
+    external_call["_exit", Never](status)
+
+
 struct SignalCodes:
     comptime hup = 1  # (hang up)
     comptime int = 2  # (interrupt)
@@ -299,6 +319,53 @@ def waitpid(
 
 
 # ===-----------------------------------------------------------------------===#
+# sys/resource.h — resource limits
+# ===-----------------------------------------------------------------------===#
+
+comptime RLIMIT_CORE: c_int = 4
+"""The largest core dump the process may write, in bytes."""
+
+comptime rlim_t = UInt64
+"""C `rlim_t`: a resource limit; 64 bits on both Linux and macOS."""
+
+
+@fieldwise_init
+struct rlimit(TrivialRegisterPassable):
+    """C `struct rlimit`: the soft and hard limits of a resource."""
+
+    var rlim_cur: rlim_t
+    var rlim_max: rlim_t
+
+
+@inline(.always)
+def setrlimit(resource: c_int, rlim: ImmPointer[rlimit, _]) -> c_int:
+    """[`setrlimit()`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/getrlimit.html)
+    — control maximum resource consumption.
+    """
+    return external_call["setrlimit", c_int](resource, rlim)
+
+
+# ===-----------------------------------------------------------------------===#
+# sys/prctl.h — process control
+# ===-----------------------------------------------------------------------===#
+
+comptime PR_SET_DUMPABLE: c_int = platform_map[
+    T=c_int, "PR_SET_DUMPABLE", linux=c_int(4)
+]()
+"""Set whether the process can write a core dump or be attached to with
+`ptrace`. Linux only."""
+
+
+@inline(.always)
+def prctl(option: c_int, arg2: c_ulong) -> c_int:
+    """[`prctl()`](https://man7.org/linux/man-pages/man2/prctl.2.html)
+    — operations on a process or thread. Linux only.
+    """
+    comptime assert CompilationTarget.is_linux(), "prctl is Linux-only"
+    return external_call["prctl", c_int, num_fixed_args=1](option, arg2)
+
+
+# ===-----------------------------------------------------------------------===#
 # fcntl.h - Control over file descriptors
 # ===-----------------------------------------------------------------------===#
 
@@ -321,6 +388,30 @@ def fcntl[*Ts: Intable](fd: c_int, cmd: c_int, *args: *Ts) -> c_int:
     — file control.
     """
     return external_call["fcntl", c_int, num_fixed_args=2](fd, cmd, *args)
+
+
+comptime AT_FDCWD: c_int = platform_map[
+    T=c_int, "AT_FDCWD", linux=c_int(-100), macos=c_int(-2)
+]()
+"""The directory descriptor that makes an `*at` call resolve a relative path
+from the current directory."""
+comptime AT_SYMLINK_NOFOLLOW: c_int = platform_map[
+    T=c_int, "AT_SYMLINK_NOFOLLOW", linux=c_int(0x100), macos=c_int(0x20)
+]()
+"""Act on a symbolic link itself, not on its target."""
+comptime AT_REMOVEDIR: c_int = platform_map[
+    T=c_int, "AT_REMOVEDIR", linux=c_int(0x200), macos=c_int(0x80)
+]()
+"""Make `unlinkat` remove a directory."""
+comptime AT_SYMLINK_FOLLOW: c_int = platform_map[
+    T=c_int, "AT_SYMLINK_FOLLOW", linux=c_int(0x400), macos=c_int(0x40)
+]()
+"""Make `linkat` follow a symbolic link."""
+comptime AT_EMPTY_PATH: c_int = platform_map[
+    T=c_int, "AT_EMPTY_PATH", linux=c_int(0x1000)
+]()
+"""Act on the directory descriptor itself when the path is empty. Linux only.
+"""
 
 
 # ===-----------------------------------------------------------------------===#
@@ -448,6 +539,146 @@ struct itimerspec(TrivialRegisterPassable, Writable):
 
 comptime off_t = c_long
 """C `off_t`: a file size or offset, in bytes."""
+
+
+# ===-----------------------------------------------------------------------===#
+# sys/stat.h — file status
+# ===-----------------------------------------------------------------------===#
+
+
+struct statx_timestamp(TrivialRegisterPassable, Writable):
+    """C `struct statx_timestamp`: a file time. Linux only."""
+
+    var tv_sec: Int64
+    var tv_nsec: UInt32
+
+    @__annotation(CField(rename="__reserved"))
+    var _reserved: Int32
+
+    def __init__(out self):
+        # SAFETY: Every field is an integer, so all-zero bytes are a valid
+        # value.
+        self = MaybeUninit[Self].zeroed().unsafe_assume_init()
+
+
+# TODO: Newer kernel headers name parts of `__spare2` and `__spare3`, starting
+# with `stx_dio_mem_align` and `stx_dio_offset_align` in place of `__spare2`.
+# Once the ABI suite checks against them, add those fields.
+struct statx(TrivialRegisterPassable, Writable):
+    """C `struct statx`: the file status that `statx` returns. Linux only."""
+
+    var stx_mask: UInt32
+    var stx_blksize: UInt32
+    var stx_attributes: UInt64
+    var stx_nlink: UInt32
+    var stx_uid: UInt32
+    var stx_gid: UInt32
+    var stx_mode: UInt16
+
+    @__annotation(CField(rename="__spare0", c_type=.array("__u16", 1)))
+    var _spare0: StaticTuple[UInt16, 1]
+
+    var stx_ino: UInt64
+    var stx_size: UInt64
+    var stx_blocks: UInt64
+    var stx_attributes_mask: UInt64
+    var stx_atime: statx_timestamp
+    var stx_btime: statx_timestamp
+    var stx_ctime: statx_timestamp
+    var stx_mtime: statx_timestamp
+    var stx_rdev_major: UInt32
+    var stx_rdev_minor: UInt32
+    var stx_dev_major: UInt32
+    var stx_dev_minor: UInt32
+    var stx_mnt_id: UInt64
+
+    @__annotation(CField(rename="__spare2"))
+    var _spare2: UInt64
+
+    @__annotation(CField(rename="__spare3", c_type=.array("__u64", 12)))
+    var _spare3: StaticTuple[UInt64, 12]
+
+    def __init__(out self):
+        # SAFETY: Every field is an integer or a struct of integers, so
+        # all-zero bytes are a valid value.
+        self = MaybeUninit[Self].zeroed().unsafe_assume_init()
+
+
+comptime STATX_TYPE: UInt32 = platform_map[
+    T=UInt32, "STATX_TYPE", linux=UInt32(0x1)
+]()
+"""Request the file type in `stx_mode`. Linux only."""
+comptime STATX_MODE: UInt32 = platform_map[
+    T=UInt32, "STATX_MODE", linux=UInt32(0x2)
+]()
+"""Request the permission bits in `stx_mode`. Linux only."""
+comptime STATX_NLINK: UInt32 = platform_map[
+    T=UInt32, "STATX_NLINK", linux=UInt32(0x4)
+]()
+"""Request `stx_nlink`. Linux only."""
+comptime STATX_UID: UInt32 = platform_map[
+    T=UInt32, "STATX_UID", linux=UInt32(0x8)
+]()
+"""Request `stx_uid`. Linux only."""
+comptime STATX_GID: UInt32 = platform_map[
+    T=UInt32, "STATX_GID", linux=UInt32(0x10)
+]()
+"""Request `stx_gid`. Linux only."""
+comptime STATX_ATIME: UInt32 = platform_map[
+    T=UInt32, "STATX_ATIME", linux=UInt32(0x20)
+]()
+"""Request `stx_atime`. Linux only."""
+comptime STATX_MTIME: UInt32 = platform_map[
+    T=UInt32, "STATX_MTIME", linux=UInt32(0x40)
+]()
+"""Request `stx_mtime`. Linux only."""
+comptime STATX_CTIME: UInt32 = platform_map[
+    T=UInt32, "STATX_CTIME", linux=UInt32(0x80)
+]()
+"""Request `stx_ctime`. Linux only."""
+comptime STATX_INO: UInt32 = platform_map[
+    T=UInt32, "STATX_INO", linux=UInt32(0x100)
+]()
+"""Request `stx_ino`. Linux only."""
+comptime STATX_SIZE: UInt32 = platform_map[
+    T=UInt32, "STATX_SIZE", linux=UInt32(0x200)
+]()
+"""Request `stx_size`. Linux only."""
+comptime STATX_BLOCKS: UInt32 = platform_map[
+    T=UInt32, "STATX_BLOCKS", linux=UInt32(0x400)
+]()
+"""Request `stx_blocks`. Linux only."""
+comptime STATX_BASIC_STATS: UInt32 = platform_map[
+    T=UInt32, "STATX_BASIC_STATS", linux=UInt32(0x7FF)
+]()
+"""Request everything `stat` returns: `STATX_TYPE` through `STATX_BLOCKS`.
+Linux only."""
+comptime STATX_BTIME: UInt32 = platform_map[
+    T=UInt32, "STATX_BTIME", linux=UInt32(0x800)
+]()
+"""Request `stx_btime`, the creation time. Linux only."""
+comptime STATX_MNT_ID: UInt32 = platform_map[
+    T=UInt32, "STATX_MNT_ID", linux=UInt32(0x1000)
+]()
+"""Request `stx_mnt_id`, which the kernel returns even when not requested.
+Linux only."""
+
+
+# ===-----------------------------------------------------------------------===#
+# sys/uio.h — vectored I/O
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct iovec(TrivialRegisterPassable, Writable):
+    """C `struct iovec`: one buffer of a vectored read or write. `iov_base` is
+    the buffer's address as an integer."""
+
+    @__annotation(CField(c_type="void *"))
+    var iov_base: uintptr_t
+
+    @__annotation(CField(c_type="size_t"))
+    var iov_len: c_size_t
 
 
 # ===-----------------------------------------------------------------------===#

@@ -35,6 +35,8 @@ from max.gpu.memory import (
 )
 from layout import (
     coord,
+    ImmTileTensor,
+    MutTileTensor,
     TensorLayout,
     TileTensor,
     col_major,
@@ -103,9 +105,9 @@ def naive_matrix_multiplication[
     BM: Int,
     BN: Int,
 ](
-    a: TileTensor[dtype, a_layout, MutAnyOrigin],
-    b: TileTensor[dtype, b_layout, MutAnyOrigin],
-    c: TileTensor[mut=True, dtype, c_layout, MutAnyOrigin],
+    a: ImmTileTensor[dtype, a_layout, ImmUntrackedOrigin],
+    b: ImmTileTensor[dtype, b_layout, ImmUntrackedOrigin],
+    c: MutTileTensor[dtype, c_layout, MutUntrackedOrigin],
 ):
     """
     GEMM kernel that performs matrix multiplication C = A * B.
@@ -181,9 +183,9 @@ def coalescing_matrix_multiplication[
     BM: Int,
     BN: Int,
 ](
-    a: TileTensor[dtype, a_layout, MutAnyOrigin],
-    b: TileTensor[dtype, b_layout, MutAnyOrigin],
-    c: TileTensor[mut=True, dtype, c_layout, MutAnyOrigin],
+    a: ImmTileTensor[dtype, a_layout, ImmUntrackedOrigin],
+    b: ImmTileTensor[dtype, b_layout, ImmUntrackedOrigin],
+    c: MutTileTensor[dtype, c_layout, MutUntrackedOrigin],
 ):
     """
     GEMM kernel that performs matrix multiplication C = A * B with
@@ -256,9 +258,9 @@ def tiled_matrix_multiplication[
     BK: Int,
     NUM_THREADS: Int,
 ](
-    a: TileTensor[dtype, a_layout, MutAnyOrigin],
-    b: TileTensor[dtype, b_layout, MutAnyOrigin],
-    c: TileTensor[mut=True, dtype, c_layout, MutAnyOrigin],
+    a: ImmTileTensor[dtype, a_layout, ImmUntrackedOrigin],
+    b: ImmTileTensor[dtype, b_layout, ImmUntrackedOrigin],
+    c: MutTileTensor[dtype, c_layout, MutUntrackedOrigin],
 ):
     """
     Tiled GEMM kernel that performs matrix multiplication C = A * B using
@@ -359,9 +361,9 @@ def tiled_register_matrix_multiplication[
     TM: Int,
     NUM_THREADS: Int,
 ](
-    a: TileTensor[dtype, a_layout, MutAnyOrigin],
-    b: TileTensor[dtype, b_layout, MutAnyOrigin],
-    c: TileTensor[mut=True, dtype, c_layout, MutAnyOrigin],
+    a: ImmTileTensor[dtype, a_layout, ImmUntrackedOrigin],
+    b: ImmTileTensor[dtype, b_layout, ImmUntrackedOrigin],
+    c: MutTileTensor[dtype, c_layout, MutUntrackedOrigin],
 ):
     """
     Tiled GEMM kernel that performs matrix multiplication C = A * B using
@@ -475,9 +477,9 @@ def block_tiled_matrix_multiplication[
     TN: Int,
     NUM_THREADS: Int,
 ](
-    a: TileTensor[dtype, a_layout, MutAnyOrigin],
-    b: TileTensor[dtype, b_layout, MutAnyOrigin],
-    c: TileTensor[mut=True, dtype, c_layout, MutAnyOrigin],
+    a: ImmTileTensor[dtype, a_layout, ImmUntrackedOrigin],
+    b: ImmTileTensor[dtype, b_layout, ImmUntrackedOrigin],
+    c: MutTileTensor[dtype, c_layout, MutUntrackedOrigin],
 ):
     """
     Tiled GEMM kernel that performs matrix multiplication C = A * B.
@@ -586,9 +588,9 @@ def block_tiled_vectorized_matrix_multiplication[
     TN: Int,
     NUM_THREADS: Int,
 ](
-    a: TileTensor[dtype, a_layout, MutAnyOrigin],
-    b: TileTensor[dtype, b_layout, MutAnyOrigin],
-    c: TileTensor[mut=True, dtype, c_layout, MutAnyOrigin],
+    a: ImmTileTensor[dtype, a_layout, ImmUntrackedOrigin],
+    b: ImmTileTensor[dtype, b_layout, ImmUntrackedOrigin],
+    c: MutTileTensor[dtype, c_layout, MutUntrackedOrigin],
 ):
     """
     Tiled GEMM kernel that performs matrix multiplication C = A * B with
@@ -729,9 +731,9 @@ def tensor_core_matrix_multiplication[
     MMA_N: Int,
     MMA_K: Int,
 ](
-    A: TileTensor[dtype, layout_a, MutAnyOrigin],
-    B: TileTensor[dtype, layout_b, MutAnyOrigin],
-    C: TileTensor[mut=True, dtype, layout_c, MutAnyOrigin],
+    A: ImmTileTensor[dtype, layout_a, ImmUntrackedOrigin],
+    B: ImmTileTensor[dtype, layout_b, ImmUntrackedOrigin],
+    C: MutTileTensor[dtype, layout_c, MutUntrackedOrigin],
 ):
     """
     Tiled GEMM kernel that performs matrix multiplication C = A * B using
@@ -852,6 +854,9 @@ def tensor_core_matrix_multiplication[
                     # Store the accumulated result back to the register tile
                     c_reg_m_n.copy_from(d_reg_m_n)
 
+        # Finish reading the tiles before the next iteration overwrites them.
+        barrier()
+
     # Write the final accumulated results to the output matrix
     comptime for mma_m in range(WM // MMA_M):
         comptime for mma_n in range(WN // MMA_N):
@@ -923,9 +928,9 @@ struct MatrixMultiplication[algorithm: StaticString]:
         # At graph compilation time, we will know what device we are compiling
         # this operation for, so we can specialize it for the target hardware.
         comptime if ctx.target.is_gpu():
-            var a_tt = a.as_unsafe_any_origin()
-            var b_tt = b.as_unsafe_any_origin()
-            var out_tt = output.as_unsafe_any_origin()
+            var a_tt = a.as_imm()
+            var b_tt = b.as_imm()
+            var out_tt = output
 
             var M = Int(a_tt.dim[0]())
             var N = Int(b_tt.dim[1]())
@@ -936,7 +941,7 @@ struct MatrixMultiplication[algorithm: StaticString]:
             gpu_ctx.enqueue_memset(
                 DeviceBuffer[output.dtype](
                     gpu_ctx,
-                    out_tt.ptr,
+                    out_tt.unsafe_ptr(),
                     M * N,
                     owning=False,
                 ),

@@ -27,6 +27,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
@@ -96,11 +97,25 @@ class TokenizerModelConfig(Protocol):
         """The revision the checkpoint was requested at."""
 
 
+class ServeEngine(str, Enum):
+    """Which engine ``max serve`` uses for an architecture by default."""
+
+    PYTHON = "python"
+    """The Python engine on the legacy server. Never picked for Mach."""
+
+    MACH = "mach"
+    """Mach on cascade when the config fits it, the Python engine otherwise."""
+
+    MACH_ONLY = "mach_only"
+    """Mach on cascade, or a startup error that names what doesn't fit."""
+
+
 _TOKENIZER_FILE_NAMES = ("tokenizer.json", "tokenizer_config.json")
 """The files a checkpoint's own directory must hold to own its tokenizer."""
 
 _COMMUNITY_TEXT_ARCHITECTURES: dict[str, str] = {
     "Gemma3ForCausalLM": "max[contrib]",
+    "Gemma3ForConditionalGeneration": "max[contrib]",
     "Qwen3ForCausalLM": "max[contrib]",
     "Qwen3MoeForCausalLM": "max[contrib]",
 }
@@ -118,7 +133,7 @@ class ArchitectureTaskMismatch(ValueError):
 
     Raised by :meth:`ArchLookup.resolve` so a caller never runs another task's
     implementation, such as a text-generation request answered by an
-    embeddings declaration that holds the newer architecture name.
+    embeddings declaration that holds the same architecture name.
     """
 
     def __init__(
@@ -421,6 +436,15 @@ class SupportedArchitecture:
     Read only when :attr:`checkpoints_recurrent_state` is set: a graph-API
     recurrent target always turns it off under speculation."""
 
+    plans_decoder_replay: bool = False
+    """Whether the architecture's decoder plans a host-planned kept-row
+    replay at all.
+
+    Only an architecture that plans one resolves a missing
+    ``decoder_replay`` key on under a pipeline artifact export; one
+    without the mechanism serves and exports with no replay, so its
+    per-row verify exports refuse on no replay ground."""
+
     context_validators: list[
         Callable[[TextContext | TextAndVisionContext | PixelContext], None]
     ] = field(default_factory=list)
@@ -495,11 +519,15 @@ class SupportedArchitecture:
     unconstrained.
     """
 
-    mach_only: bool = False
-    """Whether only Mach serves this architecture.
+    engine: ServeEngine = ServeEngine.PYTHON
+    """Which engine ``max serve`` uses for this architecture by default.
 
-    ``max export`` builds its pipeline artifact for Mach, and ``max serve``
-    refuses the architecture with an error that points to Mach.
+    ``PYTHON`` keeps it on the Python engine. ``MACH`` serves it on Mach
+    through cascade when the config fits the Mach worker, and on the Python
+    engine otherwise. ``MACH_ONLY`` serves it only on Mach: ``max export``
+    builds its pipeline artifact for Mach, ``max serve --no-cascade`` refuses
+    it, and a config Mach can't serve fails at startup. See
+    :func:`max.pipelines.lib.serve_engine.select_engine`.
     """
 
     tokenizer_family: (
@@ -667,6 +695,15 @@ class SupportedArchitecture:
     plain in-flight batching for this architecture.
     """
 
+    per_row_sampling_acceptance: bool = False
+    """Whether the speculative graph accepts each row's sampled draws.
+
+    Acceptance keys every row's draws off that row's own seed and applies
+    its top-k/top-p at each verify position. The engine serves sampled rows
+    on a spec graph only when the sidecar claims this, so an architecture
+    missing here fails every sampled request (fail-closed).
+    """
+
     cascade_pipeline_factory: Callable[[PipelineConfig], object] | None = None
     """Optional cascade pipeline factory for this architecture.
 
@@ -815,6 +852,10 @@ class ArchLookup:
         ] = {}
         # Already-imported module specs; repeated calls must not re-register.
         self._imported_custom_arch_specs: set[str] = set()
+        # Names registered with _register_builtin_lazy: the ones MAX ships.
+        self._builtin_names: set[str] = set()
+        # Names a custom module registered, possibly over a built-in name.
+        self._custom_names: set[str] = set()
 
     def _bind_batch_processor(
         self, architecture: SupportedArchitecture
@@ -905,6 +946,18 @@ class ArchLookup:
             (module, symbol, package)
         )
 
+    def _register_builtin_lazy(
+        self,
+        name: str,
+        module: str,
+        symbol: str,
+        *,
+        package: str | None = None,
+    ) -> None:
+        """Records a lazy arch that MAX ships; see :meth:`is_builtin`."""
+        self.register_lazy(name, module, symbol, package=package)
+        self._builtin_names.add(name)
+
     def materialize(self, name: str) -> None:
         """Imports and registers any architectures deferred under ``name``.
 
@@ -972,7 +1025,16 @@ class ArchLookup:
 
             for arch in module.ARCHITECTURES:
                 self.register(arch, allow_override=True)
+                self._custom_names.add(arch.name)
             self._imported_custom_arch_specs.add(module_spec)
+
+    def is_builtin(self, name: str) -> bool:
+        """Returns whether ``name`` is a lazily registered built-in arch.
+
+        False for names that a custom module registered, including one that
+        overrides a built-in name, and for built-ins registered eagerly.
+        """
+        return name in self._builtin_names and name not in self._custom_names
 
     def all_architectures(self) -> list[SupportedArchitecture]:
         """Returns every registered architecture, importing any deferred ones."""
@@ -1228,6 +1290,8 @@ class ArchLookup:
         self._architectures_by_task.clear()
         self._lazy_architectures.clear()
         self._imported_custom_arch_specs.clear()
+        self._builtin_names.clear()
+        self._custom_names.clear()
 
 
 ARCH_LOOKUP = ArchLookup()

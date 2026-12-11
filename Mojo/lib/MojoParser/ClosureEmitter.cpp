@@ -50,6 +50,7 @@
 #include "mlir/Transforms/RegionUtils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/SaveAndRestore.h"
@@ -841,7 +842,10 @@ LIT::StructType
 ClosureEmitter::getInflatedClosureForFnSymbol(IREmitter &emitter, SMLoc loc,
                                               PValue fnPValue) {
   auto fnSig = cast<FnTypeGeneratorType>(getCanonicalType(fnPValue.getType()));
-  auto toConform = emitter.bindParamsToClosureTraitFromSig(fnSig);
+  // Every closure still takes the mutable trait; inferring the convention from
+  // the captures is the follow-up that gives the other traits a user.
+  auto toConform =
+      emitter.bindParamsToClosureTraitFromSig(fnSig, ArgConvention::Mut);
 
   llvm::SmallSetVector<ParamDeclRefAttr, 4> capturedParamRef;
   fnSig.walk([&](ParamDeclRefAttr ref) { capturedParamRef.insert(ref); });
@@ -2160,9 +2164,12 @@ Value ClosureEmitter::emitClosure(ModuleASTDecl &moduleDecl,
     // The storage struct hides the capture's origins from lifetime checking,
     // so a captured AnyOrigin does not extend any lifetime.
     if (!allowAnyOriginCaptures && typeHasAnyOrigin(shared, mlirType)) {
+      ASTType diagType = capture.getDeclaredType();
+      if (!diagType)
+        diagType = ASTType(mlirType);
       auto diag = shared.emitWarning(capture.getLoc())
                   << "capture '" << capture.getSpelling() << "' of type "
-                  << ASTType(mlirType)
+                  << diagType
                   << " has AnyOrigin, which the closure does not track; the "
                      "value it refers to can be destroyed before the closure "
                      "runs";
@@ -2189,6 +2196,9 @@ Value ClosureEmitter::emitClosure(ModuleASTDecl &moduleDecl,
       break;
     }
     case CaptureConvention::kConventionTrivialCopy:
+      assert(sugarIsa<LIT::RefType>(value.getType()) &&
+             "a trivial copy capture is stored through an lvalue");
+      captureTypeAttr = TypeParamAttr::get(getCanonicalType(mlirType), anyType);
       break;
     case CaptureConvention::kConventionCopy:
     case CaptureConvention::kConventionMove: {
@@ -2265,8 +2275,8 @@ Value ClosureEmitter::emitClosure(ModuleASTDecl &moduleDecl,
 
   // Bind the closure signature after origin is promoted.
   SmallVector<ClosureParent> closureParents;
-  TraitSymbolAttr boundSymbol =
-      emitter.bindParamsToClosureTraitFromSig(nestedFn.getFuncTypeGenerator());
+  TraitSymbolAttr boundSymbol = emitter.bindParamsToClosureTraitFromSig(
+      nestedFn.getFuncTypeGenerator(), ArgConvention::Mut);
   closureParents.emplace_back(boundSymbol, shared.getClosureFnSig(boundSymbol),
                               StringAttr::get(shared.getContext(), "__call__"),
                               ClosureMethod::CALL);
@@ -2548,17 +2558,25 @@ ASTDecl *ClosureEmitter::addCaptureValue(DefASTDecl &closure, SMLoc location,
     if (originalType.isTrivial(closure.getLoc(), shared)) {
       // Remap to trivial copy convention to avoid storing symbols.
       convention = CaptureConvention::kConventionTrivialCopy;
-      // if we are capturing by mutable copy and its trivial do not capture
-      // the reference.
+      ExprDest dest(EC_Capture);
+      SyntheticNode node(result->getLoc());
+      CValue copy;
       if (sugarIsa<RefType>(valueInParent.getType())) {
-        SyntheticNode node(result->getLoc());
-        ExprDest dest(EC_Capture);
-        captureValue = emitter.emitRValue(
+        copy = emitter.emitRValue(
             {CValue::getMValueForRef(valueInParent.getMlirValue()), &node},
             dest);
       } else {
-        captureValue = valueInParent;
+        copy = valueInParent;
       }
+
+      ASTExprAnd<CValue> copyExpr{copy, &node};
+      ASTType slotType(getCanonicalType(copyExpr.ir.getRValueType()));
+      LValue captureSlot =
+          dest.getLValueForResult(node.getLoc(), slotType,
+                                  /*allowIncompatibleTypes=*/false,
+                                  /*requireMLValue=*/false, emitter);
+      emitter.emitStoreToLValue(copyExpr, captureSlot, dest.getContext());
+      captureValue = captureSlot;
     } else {
       convention = parsedConvention;
       if (auto refType =
@@ -2622,7 +2640,8 @@ ASTDecl *ClosureEmitter::addCaptureValue(DefASTDecl &closure, SMLoc location,
       signatureDecl ? signatureDecl : &closure);
   captureValueDecl.setCapturedName(captureName);
   shared.addCaptureToScope(closure, result,
-                           Capture(captureValue, convention, name, location));
+                           Capture(captureValue, convention, name, location,
+                                   valueInParent.getRValueType()));
   return &captureValueDecl;
 }
 

@@ -26,6 +26,7 @@ underlying GPU architecture.
 """
 
 from std.atomic import Ordering
+from std.builtin._enum import EnumLike
 from std.ffi import external_call
 from std.sys import (
     is_amd_gpu,
@@ -351,29 +352,6 @@ def _byte_permute_inst() -> StaticString:
 
 
 # ===-----------------------------------------------------------------------===#
-# get_ib_sts
-# ===-----------------------------------------------------------------------===#
-
-
-@inline(.always)
-def get_ib_sts() -> Int32:
-    """Returns the IB status of the current thread.
-
-    Returns:
-        The IB status of the current thread.
-    """
-    if is_amd_gpu():
-        return inlined_assembly[
-            "s_getreg_b32 $0, hwreg(HW_REG_IB_STS);",
-            Int32,
-            constraints="=r",
-            has_side_effect=False,
-        ]()
-    else:
-        return 0
-
-
-# ===-----------------------------------------------------------------------===#
 # threadfence
 # ===-----------------------------------------------------------------------===#
 
@@ -413,7 +391,7 @@ struct Scope(EnumLike, Equatable, ImplicitlyCopyable, Writable):
     comptime SYSTEM = Self(6)
     """System-wide scope. Memory operations ordered across the entire system."""
 
-    comptime _enum_case_names = ParameterList.of[
+    comptime _enum_case_names = ParameterList.Of[
         "NONE".value,
         "THREAD".value,
         "WARP".value,
@@ -423,7 +401,7 @@ struct Scope(EnumLike, Equatable, ImplicitlyCopyable, Writable):
         "SYSTEM".value,
     ].values
 
-    comptime _enum_case_types = TypeList.splat[
+    comptime _enum_case_types = TypeList.Splat[
         ParameterList[Self._enum_case_names].length, Tuple[]
     ].values
 

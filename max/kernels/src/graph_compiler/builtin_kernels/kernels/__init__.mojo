@@ -45,7 +45,6 @@ from builtin_kernels.conv_filter_layout import (
     layout_transform_conv_transpose_filter_common,
 )
 
-from extensibility import StaticTensorSpec
 from max.gpu.host import (
     CompletionFlag,
     DeviceBuffer,
@@ -72,7 +71,6 @@ from nn.argmaxmin import argmax
 from nn.conv.conv_transpose import (
     pack_filter_shape as pack_filter_shape_conv_transpose,
 )
-from nn.dspine_bridge import bridge_codes, bridge_norm
 from nn.dspine_draft_head import batched_dot_fp32
 from nn.topk_per_row import topk_row_ids_gpu
 from nn.fold import fold, fold_shape
@@ -186,7 +184,6 @@ from max.runtime.tracing import trace_arg
 from extensibility import (
     Fused,
     Input,
-    InputTensor,
     InputVariadicTensors,
     LoadAccess,
     Loadable,
@@ -211,13 +208,12 @@ from extensibility import (
 from extensibility import (
     _MutableInputVariadicTensors as MutableInputVariadicTensors,
 )
-from std.memory import unsafe_memcpy
+from std.memory import OpaquePointer, unsafe_memcpy
 from std.time import sleep
 from std.logger import Logger
 
 comptime logger = Logger()
 
-from std.utils import IndexList
 from std.utils.static_tuple import StaticTuple
 from nn.learnable_2d_interp_pos_emb import learnable_2d_interp_pos_emb
 from nn.spatial_merge import spatial_merge
@@ -228,7 +224,7 @@ from nn.tpool_patch_merger import (
 
 # TODO(MOCO-1413): remove this need to keep imported exported funcs alive.
 @export
-def export() abi("Mojo"):
+def export() abi(.mojo):
     """Keeps the managed-tensor-slice load/store entry points alive for export when this package is linked.
     """
     comptime _simd_load_from_managed_tensor_slice = simd_load_from_managed_tensor_slice
@@ -879,7 +875,8 @@ struct RandomNormal:
             variance,
             seed_value.to_tile_tensor[.uint64]()
             .as_imm()
-            .ptr.unsafe_origin_cast[ImmAnyOrigin](),
+            .unsafe_ptr()
+            .unsafe_origin_cast[ImmAnyOrigin](),
             ctx,
             output_fn,
         )
@@ -968,7 +965,8 @@ struct RandomUniform:
             upper_bound,
             seed_value.to_tile_tensor[.uint64]()
             .as_imm()
-            .ptr.unsafe_origin_cast[ImmAnyOrigin](),
+            .unsafe_ptr()
+            .unsafe_origin_cast[ImmAnyOrigin](),
             ctx,
             output_fn,
         )
@@ -1022,62 +1020,6 @@ def random_uniform_shape[
 # ===-----------------------------------------------------------------------===#
 
 
-# NOTE: there are a lot of similarities between this and the shape func
-# for mo.concat.
-def concat_from_list_shape_impl[
-    dtype: DType, rank: Int
-](
-    axis0: Int,
-    inputs: List[
-        InputTensor[
-            static_spec=StaticTensorSpec[dtype, rank, ...].get_unknown(),
-        ]
-    ],
-) raises -> IndexList[rank]:
-    """Computes the concatenated output shape for a variadic list of input tensors.
-
-    Parameters:
-        dtype: Element type of the input tensors.
-        rank: Number of dimensions in each input tensor.
-
-    Args:
-        axis0: Axis along which to concatenate; negative values index
-            from the last dimension.
-        inputs: List of input tensors to concatenate, all matching in
-            shape except along the concat axis.
-
-    Returns:
-        The output shape with the concat axis dimension summed across
-        all inputs.
-    """
-    var axis = normalize_neg_index(axis0, rank)
-
-    @inline(.always)
-    def shape_equal_ignore_axis(
-        s1: IndexList[rank], s2: IndexList[rank]
-    ) {imm} -> Bool:
-        for i in range(rank):
-            if i != axis and s1[i] != s2[i]:
-                return False
-        return True
-
-    var concat_axis_dim_sum = 0
-    for i in range(len(inputs)):
-        concat_axis_dim_sum += inputs[i].dim_size(axis)
-        if not shape_equal_ignore_axis(
-            inputs[0].shape(),
-            inputs[i].shape(),
-        ):
-            raise Error(
-                "[concat] input shapes must match except at concat axis"
-            )
-
-    # compute and return the output shape
-    var output_shape = inputs[0].shape()
-    output_shape[axis] = concat_axis_dim_sum
-    return output_shape
-
-
 # ===-----------------------------------------------------------------------===#
 # Split kernels
 # ===-----------------------------------------------------------------------===#
@@ -1129,8 +1071,8 @@ struct Fold:
         # `output_size`/`kernel_size` are indexed directly as flat pointers
         # rather than as tensors; a non-pointer storage policy aborts here at
         # run time.
-        var output_size_ptr = output_size.to_tile_tensor().ptr
-        var kernel_size_ptr = kernel_size.to_tile_tensor().ptr
+        var output_size_ptr = output_size.to_tile_tensor().unsafe_ptr()
+        var kernel_size_ptr = kernel_size.to_tile_tensor().unsafe_ptr()
         var output_size_tuple = (
             Int(output_size_ptr[0]),
             Int(output_size_ptr[1]),
@@ -2464,7 +2406,7 @@ struct Struct_moe_create_indices_with_scales_offset:
             context,
             scales_offset_p=scales_offset.to_tile_tensor[.uint32]()
             .as_unsafe_any_origin()
-            .ptr,
+            .unsafe_ptr(),
         )
 
 
@@ -2529,14 +2471,21 @@ struct Struct_moe_create_indices_with_slots:
             restore_token_order.to_tile_tensor[.int32](),
             expert_ids.to_tile_tensor[.int32](),
             expert_usage_stats.to_tile_tensor[.uint32](),
-            scales_offset.to_tile_tensor[.uint32]().as_unsafe_any_origin().ptr,
-            slot_token.to_tile_tensor[.int32]().as_unsafe_any_origin().ptr,
-            slot_weight.to_tile_tensor[.float32]().as_unsafe_any_origin().ptr,
-            scale_slot_tile.as_unsafe_any_origin().ptr,
+            scales_offset.to_tile_tensor[.uint32]()
+            .as_unsafe_any_origin()
+            .unsafe_ptr(),
+            slot_token.to_tile_tensor[.int32]()
+            .as_unsafe_any_origin()
+            .unsafe_ptr(),
+            slot_weight.to_tile_tensor[.float32]()
+            .as_unsafe_any_origin()
+            .unsafe_ptr(),
+            scale_slot_tile.as_unsafe_any_origin().unsafe_ptr(),
             Int(scale_slot_tile.dim[0]()),
             topk_ids.to_tile_tensor[.int32, mut=False](),
             slot_weights.to_tile_tensor[.float32, mut=False]()
-            .ptr.unsafe_mut_cast[True]()
+            .unsafe_ptr()
+            .unsafe_mut_cast[True]()
             .unsafe_origin_cast[MutAnyOrigin](),
             expert_offset,
             local_experts,
@@ -2592,29 +2541,30 @@ struct Struct_moe_create_indices_packed:
         moe_indices_packed[top_k, local_experts](
             PackedIndicesArgs(
                 routing.to_tile_tensor[.float32]()
-                .ptr.unsafe_mut_cast[False]()
+                .unsafe_ptr()
+                .unsafe_mut_cast[False]()
                 .unsafe_origin_cast[ImmUntrackedOrigin](),
-                token_expert_order.to_tile_tensor[
-                    .uint32
-                ]().ptr.unsafe_origin_cast[MutUntrackedOrigin](),
-                expert_start_indices.to_tile_tensor[
-                    .uint32
-                ]().ptr.unsafe_origin_cast[MutUntrackedOrigin](),
-                restore_token_order.to_tile_tensor[
-                    .uint32
-                ]().ptr.unsafe_origin_cast[MutUntrackedOrigin](),
-                expert_ids.to_tile_tensor[.int32]().ptr.unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ](),
-                expert_usage_stats.to_tile_tensor[
-                    .uint32
-                ]().ptr.unsafe_origin_cast[MutUntrackedOrigin](),
-                scales_offset.to_tile_tensor[.uint32]().ptr.unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ](),
-                weights.to_tile_tensor[.float32]().ptr.unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ](),
+                token_expert_order.to_tile_tensor[.uint32]()
+                .unsafe_ptr()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+                expert_start_indices.to_tile_tensor[.uint32]()
+                .unsafe_ptr()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+                restore_token_order.to_tile_tensor[.uint32]()
+                .unsafe_ptr()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+                expert_ids.to_tile_tensor[.int32]()
+                .unsafe_ptr()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+                expert_usage_stats.to_tile_tensor[.uint32]()
+                .unsafe_ptr()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+                scales_offset.to_tile_tensor[.uint32]()
+                .unsafe_ptr()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+                weights.to_tile_tensor[.float32]()
+                .unsafe_ptr()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
                 Int64(routing.shape()[0].value()),
                 Int64(expert_offset),
             ),
@@ -2675,13 +2625,13 @@ struct Struct_moe_routed_experts_tp:
             )
         routed_experts_tp[num_experts, top_k, hidden, inter](
             context,
-            Int(y.to_tile_tensor[.bfloat16]().ptr),
-            Int(x.to_tile_tensor[.bfloat16, mut=False]().ptr),
-            Int(topk_ids.to_tile_tensor[.int32, mut=False]().ptr),
+            Int(y.to_tile_tensor[.bfloat16]().unsafe_ptr()),
+            Int(x.to_tile_tensor[.bfloat16, mut=False]().unsafe_ptr()),
+            Int(topk_ids.to_tile_tensor[.int32, mut=False]().unsafe_ptr()),
             tokens,
-            Int(w_gate_up.to_tile_tensor[.bfloat16, mut=False]().ptr),
-            Int(w_down.to_tile_tensor[.bfloat16, mut=False]().ptr),
-            Int(workspace.to_tile_tensor[.uint8]().ptr),
+            Int(w_gate_up.to_tile_tensor[.bfloat16, mut=False]().unsafe_ptr()),
+            Int(w_down.to_tile_tensor[.bfloat16, mut=False]().unsafe_ptr()),
+            Int(workspace.to_tile_tensor[.uint8]().unsafe_ptr()),
             max_tokens,
             swiglu_limit,
         )
@@ -2896,7 +2846,9 @@ struct Struct_moe_single_group_router_packed:
             expert_bias.to_tile_tensor().as_imm(),
             routed_scaling_factor,
             context,
-            packed.to_tile_tensor[scores_type]().as_unsafe_any_origin().ptr,
+            packed.to_tile_tensor[scores_type]()
+            .as_unsafe_any_origin()
+            .unsafe_ptr(),
         )
 
 
@@ -3077,9 +3029,9 @@ struct Struct_moe_sigmoid_gemv_group_limited_router_packed:
             expert_bias.to_tile_tensor[mut=False](),
             routed_scaling_factor,
             context,
-            packed.to_tile_tensor[weight_type]().ptr.unsafe_origin_cast[
-                MutUntrackedOrigin
-            ](),
+            packed.to_tile_tensor[weight_type]()
+            .unsafe_ptr()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
         )
 
 
@@ -4205,9 +4157,9 @@ struct Struct_min_p_sampling:
             min_p_sampling_cpu(
                 min_ps.to_tile_tensor[dtype](),
                 TileTensor(
-                    ptr=input_tile.ptr.unsafe_mut_cast[
-                        True
-                    ]().unsafe_origin_cast[MutUntrackedOrigin](),
+                    ptr=input_tile.unsafe_ptr()
+                    .unsafe_mut_cast[True]()
+                    .unsafe_origin_cast[MutUntrackedOrigin](),
                     layout=input_tile.layout,
                 ),
                 out_token_ids.to_tile_tensor(),
@@ -5065,6 +5017,7 @@ struct GatedDeltaConvReplay:
         ](
             Int32(batch_size),
             Int32(conv_dim),
+            Int32(Int(row_indices.shape()[0].value())),
             window_ptrs,
             conv_pool_tt,
             conv_rows_tt,
@@ -5413,7 +5366,9 @@ struct GatedDeltaRecurrenceVerifyRingFwd:
     into a verify batch, records nothing and commits its state at its last
     real token, so the graph folds it with zero. With `skip_long_rows` such
     a row writes zeros over its outputs and leaves the state to the
-    caller's chunked forward.
+    caller's chunked forward. With `ragged_rows`, rows may hold fewer than
+    `K + 1` tokens, so the launch never infers from the token count that no
+    row is long.
 
     Tensor Shapes:
         - recurrence_output  : [total_seq_len, value_dim]                 (OUT)
@@ -5432,6 +5387,7 @@ struct GatedDeltaRecurrenceVerifyRingFwd:
     @staticmethod
     def execute[
         skip_long_rows: Bool = False,
+        ragged_rows: Bool = False,
     ](
         recurrence_output: Some[Output & Tensor],
         qkv_conv_output: Some[Input & Tensor],
@@ -5533,11 +5489,11 @@ struct GatedDeltaRecurrenceVerifyRingFwd:
             ctx.target.is_gpu()
         ), "gated_delta_recurrence_verify_ring_fwd is only supported on GPU."
 
-        # Every verify row holds at least one token and its drafts, so a
-        # window of exactly that many tokens per row has no long row.
+        # A step of exactly one token and its drafts per row has no long row,
+        # unless rows can be narrower than that, where the sum proves nothing.
         var total_seq_len = Int(qkv_conv_output_tt.dim[0]())
-        var records_only = total_seq_len == shape.batch_size * (
-            num_draft_tokens + 1
+        var records_only = not ragged_rows and (
+            total_seq_len == shape.batch_size * (num_draft_tokens + 1)
         )
         var dispatched = False
         if shape.key_head_dim == 128 and shape.value_head_dim == 128:
@@ -7658,8 +7614,11 @@ struct TopkRowIds:
             ctx,
             logits.to_tile_tensor[DType.float32]()
             .as_unsafe_any_origin()
-            .ptr.as_imm(),
-            indices.to_tile_tensor[DType.int64]().as_unsafe_any_origin().ptr,
+            .unsafe_ptr()
+            .as_imm(),
+            indices.to_tile_tensor[DType.int64]()
+            .as_unsafe_any_origin()
+            .unsafe_ptr(),
             rows,
             n,
             k,
@@ -7724,138 +7683,17 @@ struct BatchedDotFp32:
             ctx,
             a.to_tile_tensor[DType.float32]()
             .as_unsafe_any_origin()
-            .ptr.as_imm(),
+            .unsafe_ptr()
+            .as_imm(),
             b.to_tile_tensor[DType.float32]()
             .as_unsafe_any_origin()
-            .ptr.as_imm(),
-            c.to_tile_tensor[DType.float32]().as_unsafe_any_origin().ptr,
+            .unsafe_ptr()
+            .as_imm(),
+            c.to_tile_tensor[DType.float32]()
+            .as_unsafe_any_origin()
+            .unsafe_ptr(),
             batch,
             m,
             n,
             k,
-        )
-
-
-@extensibility.register("rms_normalize")
-struct RmsNormalize:
-    """Fuses the bridge read's RMS and normalize into one launch.
-
-    Computes `rms = sqrt(max(mean(f * f), tiny))` and
-    `normalized = (f / (rms + eps)).cast(dtype)` per row, matching the
-    staged write's first two steps bit for bit.
-
-    Tensor Shapes:
-        - normed : [rows, hidden]                     (OUT)
-        - rms    : [rows, 1] float32                  (OUT)
-        - f      : [rows, hidden]
-    """
-
-    @staticmethod
-    def execute(
-        normed: Some[Output & Tensor],
-        rms: Some[Output & Tensor],
-        f: Some[Input & Tensor],
-        eps: Float32,
-        ctx: DeviceContext,
-    ) raises:
-        comptime assert conforms_to(type_of(normed), TileTensorable)
-        comptime assert conforms_to(type_of(rms), TileTensorable)
-        comptime assert conforms_to(type_of(f), TileTensorable)
-        comptime dtype = type_of(normed).dtype
-        comptime assert type_of(normed).rank == 2
-        comptime assert type_of(rms).rank == 2
-        comptime assert type_of(f).rank == 2
-        comptime assert (
-            type_of(rms).dtype == DType.float32
-        ), "rms_normalize rms must be float32"
-        comptime assert (
-            type_of(f).dtype == DType.float32
-        ), "rms_normalize f must be float32"
-        comptime assert ctx.target.is_gpu(), "rms_normalize is GPU only"
-        var f_tt = f.to_tile_tensor[DType.float32]()
-        var normed_tt = normed.to_tile_tensor[dtype]()
-        var rms_tt = rms.to_tile_tensor[DType.float32]()
-        var shape = f_tt.layout.shape_coord()
-
-        @inline(.always)
-        def load[
-            width: Int, alignment: Int
-        ](idx: Coord) {var f_tt} -> SIMD[DType.float32, width]:
-            return f_tt.load[width=width, alignment=alignment](idx)
-
-        @inline(.always)
-        def store_normed[
-            width: SIMDLength, alignment: Int
-        ](idx: Coord, val: SIMD[dtype, width]) {var normed_tt}:
-            normed_tt.store[width=width, alignment=alignment](idx, val)
-
-        @inline(.always)
-        def store_rms[
-            width: SIMDLength
-        ](idx: Coord, val: SIMD[.float32, width]) {var rms_tt}:
-            rms_tt.store[width=width, alignment=4](idx, val)
-
-        bridge_norm[dtype, 2, reduce_dim=1](
-            load,
-            store_normed,
-            store_rms,
-            shape,
-            eps,
-            ctx,
-        )
-
-
-@extensibility.register("scale_normalize")
-struct ScaleNormalize:
-    """Fuses the bridge code length and scale into one launch.
-
-    Computes `codes = (scale * projected / (sqrt(sum(projected^2)) +
-    eps)).cast(dtype)` per row, matching the staged write's code step bit
-    for bit.
-
-    Tensor Shapes:
-        - codes     : [rows, code_size]               (OUT)
-        - projected : [rows, code_size] float32
-    """
-
-    @staticmethod
-    def execute(
-        codes: Some[Output & Tensor],
-        projected: Some[Input & Tensor],
-        eps: Float32,
-        scale: Float32,
-        ctx: DeviceContext,
-    ) raises:
-        comptime assert conforms_to(type_of(codes), TileTensorable)
-        comptime assert conforms_to(type_of(projected), TileTensorable)
-        comptime dtype = type_of(codes).dtype
-        comptime assert type_of(codes).rank == 2
-        comptime assert type_of(projected).rank == 2
-        comptime assert (
-            type_of(projected).dtype == DType.float32
-        ), "scale_normalize projected must be float32"
-        comptime assert ctx.target.is_gpu(), "scale_normalize is GPU only"
-        var projected_tt = projected.to_tile_tensor[DType.float32]()
-        var codes_tt = codes.to_tile_tensor[dtype]()
-        var shape = projected_tt.layout.shape_coord()
-
-        @inline(.always)
-        def load[
-            width: Int, alignment: Int
-        ](idx: Coord) {var projected_tt} -> SIMD[DType.float32, width]:
-            return projected_tt.load[width=width, alignment=alignment](idx)
-
-        @inline(.always)
-        def store_codes[
-            width: SIMDLength, alignment: Int
-        ](idx: Coord, val: SIMD[dtype, width]) {var codes_tt}:
-            codes_tt.store[width=width, alignment=alignment](idx, val)
-
-        bridge_codes[dtype, 2, reduce_dim=1](
-            load,
-            store_codes,
-            shape,
-            eps,
-            scale,
-            ctx,
         )

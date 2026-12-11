@@ -19,6 +19,7 @@ types used by both prefill and decode attention kernels.
 
 from std.math import align_up, ceildiv, iota
 from std.math.uutils import ufloordiv, ualign_up
+from std.builtin._enum import EnumLike
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
 from std.collections import OptionalReg
 from std.sys import (
@@ -34,6 +35,7 @@ from std.sys import (
 from std.sys.info import _accelerator_arch
 
 from std.bit import prev_power_of_two
+from std.memory import MutOpaquePointer
 from max.gpu import WARP_SIZE, lane_id
 from max.gpu.host import DeviceBuffer, default_accelerator
 from max.gpu.host.nvidia.tma import TensorMapSwizzle
@@ -108,14 +110,14 @@ struct FlashAttentionAlgorithm(
     # cases, so the enum is not exhaustive.
     comptime _enum_is_exhaustive = False
 
-    comptime _enum_case_names = ParameterList.of[
+    comptime _enum_case_names = ParameterList.Of[
         "NAIVE".value,
         "FLASH_ATTENTION_1".value,
         "FLASH_ATTENTION_2".value,
         "FLASH_ATTENTION_3".value,
     ].values
 
-    comptime _enum_case_types = TypeList.splat[
+    comptime _enum_case_types = TypeList.Splat[
         ParameterList[Self._enum_case_names].length, Tuple[]
     ].values
 
@@ -614,7 +616,9 @@ def _copy_frag_to_smem_nvidia[
                 comptime align = align_of[
                     SIMD[p_smem_iter.dtype, frag_simd_width]
                 ]()
-                tile_BMxBK.ptr.unsafe_store[alignment=align](offset_BMxBK, vec)
+                tile_BMxBK.unsafe_ptr().unsafe_store[alignment=align](
+                    offset_BMxBK, vec
+                )
 
 
 @inline(.always)
@@ -695,7 +699,7 @@ def _copy_frag_to_smem_amd[
                 var tile_BMxBK = p_smem_iter.next_unsafe(
                     Int((offset_BMxBN % OffsetType(BN)) // OffsetType(BK))
                 )[]
-                tile_BMxBK.ptr.unsafe_store(offset_BMxBK, vec)
+                tile_BMxBK.unsafe_ptr().unsafe_store(offset_BMxBK, vec)
 
 
 @inline(.always)
@@ -1049,7 +1053,7 @@ struct NonNullPointer[dtype_: DType, address_space_: AddressSpace = .generic](
         out self,
         tensor: TileTensor[Self.dtype, address_space=Self.address_space, ...],
     ):
-        self.ptr = tensor.ptr.as_imm().as_unsafe_any_origin()
+        self.ptr = tensor.unsafe_ptr().as_imm().as_unsafe_any_origin()
 
     @inline(.always)
     def value(self) -> Self.PtrType:

@@ -48,6 +48,7 @@ from max.pipelines.lib.pipeline_runtime_config import (
     PipelineRuntimeConfig,
 )
 from max.pipelines.lib.pipeline_variants.spec_decode_pipeline_model import (
+    legacy_spec_pair,
     spec_decode_architecture,
 )
 from max.pipelines.lora import LoRAConfig
@@ -449,8 +450,6 @@ def _resolve_overlap_and_device_graph_capture(
             and _is_eligible_for_overlap_serve_optimizations(
                 sampling, lora, model, arch
             )
-            # Device graph capture is not supported for prefill-only workers.
-            and runtime.pipeline_role != "prefill_only"
         ):
             device_graph_capture = True
             logger.info(
@@ -494,12 +493,6 @@ def _resolve_overlap_and_device_graph_capture(
 
     # Raise errors when we detect features that are not compatible with the overlap scheduler.
     if enable_overlap_scheduler:
-        if runtime.is_disaggregated:
-            logger.info(
-                "Overlap scheduling enabled for %s worker "
-                "(Disaggregated Inference). THIS IS EXPERIMENTAL.",
-                runtime.pipeline_role,
-            )
         if sampling.enable_variable_logits:
             raise ValueError(
                 "Variable logits are not supported with the Overlap scheduler. "
@@ -883,25 +876,21 @@ def _apply_speculative_target_architecture(
     if not target_archs:
         # Nothing to rewrite; the lookup below reports the real problem.
         return None
-    if target_archs[0] == "MiniMaxM3SparseForConditionalGeneration":
-        draft_archs = (
-            draft_model.huggingface_config.architectures
-            if draft_model is not None
-            else None
+    draft_archs = (
+        draft_model.huggingface_config.architectures
+        if draft_model is not None
+        else None
+    )
+    draft_arch = draft_archs[0] if draft_archs else None
+    if draft_arch is not None or draft_model is None:
+        pair_arch, required_method = legacy_spec_pair(
+            target_archs[0], speculative.speculative_method, draft_arch
         )
-        if speculative.is_mtp() and models.get("draft") is None:
-            target_archs[0] = (
-                "UnifiedMTPMiniMaxM3SparseForConditionalGeneration"
-            )
-        elif draft_archs and draft_archs[0] == "LlamaForCausalLMEagle3":
-            # M3 target + MHA (Llama-style) Eagle3 draft. The v0 Eagle3
-            # path forbids block-sparse attention.
-            target_archs[0] = "Eagle3MHAMiniMaxM3SparseForConditionalGeneration"
-        elif draft_archs and draft_archs[0] == "DSparkMiniMaxDraftModel":
-            _require_dspark(speculative, draft_archs[0])
-            target_archs[0] = (
-                "UnifiedDSparkMiniMaxM3SparseForConditionalGeneration"
-            )
+        if required_method == "dspark":
+            assert draft_arch is not None
+            _require_dspark(speculative, draft_arch)
+        if pair_arch is not None:
+            target_archs[0] = pair_arch
     # The legacy branches above rewrote the name in place; there is no
     # unified architecture to hand back.
     return None
@@ -1303,20 +1292,11 @@ class PipelineConfig(ConfigFileModel):
         of generated text, but no grammar is generated and the bitmask path is
         not needed on its account.
 
-        Always ``False`` on a ``prefill_only`` worker. Under disaggregated
-        inference the decode worker discards prefill's token for a
-        constrained request and re-samples it under its own matcher, so any grammar prefill
-        enforced would be discarded. Returning ``False`` here also keeps a
-        prefill worker launched without ``--enable-structured-output`` from
-        raising on a ``json_schema`` request the decode worker admitted.
-
         Drives whether model / sampler graphs are compiled with a bitmask
         input and whether the D2H pinned buffer is allocated. Distinct from
         ``sampling.enable_structured_output``, which is the user-facing
         flag and only gates honoring user-supplied JSON schemas.
         """
-        if self.runtime.pipeline_role == "prefill_only":
-            return False
         return self.sampling.enable_structured_output or (
             self.runtime.tool_parser is not None
             and self.sampling.tool_call_policy
@@ -1768,9 +1748,19 @@ class PipelineConfig(ConfigFileModel):
                 if arch is not None and arch.checkpoint_draft_width is not None
                 else None
             )
+            ladder = args.speculative.adaptive_verify_widths
+            if ladder is not None and width is not None and ladder[-1] != width:
+                raise ValueError(
+                    f"--num-speculative-tokens widths must end at the "
+                    f"resolved draft width {width}; got {ladder[-1]}"
+                )
             speculative = _construct_from_user_fields(
                 args.speculative,
-                **({"num_speculative_tokens": width} if width else {}),
+                **(
+                    {"num_speculative_tokens": width}
+                    if width and ladder is None
+                    else {}
+                ),
             )
 
         _check_eager(
@@ -1849,10 +1839,13 @@ class PipelineConfig(ConfigFileModel):
                     config._validate_speculative_model_configs(
                         target_arch=arch, draft_arch=draft_arch
                     )
-                    config._validate_pipeline_config_for_speculative_decoding(
-                        target_arch=arch,
-                        draft_arch=draft_arch,
-                    )
+                    # A draft without a speculative config only has its
+                    # context written, by pipeline stages; nothing decodes.
+                    if config.speculative is not None:
+                        config._validate_pipeline_config_for_speculative_decoding(
+                            target_arch=arch,
+                            draft_arch=draft_arch,
+                        )
             else:
                 config._validate_model_config_against_arch(config.model, arch)
         return config

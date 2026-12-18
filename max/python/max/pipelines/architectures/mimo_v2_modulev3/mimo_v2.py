@@ -31,6 +31,7 @@ from max.nn import (
 )
 from max.nn.common_layers.kv_cache import kv_input_values
 from max.nn.common_layers.linear import ColumnParallelLinear
+from max.nn.common_layers.lm_head import gather_replica_rows, replica_logits
 from max.nn.common_layers.mesh_axis import DP
 from max.nn.common_layers.moe_exchange import moe_forward
 from max.nn.common_layers.rotary_embedding import (
@@ -46,10 +47,14 @@ from max.pipelines.lib import ModuleV3Outputs
 from max.pipelines.lib.data_parallel import (
     DataParallelBatch,
     gather_last_tokens,
-    gather_replica_rows,
     split_replicas,
 )
 from max.pipelines.lib.role_contracts import DecoderInputs, DecoderOutputs
+from max.pipelines.lib.utils import _replica_live_ends
+from max.pipelines.speculative.driver import (
+    gather_verify_prefix,
+    replica_verify_prefix,
+)
 from max.tensor import Tensor
 
 from .layers.attention import MiMoV2Attention
@@ -403,6 +408,9 @@ class _MiMoV2(Module[..., ModuleV3Outputs]):
         logits = F.allgather(logits, tensor_axis=-1)
         return logits.cast(DType.float32)
 
+    def _replica_logits(self, rows: Tensor) -> list[Tensor]:
+        return replica_logits(self.norm(rows), self.lm_head.weight)
+
     def _place(
         self, tokens: Tensor, input_row_offsets: Tensor
     ) -> tuple[Tensor, Tensor]:
@@ -644,10 +652,12 @@ class _MiMoV2SpecTarget(_MiMoV2):
         input_row_offsets: Tensor,
         kv_by_group: Mapping[str, Sequence[PagedCacheValues]],
         ep: EPBuffers | None = None,
-        host_merged_offsets: Tensor | None = None,
-        data_parallel_splits: Tensor | None = None,
+        verify_lengths: Tensor | None = None,
+        merged_live_ends: Tensor | None = None,
     ) -> tuple[Tensor, list[Tensor]]:
         """Runs the target over the merged rows, at verify width.
+
+        Without data parallelism; :meth:`replica_verify` serves it.
 
         Args:
             tokens: The single-device merged tokens, ``[merged_seq_len]``.
@@ -658,20 +668,118 @@ class _MiMoV2SpecTarget(_MiMoV2):
                 keyed ``sliding_attention`` and ``full_attention``.
             ep: The exchange's buffers, when the routed experts serve
                 expert parallelism.
-            host_merged_offsets: The merged offsets on the host, under data
-                parallelism; the split helper slices its bounds in int64.
-            data_parallel_splits: Per-replica batch boundaries, under data
-                parallelism.
+            verify_lengths: Each row's own draft count, when the step
+                verifies a different number of drafts per row.
+            merged_live_ends: Each row's live end in the merged frame,
+                when the merge can park filler behind it.
 
         Returns:
             The ``[batch * count, vocab]`` float32 logits and the residual
-            stream after each tapped layer, in layer order. The logits are
-            replicated over the whole batch; the taps are replicated over
-            tensor parallelism and sharded per replica under data
-            parallelism.
+            stream after each tapped layer, in layer order, both replicated
+            over tensor parallelism.
+        """
+        h, offsets, global_offsets, taps = self._verify_stream(
+            tokens, input_row_offsets, kv_by_group, ep, None, None
+        )
+        if verify_lengths is not None:
+            rows, _ = gather_verify_prefix(
+                h,
+                offsets,
+                verify_lengths,
+                return_n_logits,
+                h.mesh,
+                live_ends=self._live_ends(
+                    merged_live_ends, global_offsets, None, 1
+                ),
+            )
+        else:
+            rows = self._trailing_rows(h, offsets, return_n_logits)
+        return self._logits(rows), taps
+
+    def replica_verify(
+        self,
+        tokens: Tensor,
+        return_n_logits: Tensor,
+        input_row_offsets: Tensor,
+        kv_by_group: Mapping[str, Sequence[PagedCacheValues]],
+        ep: EPBuffers | None,
+        host_merged_offsets: Tensor,
+        data_parallel_splits: Tensor,
+        verify_lengths: Tensor | None,
+        merged_live_ends: Tensor | None,
+        data_parallel_degree: int,
+    ) -> tuple[list[Tensor], list[Tensor]]:
+        """Runs the target over the merged rows under data parallelism.
+
+        Each replica verifies its own rows against its own cache, and the
+        head split over every device hands each replica only its own rows'
+        logits
+        (:func:`~max.nn.common_layers.lm_head.vocab_parallel_logits`).
+
+        Args:
+            tokens: As :meth:`verify` takes them.
+            return_n_logits: As :meth:`verify` takes them.
+            input_row_offsets: As :meth:`verify` takes them.
+            kv_by_group: As :meth:`verify` takes them.
+            ep: As :meth:`verify` takes them.
+            host_merged_offsets: The merged offsets on the host; the split
+                helper slices its bounds in int64.
+            data_parallel_splits: Per-replica batch boundaries.
+            verify_lengths: As :meth:`verify` takes them.
+            merged_live_ends: As :meth:`verify` takes them.
+            data_parallel_degree: The replicas the batch splits across.
+
+        Returns:
+            One ``[replica rows * count, vocab]`` float32 logits tensor per
+            replica, on its device, and the residual stream after each
+            tapped layer, sharded per replica.
+        """
+        h, offsets, global_offsets, taps = self._verify_stream(
+            tokens,
+            input_row_offsets,
+            kv_by_group,
+            ep,
+            host_merged_offsets,
+            data_parallel_splits,
+        )
+        if verify_lengths is not None:
+            rows = replica_verify_prefix(
+                h,
+                offsets,
+                verify_lengths,
+                data_parallel_splits,
+                return_n_logits,
+                h.mesh,
+                data_parallel_degree,
+                live_ends=self._live_ends(
+                    merged_live_ends,
+                    global_offsets,
+                    data_parallel_splits,
+                    data_parallel_degree,
+                ),
+            )
+        else:
+            rows = self._trailing_rows(h, offsets, return_n_logits)
+        return self._replica_logits(rows), taps
+
+    def _verify_stream(
+        self,
+        tokens: Tensor,
+        input_row_offsets: Tensor,
+        kv_by_group: Mapping[str, Sequence[PagedCacheValues]],
+        ep: EPBuffers | None,
+        host_merged_offsets: Tensor | None,
+        data_parallel_splits: Tensor | None,
+    ) -> tuple[Tensor, Tensor, Tensor, list[Tensor]]:
+        """Returns the last layer's rows at verify width.
+
+        Under data parallelism each replica keeps its own rows. Also returns
+        their offsets, the merged batch's offsets, and the residual stream
+        after each tapped layer.
         """
         tokens, input_row_offsets = self._place(tokens, input_row_offsets)
         h = self.embed_tokens(tokens)
+        global_offsets = input_row_offsets
         if self.dp_attention:
             assert host_merged_offsets is not None
             assert data_parallel_splits is not None
@@ -696,25 +804,45 @@ class _MiMoV2SpecTarget(_MiMoV2):
             )
             if i in self._target_layers:
                 taps.append(h)
-        # The count is a host tensor, so `F.range` takes it; a device count
-        # it would reject. Each request scores its trailing `count` rows.
-        count = return_n_logits[0]
+        return h, input_row_offsets, global_offsets, taps
+
+    def _live_ends(
+        self,
+        merged_live_ends: Tensor | None,
+        global_offsets: Tensor,
+        data_parallel_splits: Tensor | None,
+        data_parallel_degree: int,
+    ) -> Tensor | None:
+        """Returns the rows' live ends, placed like their offsets.
+
+        The anchored merge parks filler behind each row's live end, so the
+        prefix gather reads the live ends.
+        """
+        if merged_live_ends is None:
+            return None
+        return _replica_live_ends(
+            merged_live_ends,
+            global_offsets,
+            data_parallel_splits,
+            global_offsets.mesh,
+            data_parallel_degree,
+        )
+
+    def _trailing_rows(
+        self, h: Tensor, offsets: Tensor, return_n_logits: Tensor
+    ) -> Tensor:
+        """Each request's trailing ``return_n_logits`` rows of ``h``."""
+        # The count is a host tensor, so `F.range` takes it; a device count it
+        # would reject.
         distance = F.range(
-            count,
+            return_n_logits[0],
             0,
             -1,
             out_dim="return_n_logits_range",
             dtype=DType.int64,
             device=h.mesh,
         )
-        # Rebased per replica under data parallelism, where the replicas'
-        # rows then gather onto the whole batch as the forward's last rows
-        # do.
-        rows = self._gather_trailing_rows(h, input_row_offsets, distance)
-        if self.dp_attention:
-            rows = gather_replica_rows(rows)
-        logits = self._logits(rows)
-        return logits, taps
+        return self._gather_trailing_rows(h, offsets, distance)
 
     def draft_logits(self, h: Tensor) -> Tensor:
         """The target's head over the drafter's own final-norm output.

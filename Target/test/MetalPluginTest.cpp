@@ -135,7 +135,7 @@ TEST_F(DriverPluginQueueTest, ReportsNativeHandle) {
   }
 }
 
-// Allocating a buffer at or above the device's maxBufferLength must be
+// Allocating a buffer above the device's maxBufferLength must be
 // rejected with a descriptive error rather than an opaque out-of-memory
 // result. Before the maxBufferLength guard was ported from the device context,
 // an oversized request fell through to newBuffer(), which returns null and
@@ -495,6 +495,7 @@ TEST_F(DriverPluginTest, OptionalGroups) {
   EXPECT_TRUE(completion_flag_reset_group.present());
   EXPECT_FALSE(completion_flag_address_group.present());
   EXPECT_TRUE(device_print_group.present());
+  EXPECT_FALSE(vmm_group.present());
 }
 
 // Requesting more dynamic threadgroup (shared) memory than the device supports
@@ -1586,6 +1587,22 @@ TEST_F(DriverPluginContextTest, WrapResolvesGPUAndHostAddresses) {
                                  &wrappedAddress));
   EXPECT_EQ(wrappedAddress, address + 16);
   EXPECT_SUCCESS(memory_free_sync(owner, wrapped));
+}
+
+TEST_F(DriverPluginContextTest, WrapRejectsFreedGPUAddress) {
+  constexpr uint64_t kSize = 256;
+  M_driver_context_t owner = contexts[0];
+  M_driver_memory_t freed = nullptr;
+  ASSERT_SUCCESS(memory_alloc_sync(owner, kSize, &freed));
+  uint64_t address = 0;
+  ASSERT_SUCCESS(
+      memory_property(freed, M_DRIVER_MEMORY_PROPERTY_ADDRESS, &address));
+  ASSERT_SUCCESS(memory_free_sync(owner, freed));
+
+  M_driver_memory_t wrapped = nullptr;
+  EXPECT_NE(
+      memory_wrap(owner, address + 16, kSize - 16, /*owning=*/false, &wrapped),
+      M_DRIVER_STATUS_SUCCESS);
 }
 
 static std::string printMsl = R"MSL(

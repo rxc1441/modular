@@ -126,33 +126,58 @@ std::optional<Type> getMLIRTypeForDType(MLIRContext *ctx, KGENDType dtype,
 /// built-in MLIR types to LLVM types.
 struct POPToLLVMTypeConverter : public mlir::LLVMTypeConverter,
                                 public LLVMDataLayout {
-  /// Register the type conversions for `target`. A type with unresolved
-  /// parameters does not convert. An untagged union value or struct field gets
-  /// an LLVM type of the union's size, without tail padding. For example,
-  /// members SIMD[DType.int64, 4] and five Int64 give `{ i64, [32 x i8] }`.
-  /// Use convertMemoryType() for stack allocations and array elements.
+  /// Register the type conversions for `target`. A KGEN type lowers to an LLVM
+  /// type in three contexts: as a value (convertType()), as a value in memory
+  /// (convertMemoryType()), and as an allocation (convertAllocationType()). A
+  /// type with unresolved parameters does not convert.
   POPToLLVMTypeConverter(TargetInfoAttr target);
 
-  /// Return the LLVM type of `type` in memory: in a stack allocation, an array
-  /// element or a global. For an untagged union, this is the value type with
-  /// its tail padding added. For example, a 40-byte union with alignment 32
-  /// gets `{ { i64, [32 x i8] }, [24 x i8] }`, 64 bytes. Other types get the
-  /// same type as from convertType(). Return a null type if `type` does not
-  /// convert.
+  /// Return the LLVM type of a value of `type` in memory: a struct field, a
+  /// union member, or the type of a load or a store. It can differ from the
+  /// value type. Its size is the KGEN size of `type`. Return a null type if
+  /// `type` does not convert.
   Type convertMemoryType(Type type) const;
 
-  /// Return `value` as a value of `memoryType`. If `value` already has that
-  /// type, return it. Otherwise `memoryType` must be a type from
-  /// convertMemoryType() with tail padding added. The result holds `value` in
-  /// field 0, and its padding bytes are undefined.
-  Value padMemoryValue(OpBuilder &b, Location loc, Value value,
-                       Type memoryType) const;
+  /// Return the LLVM type of an allocation of `type`: a stack allocation, an
+  /// array element or a global. This is the memory type with padding up to the
+  /// KGEN allocation size of `type`. Return a null type if `type` does not
+  /// convert.
+  Type convertAllocationType(Type type) const;
 
-  /// Return the value of `valueType` that `value` holds. If `value` already has
-  /// that type, return it. Otherwise `value` must have a type from
-  /// convertMemoryType() with tail padding added, and the result is field 0.
-  Value unpadMemoryValue(OpBuilder &b, Location loc, Value value,
-                         Type valueType) const;
+  /// Return a literal LLVM struct of the value types of the fields of `type`,
+  /// with no padding fields. Return a null type if a field does not convert.
+  mlir::LLVM::LLVMStructType convertFieldValuesType(StructType type) const;
+
+  /// Return `value`, which has the value type of `kgenType`, as a value of the
+  /// memory type of `kgenType`.
+  Value convertToMemoryValue(OpBuilder &b, Location loc, Value value,
+                             Type kgenType) const;
+
+  /// Return the value of the value type of `kgenType` that `value` holds.
+  /// `value` has the memory type of `kgenType`, and it must hold a valid value
+  /// of `kgenType`.
+  Value convertFromMemoryValue(OpBuilder &b, Location loc, Value value,
+                               Type kgenType) const;
+
+  /// Return the range of the memory type of `type` that holds a valid value
+  /// of `type`, or a null attribute if the range is the full memory type.
+  mlir::LLVM::ConstantRangeAttr getMemoryRange(Type type) const;
+
+  /// Return `value`, which has the value type of `kgenType`, as a value of the
+  /// allocation type of `kgenType`. Padding bytes are undefined.
+  Value convertToAllocationValue(OpBuilder &b, Location loc, Value value,
+                                 Type kgenType) const;
+
+  /// Return the value of the value type of `kgenType` that `value` holds.
+  /// `value` has the allocation type of `kgenType`, and it must hold a valid
+  /// value of `kgenType`.
+  Value convertFromAllocationValue(OpBuilder &b, Location loc, Value value,
+                                   Type kgenType) const;
+
+  /// Return the value of `type` that `value`, a struct of field values, holds.
+  /// `value` has the type convertFieldValuesType(type).
+  Value convertFromFieldValues(OpBuilder &b, Location loc, Value value,
+                               StructType type) const;
 
   /// Get the LLVM field index for a logical KGEN struct field.
   /// When struct types are converted to LLVM, padding fields may be inserted
@@ -364,7 +389,7 @@ inline void replaceCallWithLLVMCall(mlir::RewriterBase &b, Operation *op,
 /// Return an LLVM value for the constant `attr`, for `kgen.param.constant`. A
 /// string needs `imc`, and a reference into interpreter memory needs `scope`.
 /// An untagged union constant gets the union's value type, and an array element
-/// gets its memory type. An untagged union constant needs an enclosing
+/// gets its allocation type. An untagged union constant needs an enclosing
 /// function, because its lowering uses a stack slot. Return an error if `attr`
 /// is not supported or its type does not convert. For a global initializer,
 /// use convertGlobalConstantToLLVM().
@@ -379,10 +404,9 @@ ErrorOr<Value> convertParameterToLLVM(
 /// without a union, at its byte offset. Zero bytes fill the gaps. Each pointer
 /// and function address stays one value, so the linker can relocate it. For
 /// example, a 20-byte union that holds a pointer contributes the pointer and 12
-/// single bytes. The result has the allocation size of the memory type of
-/// `attr`. The caller must use the type of the result as the type of the
-/// global. Return an error if a type does not convert or the fragments do not
-/// fill a union.
+/// single bytes. The result has the size of the allocation type of `attr`. The
+/// caller must use the type of the result as the type of the global. Return an
+/// error if a type does not convert or the fragments do not fill a union.
 ErrorOr<Value> convertGlobalConstantToLLVM(
     ImplicitLocOpBuilder &b, const POPToLLVMTypeConverter &tc,
     InterpreterMemoryConverter &imc,
@@ -635,11 +659,10 @@ mlir::Value squashPointlessCasts(mlir::Value v);
 
 /// Return the byte alignment of the memory that `ptrType` points to. If the
 /// caller gives `alignmentAttr`, it must be an integer attribute, and the
-/// result is its value. If the pointee contains an untagged union, the result
-/// is the KGEN alignment of the pointee, because its LLVM type can have a
-/// smaller alignment. Otherwise the result is the LLVM ABI alignment of the
-/// converted pointee. Without `alignmentAttr`, `tc` must not be null and the
-/// pointee layout must be known.
+/// result is its value. Otherwise the result is the KGEN alignment of the
+/// pointee. A pointee without a KGEN layout, such as `f80` or an LLVM dialect
+/// type, gets the LLVM ABI alignment of its converted type. Without
+/// `alignmentAttr`, `tc` must not be null.
 unsigned getAlignment(const POPToLLVMTypeConverter *tc, PointerType ptrType,
                       mlir::TypedAttr alignmentAttr = {});
 

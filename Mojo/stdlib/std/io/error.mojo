@@ -27,7 +27,7 @@ from std.hash.hasher import Hasher
 from std.net.addr import SocketAddr
 
 
-__enum IOErrorKind(Equatable, Hashable, ImplicitlyCopyable, Writable):
+enum IOErrorKind(Equatable, Hashable, ImplicitlyCopyable, Writable):
     """Classifies an `IOError` independently of the platform.
 
     The enum is open: later releases can add kinds, so a `match` over it is
@@ -147,7 +147,7 @@ struct _Custom(ImplicitlyCopyable):
     var message: StaticString
 
 
-__union _Cause(ImplicitlyCopyable):
+union _Cause(ImplicitlyCopyable):
     case os(ErrNo)
     case custom(_Custom)
     # Holds the decode error itself, so its byte offset survives without
@@ -159,7 +159,7 @@ __union _Cause(ImplicitlyCopyable):
 # would-block error on a hot path doesn't allocate.
 # TODO: Add a case for operations on two paths, such as `link` and `rename`,
 # written as `link a -> b: ...`, when the file APIs move to `IOError`.
-__union _Subject(ImplicitlyCopyable):
+union _Subject(ImplicitlyCopyable):
     case none()
     case path(String)
     case addr(SocketAddr)

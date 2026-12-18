@@ -59,8 +59,7 @@ namespace {
 static bool hasLowerableRank(Operation *op) {
   auto rankOk = [](Type t) {
     MO::TensorType tt = MO::dynCastFromTensorLike(t);
-    return !tt || !tt.hasRank() ||
-           tt.getRank() <= static_cast<int64_t>(kMaxRank);
+    return !tt || tt.getRank() <= static_cast<int64_t>(kMaxRank);
   };
   return llvm::all_of(op->getOperandTypes(), rankOk) &&
          llvm::all_of(op->getResultTypes(), rankOk);
@@ -373,7 +372,7 @@ lowerElementwiseToForeach(Operation *op,
   if (params.empty())
     params = nullptr;
   Value scalar = MAP::CallElementwiseOp::create(
-      bodyBuilder, loc, elemTy, kernelSymbol, params, idxArg, scalarLoads);
+      bodyBuilder, loc, elemTy, kernelSymbol, params, scalarLoads);
 
   BlockArgument outputArg =
       body->getArgument(static_cast<unsigned>(op->getNumOperands()));
@@ -430,9 +429,8 @@ lowerMutableStoreToForeach(MO::MutableStoreOp op,
   DictionaryAttr params = inferParameters(op, builder);
   if (params.empty())
     params = nullptr;
-  Value scalar =
-      MAP::CallElementwiseOp::create(bodyBuilder, loc, elemTy, kernelSymbol,
-                                     params, idxArg, ValueRange{loaded});
+  Value scalar = MAP::CallElementwiseOp::create(
+      bodyBuilder, loc, elemTy, kernelSymbol, params, ValueRange{loaded});
 
   MAP::StoreOp::create(bodyBuilder, loc, bufferArg, idxArg, scalar);
 

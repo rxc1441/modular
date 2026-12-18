@@ -163,6 +163,9 @@ PIXEL_GEN_DEFAULT_ENDPOINT: Mapping[Backend, Endpoint] = {
 # image driver. Video backends can still supply a registered schema.
 IMAGE_ONLY_GEN_DEFAULT_ENDPOINT: Mapping[Backend, Endpoint] = {
     "mach": "/v1/responses",
+    # TRT-LLM edits images through /v1/images/edits, which no driver sends.
+    "trtllm": "/v1/images/generations",
+    "trtllm-chat": "/v1/images/generations",
 }
 
 # Override endpoint per backend for video tasks (text-to-video and
@@ -173,6 +176,8 @@ VIDEO_GEN_DEFAULT_ENDPOINT: Mapping[Backend, Endpoint] = {
     "vllm-chat": "/v1/videos/sync",
     "sglang": "/v1/videos",
     "sglang-chat": "/v1/videos",
+    "trtllm": "/v1/videos",
+    "trtllm-chat": "/v1/videos",
 }
 
 # Valid endpoints for pixel generation tasks (union of all backend defaults).
@@ -916,7 +921,7 @@ class ServingBenchmarkConfig(BaseServingBenchmarkConfig):
 
     steady_state_filtering: bool = Field(
         default=True,
-        description="Report metrics over an auto-detected steady-state window, with per-request latency outlier rejection. With --no-steady-state-filtering, report over every successful request instead (after manual filters such as --skip-first-n-requests and --skip-last-n-requests) and with no outlier rejection.",
+        description="Report metrics over every request in an auto-detected steady-state window. With --no-steady-state-filtering, report over every successful request instead (after manual filters such as --skip-first-n-requests and --skip-last-n-requests).",
         json_schema_extra={"group": "Traffic Control"},
     )
 
@@ -1273,6 +1278,12 @@ class ServingBenchmarkConfig(BaseServingBenchmarkConfig):
     workload_stats_json: str | None = Field(
         default=None,
         description="Write the statistics of the requests the workload would send (lengths by turn, long-context shares, tool, image and structured-output shares) as JSON to this path. Combine with --dry-run to get them without a server. With --warmup-multiturn, describes the sampled workload before warmup picks drop candidate sessions, so the run sends fewer requests than reported. After a real run with a single --max-concurrency and --request-rate, the file is rewritten with the engine state the run measured (see --engine-state-json), unless more than 1% of the requests failed.",
+        json_schema_extra={"group": "Control Flags"},
+    )
+
+    workload_sessions_json: str | None = Field(
+        default=None,
+        description="With --dry-run on a multi-turn chat workload, write every session the client would start, in launch order, as JSON to this path: per turn the prompt as token spans (tool block, shared system prompt, own history, replies), the new input, the output budget and the delay, plus the warm-up picks and their pre-run request. Needs a single --max-concurrency and --request-rate, because the warm-up pick depends on the load.",
         json_schema_extra={"group": "Control Flags"},
     )
 

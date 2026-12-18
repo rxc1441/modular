@@ -128,6 +128,7 @@ from .role_contracts import DecoderInputs, DecoderOutputs, VisionInputs
 from .weight_transform import CheckpointRole, WeightEntry, WeightTransform
 
 if TYPE_CHECKING:
+    from .arch_lookup import SupportedArchitecture
     from .config import PipelineConfig
     from .memory_plan import MemoryPlan
 
@@ -693,6 +694,17 @@ class GraphApiDecoderPipelineModel(
     def _hf_config_for_weights(self) -> AutoConfig | None:
         return self.huggingface_config
 
+    @classmethod
+    def names_decoder_weights(
+        cls, config: PipelineConfig, arch: SupportedArchitecture
+    ) -> bool:
+        """Returns whether the checkpoint loads through rules.
+
+        :meth:`_load_state_dict` names the decoder's weights only then.
+        """
+        adapter = arch.artifact_adapter(config.model.huggingface_config)
+        return isinstance(adapter, WeightTransform)
+
     def _load_state_dict(self) -> dict[str, Any]:
         """Loads the checkpoint through the architecture's adapter.
 
@@ -889,16 +901,7 @@ def graph_api_pipeline_model(
     if hasattr(decoder_cls, "state_store"):
         bases = (RequestStateMixin, *bases)
     name = f"{decoder_cls.__name__}PipelineModel"
-    layout = (
-        config.ep_dispatch_token_layout
-        if issubclass(config, ExpertParallelDeploymentConfig)
-        else None
-    )
-    exporter_attrs = (
-        {} if layout is None else {"ep_dispatch_token_layout": layout}
-    )
     namespace: dict[str, Any] = {
-        **exporter_attrs,
         "__module__": __name__,
         "__qualname__": name,
         "_registration": registration,

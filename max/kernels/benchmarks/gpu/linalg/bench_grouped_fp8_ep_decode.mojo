@@ -10,16 +10,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
-"""Times the SM100 blockwise-FP8 grouped GEMM at GLM-5.3-Flash EP4 shapes.
+"""Times the SM100 blockwise-FP8 grouped GEMM at GLM-5.3-Flash EP shapes.
 
-The operands are one rank's under TP4 attention and EP4 experts: 72 routed
-experts (288 over 4 ranks) plus the fused shared expert in slot 0, the EP
-receive buffer of `TOTAL_ROWS` FP8 rows with token-minor A scales, and slot
-offsets padded to 4 rows a slot, as the dispatch writes them. A step of `T`
-tokens over all ranks routes every token to 8 distinct experts drawn
-uniformly from 288; this rank keeps the rows of its 72 experts and its shared
-slot holds its own `T / 4` tokens. gate/up is N 4096, K 4096; down is N 4096,
-K 2048.
+The operands are one rank's under TP attention and EP experts over `N_RANKS`
+ranks (`-D N_RANKS=`, 4 by default): 288 / `N_RANKS` routed experts plus the
+fused shared expert in slot 0, the EP receive buffer of `TOTAL_ROWS` FP8 rows
+with token-minor A scales, and slot offsets padded to 4 rows a slot, as the
+dispatch writes them. A step of `T` tokens over all ranks routes every token
+to 8 distinct experts drawn uniformly from 288; this rank keeps the rows of
+its experts and its shared slot holds its own `T / N_RANKS` tokens. gate/up
+is N 4096, K 4096; down is N 4096, K 2048.
 
 A timed graph replays `REPS` launches, each on its own routing draw and on
 one of `LAYERS` weight copies in turn, so the weights stream from DRAM as a
@@ -48,11 +48,11 @@ from linalg.matmul.gpu.sm100_structured.structured_kernels.config import (
 from max.gpu import block_dim, global_idx, grid_dim
 from max.gpu.host import DeviceContext, DeviceGraph, DeviceGraphBuilder
 
-comptime NUM_SLOTS = 73
+comptime N_RANKS = get_defined_int["N_RANKS", 4]()
 comptime NUM_EXPERTS = 288
-comptime LOCAL_EXPERTS = 72
+comptime LOCAL_EXPERTS = NUM_EXPERTS // N_RANKS
+comptime NUM_SLOTS = LOCAL_EXPERTS + 1
 comptime TOP_K = 8
-comptime N_RANKS = 4
 comptime ROW_PAD = 4
 comptime TOTAL_ROWS = 67584
 comptime MAX_ROWS_PER_SLOT = 8192
@@ -81,7 +81,7 @@ def fill_e4m3_kernel(
     var stride = grid_dim.x * block_dim.x
     while i < Int(n):
         var x = _hash(i, stream)
-        ptr[unsafe_offset=i] = (
+        ptr.unsafe_offset(i)[] = (
             UInt8((x >> 31) & 1) << 7
             | UInt8(4 + ((x >> 8) % 4)) << 3
             | UInt8((x >> 16) & 7)
@@ -96,7 +96,7 @@ def fill_scale_kernel(
     var i = global_idx.x
     var stride = grid_dim.x * block_dim.x
     while i < Int(n):
-        ptr[unsafe_offset=i] = Float32(0.5) + Float32(
+        ptr.unsafe_offset(i)[] = Float32(0.5) + Float32(
             _hash(i, stream) >> 8
         ) / Float32(1 << 24)
         i += stride
@@ -111,10 +111,10 @@ def read_kernel(
     var stride = grid_dim.x * block_dim.x
     var acc = SIMD[DType.uint32, 4](0)
     while i < Int(n):
-        acc ^= ptr[unsafe_offset=i]
+        acc ^= ptr.unsafe_offset(i)[]
         i += stride
     if acc[0] ^ acc[1] ^ acc[2] ^ acc[3] == 0x12345678:
-        sink[unsafe_offset=global_idx.x] = acc[0]
+        sink.unsafe_offset(global_idx.x)[] = acc[0]
 
 
 struct Rng(Movable):
@@ -487,6 +487,10 @@ def main() raises:
             bench_shape[4096, 4096](ctx, steps)
         if which == "both" or which == "all" or which == "down":
             bench_shape[4096, 2048](ctx, steps)
+        # Hidden-6144 expert shapes, which also take the swapped decode tile.
+        if which == "h6144" or which == "all":
+            bench_shape[4096, 6144](ctx, steps)
+            bench_shape[6144, 2048](ctx, steps)
         # Hidden-7168 expert shapes (gate/up K 7168, down N 7168), to check
         # that a decode configuration does not regress them.
         if which == "h7168" or which == "all":

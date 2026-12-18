@@ -95,8 +95,10 @@ ASTType LIT::getBoundCoroutineType(ASTDecl &declScope, const ExprNode *expr,
                                    FnTypeGeneratorType sig, TypedAttr origin) {
   auto &shared = declScope.getShared();
   SMLoc loc = expr->getLoc();
-  ASTDecl *decl = sig.isThrows() ? shared.getBuiltinRaisingCoroutineType(loc)
-                                 : shared.getBuiltinCoroutineType(loc);
+  // Async functions may not raise (the parser rejects `__async def ...
+  // raises`), so `Coroutine` is the only type a call site can materialize.
+  assert(!sig.isThrows() && "'__async' functions may not 'raise'");
+  ASTDecl *decl = shared.getBuiltinCoroutineType(loc);
   if (!decl) {
     shared.emitError(loc,
                      "internal error: could not find builtin 'Coroutine' type");
@@ -139,7 +141,8 @@ CValue LIT::materializeAsyncCallAsCoroutine(IREmitter &emitter,
 CValue LIT::getFunctionArgumentValue(Value bbArg, ArgConvention convention) {
   if (convention == ArgConvention::ByRefResult)
     return MLValue(bbArg);
-  if (convention == ArgConvention::ImmReg)
+  if (convention == ArgConvention::ImmReg ||
+      isOwnedRegisterArgument(convention))
     return SRValue(bbArg);
   // Everything else is passed in memory.
   return CValue::getMValueForRef(bbArg);
@@ -177,6 +180,13 @@ bool LIT::typeHasAnyOrigin(SharedState &shared, Type type) {
 //===----------------------------------------------------------------------===//
 
 bool LIT::isInternalName(StringRef name) { return name.starts_with('_'); }
+
+bool LIT::usesClosurePipeline(DefASTDecl &def) {
+  if (def.isClosureStorageMethod())
+    return true;
+  FnOp fn = def.getOp();
+  return fn->getParentOfType<FnOp>() && !fn.isOptionalSymbol();
+}
 
 StringRef LIT::getEnumOrUnionNoun(StructDeclOp structOp) {
   return structOp.isEnum() ? "enum" : "union";

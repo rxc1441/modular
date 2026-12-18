@@ -30,6 +30,7 @@ from max.gpu.sync import barrier
 from max.gpu.primitives import warp
 from max.gpu.globals import WARP_SIZE
 from max.gpu.host import DeviceContext, DeviceBuffer
+from std.memory import unsafe_stack_allocation
 from std.testing import assert_equal
 from max.benchmark import bencher_iter_custom
 
@@ -50,9 +51,11 @@ def sum_kernel[
 ):
     """Efficient reduction of the vector a."""
     comptime KERNEL_TPB: Int = 512
-    @__address_space(.shared)
-    var sums_storage = Array[Scalar[dtype], KERNEL_TPB](uninitialized=True)
-    var sums = sums_storage.unsafe_ptr()
+    var sums = unsafe_stack_allocation[
+        KERNEL_TPB,
+        Scalar[dtype],
+        address_space=.shared,
+    ]()
 
     var global_tid = block_idx.x * block_dim.x + thread_idx.x
     var tid = thread_idx.x
@@ -64,7 +67,7 @@ def sum_kernel[
         # Load in a vectorized fashion and reduce the loaded SIMD vector
         if idx < size:
             sum += a.unsafe_load[width=batch_size](idx).reduce_add()
-    sums[unsafe_offset=tid] = sum
+    sums.unsafe_offset(tid)[] = sum
     barrier()
 
     # Reduce until the first warp
@@ -75,12 +78,14 @@ def sum_kernel[
     comptime for power in range(1, KERNEL_LOG_TPB - log2_floor(WARP_SIZE) + 1):
         active_threads >>= 1
         if tid < active_threads:
-            sums[unsafe_offset=tid] += sums[unsafe_offset=tid + active_threads]
+            sums.unsafe_offset(tid)[] += sums.unsafe_offset(
+                tid + active_threads
+            )[]
         barrier()
 
     # Reduce the warp and accumulate via atomic addition
     if tid < WARP_SIZE:
-        var warp_sum: Int32 = sums[unsafe_offset=tid][0]
+        var warp_sum: Int32 = sums.unsafe_offset(tid)[][0]
         warp_sum = warp.sum(warp_sum)
 
         if tid == 0:

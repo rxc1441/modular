@@ -23,9 +23,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from max.driver import Device, DeviceSpec
+from max.dtype import DType
 from max.nn.legacy.comm import MulticastPool
-from max.pipelines.lib import memory_ledger
+from max.pipelines.lib import memory_ledger, memory_plan
 from max.pipelines.lib.memory_plan import FreeMemory, MemoryPlan
+from max.pipelines.lib.vision_encoder_cache import VisionCachePlan
 from test_common.mocks import DummyPipelineConfig
 from test_common.pipeline_model_dummy import DUMMY_LLAMA_ARCH
 
@@ -36,6 +38,7 @@ _CONFIG = "max.pipelines.lib.config.config"
 def _device_with_stats(**stats: int | None) -> MagicMock:
     device = MagicMock(spec=Device)
     device.stats = stats
+    device.is_host_unified = False
     return device
 
 
@@ -421,6 +424,40 @@ def test_size_kv_cache__claims_eager_plus_capture_and_installs_once(
     assert pipeline.memory_ledger.devices[0].capture_bytes == 2 * GIB
 
 
+def test_size_kv_cache__unified_memory_reserves_for_the_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(memory_ledger.MARGIN_ENV, str(GIB))
+    pipeline = _sizing_pipeline(max_batch_size=None)
+    pipeline._devices[0].is_host_unified = True
+    pipeline._devices[0].api = "cuda"
+    plan = MemoryPlan(
+        planned_max_batch_size=64,
+        footprint=0,
+        planned_max_length=32768,
+        device_specs=(),
+    )
+    with (
+        patch.object(
+            memory_ledger,
+            "run_warmups",
+            return_value={"prefill": [9 * GIB], "decode": [2 * GIB]},
+        ),
+        patch("max.pipelines.kv_cache.kv_cache_memory_size", return_value=GIB),
+        patch(
+            "max.pipelines.kv_cache.max_seq_len_fitting_in_cache",
+            return_value=None,
+        ),
+        patch("max.pipelines.kv_cache.load_kv_manager"),
+    ):
+        got = memory_ledger.size_kv_cache(pipeline, plan)
+    # 90 - 50 resident - 9 eager - 2 capture - 1 margin - the host reserve.
+    assert (
+        got.available_cache_memory
+        == 28 * GIB - memory_ledger._UNIFIED_HOST_RESERVE_BYTES
+    )
+
+
 def test_size_kv_cache__eager_skips_the_warmups(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -537,6 +574,15 @@ def test_size_kv_cache__the_capped_cache_must_hold_one_chunk(
     load.assert_not_called()
 
 
+def test_default_batch_size__batches_on_the_host_too() -> None:
+    host = MagicMock(is_host=True)
+    gpu = MagicMock(is_host=False)
+    assert memory_plan._default_batch_size(True, [host]) == 64
+    assert memory_plan._default_batch_size(True, [gpu]) == 512
+    assert memory_plan._default_batch_size(False, [host]) == 1
+    assert memory_plan._default_batch_size(False, [gpu]) == 1
+
+
 def test_size_kv_cache__halves_an_unset_batch_after_an_oom(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -552,7 +598,11 @@ def test_size_kv_cache__halves_an_unset_batch_after_an_oom(
         footprint=0,
         planned_max_length=4096,
         device_specs=(),
+        vision_cache_plan=VisionCachePlan(
+            bytes_per_device=0, hidden_size=8, dtype=DType.bfloat16
+        ),
     )
+    pipeline.pipeline_config.runtime.vision_cache_utilization = 0.1
     calls: list[int] = []
 
     def warmups(
@@ -575,6 +625,35 @@ def test_size_kv_cache__halves_an_unset_batch_after_an_oom(
         got = memory_ledger.size_kv_cache(pipeline, plan)
     assert calls == [64, 32, 16]
     assert got.planned_max_batch_size == 16
+    null_plans = [
+        c.args[1]
+        for c in pipeline.install_kv_manager.call_args_list
+        if c.args[0] is not None
+    ][:-1]
+    assert [p.planned_max_batch_size for p in null_plans] == [32, 16]
+    assert all(p.vision_cache_plan is None for p in null_plans)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "CUDA error: out of memory",
+        "Memory manager cannot satisfy allocation (request exceeds memory "
+        "manager chunk size)",
+    ],
+)
+def test_is_oom__driver_and_memory_manager_errors(
+    message: str,
+) -> None:
+    assert memory_ledger._is_oom(RuntimeError(message))
+
+
+def test_is_oom__memory_manager_setup_failure_is_not_oom() -> None:
+    assert not memory_ledger._is_oom(
+        RuntimeError(
+            "Memory manager cannot satisfy allocation (arena unavailable)"
+        )
+    )
 
 
 def test_size_kv_cache__a_user_batch_that_does_not_fit_raises(
@@ -878,6 +957,52 @@ def test_cached_contexts_tokenize_once_and_keep_their_own_state() -> None:
     assert contexts[0].tokens.processed_length == 4096
     assert all(c.tokens.processed_length == 4095 for c in contexts[1:])
     assert all(len(c.tokens) == 4096 for c in contexts[1:])
+
+
+class _TokensPerStepPipeline:
+    """Appends up to ``tokens_per_step`` tokens to each row a step runs.
+
+    More than one is a block-diffusion canvas, cut where the request ends.
+    """
+
+    def __init__(self, tokens_per_step: int) -> None:
+        self.tokens_per_step = tokens_per_step
+        self.reach: list[int] = []
+        self.rows: list[int] = []
+        self.kv_manager = SimpleNamespace(
+            contains=lambda ctx: True, release=lambda ctx: None
+        )
+
+    def execute(self, inputs: Any) -> None:
+        self.rows.append(len(inputs.flat_batch))
+        for ctx in inputs.flat_batch:
+            self.reach.append(ctx.tokens.current_position)
+            for _ in range(self.tokens_per_step):
+                ctx.advance_token_buffer(new_token=7)
+                if ctx.is_done:
+                    break
+
+    def release(self, request_id: Any) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("tokens_per_step", "rows_per_step"), [(1, [64, 64, 64]), (256, [64])]
+)
+def test_run_never_steps_a_row_past_its_max_length(
+    tokens_per_step: int, rows_per_step: list[int]
+) -> None:
+    contexts = memory_ledger._cached(
+        _CountingTextTokenizer(), prompt_len=4096, cached=4095, n=64
+    )
+    pipeline = _TokensPerStepPipeline(tokens_per_step)
+
+    memory_ledger._run(pipeline, contexts, dp=1, steps=3)
+
+    # Past max_length, a row reaches more KV pages than the lookup tables
+    # the graph binds are sized for.
+    assert max(pipeline.reach) <= contexts[0].max_length
+    assert pipeline.rows == rows_per_step
 
 
 @pytest.mark.parametrize(

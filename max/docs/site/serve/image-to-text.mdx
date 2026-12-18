@@ -194,12 +194,15 @@ the Qwen3.8 27B model:
 
 ```bash
 max serve \
-  --model Qwen/Qwen3.8-27B
+  --model Qwen/Qwen3.8-27B \
+  --legacy
 ```
+
+Serving image and video inputs currently requires the `--legacy` flag.
 
 :::note
 
-You may need to specify the `--max-length` and `--max-batch-size` parameters
+You might need to tune the `--max-length` and `--max-batch-size` parameters
 depending on the amount of memory you have access to.
 
 :::
@@ -215,7 +218,7 @@ any image-to-text or video-to-text model listed in our
 The endpoint is ready when you see this message printed in your terminal:
 
 ```output
-Server ready on http://0.0.0.0:8000 (Press CTRL+C to quit)
+🚀 Server ready on http://0.0.0.0:8000 (Press CTRL+C to quit)
 ```
 
 For a complete list of `max` CLI commands and options, refer to the

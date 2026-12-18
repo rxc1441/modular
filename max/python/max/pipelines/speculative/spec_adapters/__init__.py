@@ -44,11 +44,13 @@ from max.nn.outputs import ReturnHiddenStates
 from max.pipelines.context import TextContext
 
 from ..block_driver import BlockBatch, BlockProposer
+from ..block_driver import SpecWatermark as _SpecWatermark
 from ..config import SpeculativeConfig
 from ..driver import SequentialBatch, SequentialProposer
 from ..spec_target import Verified
 from .target_adapter import (
     STAGE_BOUNDARY,
+    LazyByMethod,
     SpecGraphTrace,
     TargetAdapter,
     TracedSpecGraph,
@@ -65,6 +67,7 @@ does, because its latent and indexer stay fully resident."""
 __all__ = [
     "HISPARSE_INPUTS",
     "STAGE_BOUNDARY",
+    "LazyByMethod",
     "SpecGraphTrace",
     "TracedSpecGraph",
     "VerifyFn",
@@ -94,6 +97,7 @@ __all__ = [
     "replay_extra",
     "replay_input_types",
     "sequential_proposer",
+    "served_spec_methods",
     "signal_buffer_index",
     "speculates_on_last_stage",
     "successor_replay",
@@ -104,6 +108,7 @@ __all__ = [
     "verify_commits_long_rows",
     "verify_for",
     "verify_takes_prefill_rows",
+    "watermark",
     "wires_head_score",
 ]
 
@@ -113,9 +118,11 @@ VerifyFn = Callable[[SequentialBatch | BlockBatch], Verified[Any]]
 
 _TARGET_ADAPTERS: Mapping[str, str] = {
     "BeamForCausalLM_ModuleV3": ".beam_modulev3.spec_adapters",
-    "DeepseekV3ForCausalLM": ".deepseekV3.spec_adapters",
+    "DeepseekV3ForCausalLM": ".deepseekV3_common.spec_adapters",
     "DeepseekV4ForCausalLM": ".deepseekV4.spec_adapters",
-    "DeepseekV41ForCausalLM": ".deepseekV41.spec_adapters",
+    # DFly2's adapter module holds the call, since it depends on the
+    # DSpark trunk's.
+    "DeepseekV41ForCausalLM": ".deepseekV41.dfly_spec_adapters",
     "Gemma4ForConditionalGeneration": ".gemma4.spec_adapters",
     "Gemma4ForConditionalGeneration_ModuleV3": ".gemma4_modulev3.spec_adapters",
     "Gemma4UnifiedForConditionalGeneration": ".gemma4.spec_adapters",
@@ -124,15 +131,14 @@ _TARGET_ADAPTERS: Mapping[str, str] = {
     ),
     "Glm5NextForConditionalGeneration_ModuleV3": ".glm5_next.spec_adapters",
     "GlmMoeDsaForCausalLM": ".glm5_1_modulev3.spec_adapters",
-    "GraniteForCausalLM": ".llama3.spec_adapters",
     "GraniteForCausalLM_ModuleV3": ".llama3_modulev3.spec_adapters",
     "HYV4ForCausalLM": ".hy_v4.spec_adapters",
     "HYV4ForCausalLM_ModuleV3": ".hy_v4.spec_adapters",
     "HYV4VLForConditionalGeneration_ModuleV3": ".hy_v4.vl_spec_adapters",
-    # DFly is Hy4-flash's one method, and its drafter's package holds the
-    # call, since that package depends on the target's.
+    # DFly is Hy4-flash's one method, and the adapter lives in the target's
+    # package, beside the drafter whose graph it builds.
     "HYV4FlashForConditionalGeneration_ModuleV3": (
-        ".dfly_hy_v4_flash.spec_adapters"
+        ".hy_v4_flash.dfly_spec_adapters"
     ),
     "Inkling2ForConditionalGeneration_ModuleV3": ".inkling2.spec_adapters",
     "InklingForConditionalGeneration": ".inkling.spec_adapters",
@@ -164,12 +170,6 @@ _TARGET_ADAPTERS: Mapping[str, str] = {
         ".qwen3_5_modulev3.spec_adapters"
     ),
     "Qwen4ExpForConditionalGeneration": "qwen4_exp_spec",
-    "UnifiedDSparkMiniMaxM3SparseForConditionalGeneration": (
-        "minimax_m3_dspark.spec_adapters"
-    ),
-    "UnifiedMTPMiniMaxM3SparseForConditionalGeneration": (
-        "minimax_m3_mtp.target_adapter"
-    ),
 }
 
 
@@ -222,12 +222,24 @@ def has_adapter(target_arch: str) -> bool:
     return _adapter_module(target_arch) is not None
 
 
-def _adapter_if_any(target_arch: str) -> TargetAdapter | None:
-    """Returns the target's adapter, or ``None`` if neither name has one."""
+def served_spec_methods(target_arch: str) -> frozenset[str]:
+    """Returns the speculative methods this target serves.
+
+    Read by a target's own config when it sizes caches or refuses a
+    method, so the answer comes from the adapter the registry holds.
+    """
+    adapter = _adapter_if_any(target_arch)
+    return adapter.served_spec_methods if adapter is not None else frozenset()
+
+
+def _adapter_if_any(
+    target_arch: str, method: str | None = None
+) -> TargetAdapter | None:
+    """Returns the method's adapter, or ``None`` if neither name has one."""
     if has_adapter(target_arch) or has_adapter(
         target_arch.removesuffix("_ModuleV3")
     ):
-        return _target_adapter(target_arch)
+        return _adapter(target_arch, method)
     return None
 
 
@@ -243,6 +255,7 @@ def verify_for(
     target_config: Any,
     hidden_states: ReturnHiddenStates,
     draft_config: Any,
+    method: str,
 ) -> VerifyFn:
     """Returns how a built target module verifies under a spec-decode driver.
 
@@ -252,8 +265,11 @@ def verify_for(
         target_config: The config it was built from.
         hidden_states: The hidden states it was built to return.
         draft_config: The config the draft was built from.
+        method: The speculative method the driver builds, which selects
+            the target's per-method adapter when it has one (the dfly
+            verify, say, over the trunk's DSpark form).
     """
-    return _target_adapter(target_arch).verify(
+    return _adapter(target_arch, method).verify(
         target, target_config, hidden_states, draft_config
     )
 
@@ -329,7 +345,9 @@ def check(
     target_arch: str, speculative: SpeculativeConfig, structured_output: bool
 ) -> None:
     """Raises if the target can't verify under the speculative config."""
-    _adapter(target_arch).check(speculative, structured_output)
+    _adapter(target_arch, speculative.speculative_method).check(
+        speculative, structured_output
+    )
 
 
 def relaxed_thinking_acceptance(target_arch: str) -> bool:
@@ -379,8 +397,8 @@ def verify_commits_long_rows(target_arch: str, method: str) -> bool:
     """Returns whether the target's verify commits a long row.
 
     A long row is longer than one token and its drafts, and the commit must
-    happen in every recurrent leaf under ``method``. Mach's ``gen_mef``
-    writes the answer to the export's sidecar.
+    happen in every recurrent leaf under ``method``. The export records the
+    answer.
     """
     return _adapter(target_arch, method).verify_commits_long_rows
 
@@ -414,22 +432,26 @@ def verifies_per_row(
     data_parallel_degree: int = 1,
     hisparse: bool = False,
     decode_context_parallel_degree: int = 1,
+    n_devices: int = 1,
 ) -> bool:
     """Returns whether ``method``'s verify wires per-row prefix selection.
 
     The layout arguments are the export's; an adapter that declares no
     layout rule serves every layout its method does. A target with no
-    spec adapter wires none.
+    spec adapter wires none. The answer comes from the method's own
+    adapter, not the trunk's.
     """
-    adapter = _adapter_if_any(target_arch)
+    adapter = _adapter_if_any(target_arch, method)
     return (
         adapter is not None
         and method in adapter.per_row_verify_methods
         and per_row_verify_layout_error(
             target_arch,
+            method,
             data_parallel_degree=data_parallel_degree,
             hisparse=hisparse,
             decode_context_parallel_degree=decode_context_parallel_degree,
+            n_devices=n_devices,
         )
         is None
     )
@@ -457,23 +479,44 @@ def merged_rows_marker(target_arch: str, method: str) -> bool:
     return adapter is not None and method in adapter.merged_rows_marker_methods
 
 
+def watermark(target_arch: str, method: str) -> _SpecWatermark | None:
+    """Returns the text watermark the target's block draft carries.
+
+    Args:
+        target_arch: The target checkpoint's architecture name.
+        method: The speculative method the pairing runs.
+
+    Returns:
+        The watermark a ``speculative.watermark`` export builds under
+        ``method``, or ``None`` when the target provides none.
+    """
+    adapter = _adapter_if_any(target_arch, method)
+    return None if adapter is None else adapter.watermark
+
+
 def per_row_verify_layout_error(
     target_arch: str,
+    method: str,
     *,
     data_parallel_degree: int,
     hisparse: bool,
     decode_context_parallel_degree: int,
+    n_devices: int,
 ) -> str | None:
     """Returns why the target cannot serve per-row verify on this layout.
 
     An adapter with no layout rule serves every layout, so only an
-    adapter that checked layouts apart refuses any.
+    adapter that checked layouts apart refuses any. The answer comes
+    from the method's own adapter, not the trunk's.
     """
-    adapter = _adapter_if_any(target_arch)
+    adapter = _adapter_if_any(target_arch, method)
     if adapter is None or adapter.per_row_verify_layout_error is None:
         return None
     return adapter.per_row_verify_layout_error(
-        data_parallel_degree, hisparse, decode_context_parallel_degree
+        data_parallel_degree,
+        hisparse,
+        decode_context_parallel_degree,
+        n_devices,
     )
 
 
@@ -510,9 +553,10 @@ def wires_head_score(target_arch: str, method: str) -> bool:
 
     A target with no spec adapter wires none. This is a route capability,
     not a model name: the ``head`` score source is exported only where the
-    drafter mounts the head.
+    drafter mounts the head. The answer comes from the method's own
+    adapter, not the trunk's.
     """
-    adapter = _adapter_if_any(target_arch)
+    adapter = _adapter_if_any(target_arch, method)
     return adapter is not None and method in adapter.head_score_methods
 
 
@@ -666,7 +710,7 @@ def block_proposer(
 
     ``None`` for every other draft, which its method's proposer runs.
     """
-    return _adapter(target_arch).block_proposer(
+    return _adapter(target_arch, speculative.speculative_method).block_proposer(
         verify, draft, draft_config, speculative
     )
 
@@ -684,6 +728,6 @@ def sequential_proposer(
 
     ``None`` for every other draft, which its method's proposer runs.
     """
-    return _adapter(target_arch).sequential_proposer(
-        verify, draft, draft_config, speculative
-    )
+    return _adapter(
+        target_arch, speculative.speculative_method
+    ).sequential_proposer(verify, draft, draft_config, speculative)

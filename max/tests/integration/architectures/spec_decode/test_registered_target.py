@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 from unittest.mock import NonCallableMock
 
 import numpy as np
@@ -55,6 +55,9 @@ from max.pipelines.lib.role_contracts import DecoderInputs, DecoderOutputs
 from max.pipelines.lib.vision_encoder_cache import vision_encoding
 from max.pipelines.modeling.types import InputModality, PipelineTask
 from max.pipelines.speculative import spec_adapters
+from max.pipelines.speculative.spec_adapters.target_adapter import (
+    TargetAdapter,
+)
 from max.pipelines.speculative.spec_input_types import SpecDecodeInputTypeSpec
 from max.tensor import Tensor
 from test_common.context_utils import create_text_context
@@ -153,6 +156,152 @@ def _calls(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
     )
 
 
+def test_a_target_with_two_methods_picks_its_adapter_by_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A target that registers one adapter per method serves each method's.
+
+    The dfly adapter must win under ``dfly`` and the trunk's under
+    ``mtp``, or a dfly pairing would check, verify and propose through
+    the trunk's calls.
+    """
+
+    def _verify(name: str) -> Any:
+        return lambda *args: name
+
+    def _propose(*args: Any) -> Any:
+        return "dfly-proposer"
+
+    checked: list[str] = []
+
+    def _check(name: str) -> Any:
+        return lambda *args: checked.append(name)
+
+    def _sequential(name: str) -> Any:
+        return lambda *args: name
+
+    trunk = replace(
+        TargetAdapter(verify=_verify("trunk")),
+        check=_check("trunk"),
+        sequential_proposer=_sequential("trunk"),
+    )
+    dfly = replace(
+        TargetAdapter(verify=_verify("dfly")),
+        block_proposer=_propose,
+        check=_check("dfly"),
+        sequential_proposer=_sequential("dfly"),
+    )
+    monkeypatch.setattr(
+        spec_adapters,
+        "_target_adapter",
+        lambda arch: replace(trunk, by_method={"dfly": dfly}),
+    )
+    target = cast("Any", None)
+    assert (
+        spec_adapters.verify_for(
+            _NAME, target, None, ReturnHiddenStates.NONE, None, "dfly"
+        )
+        == "dfly"
+    )
+    assert (
+        spec_adapters.verify_for(
+            _NAME, target, None, ReturnHiddenStates.NONE, None, "mtp"
+        )
+        == "trunk"
+    )
+    speculative = cast("Any", SimpleNamespace(speculative_method="dfly"))
+    assert (
+        spec_adapters.block_proposer(
+            _NAME, cast("Any", None), target, None, speculative
+        )
+        == "dfly-proposer"
+    )
+    trunk_speculative = cast("Any", SimpleNamespace(speculative_method="mtp"))
+    spec_adapters.check(_NAME, speculative, False)
+    spec_adapters.check(_NAME, trunk_speculative, False)
+    assert checked == ["dfly", "trunk"]
+    draft = cast("Any", None)
+    for spec, name in ((speculative, "dfly"), (trunk_speculative, "trunk")):
+        assert (
+            spec_adapters.sequential_proposer(
+                _NAME, cast("Any", None), draft, None, spec
+            )
+            == name
+        )
+
+
+def test_method_aware_accessors_answer_from_the_methods_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A target whose dfly adapter differs from its trunk answers
+    per-row and head-score questions from the method's own adapter.
+
+    The trunk serves per-row verify and wires a head; the dfly adapter
+    does neither. A method-blind accessor would answer dfly questions
+    from the trunk and export capabilities dfly does not serve.
+    """
+
+    def _layout_error(
+        data_parallel_degree: int, hisparse: bool, dcp: int, n_devices: int
+    ) -> str | None:
+        del hisparse, dcp, n_devices
+        return "no per-row layout" if data_parallel_degree > 1 else None
+
+    def _verify(name: str) -> Any:
+        return lambda *args: name
+
+    trunk = TargetAdapter(
+        verify=_verify("trunk"),
+        per_row_verify_methods=frozenset({"dspark"}),
+        per_row_verify_layout_error=_layout_error,
+        head_score_methods=frozenset({"dspark"}),
+        served_spec_methods=frozenset({"dspark", "dfly"}),
+    )
+    dfly = TargetAdapter(
+        verify=_verify("dfly"),
+        served_spec_methods=frozenset({"dspark", "dfly"}),
+    )
+    _calls(monkeypatch, _NAME)
+    monkeypatch.setattr(
+        spec_adapters,
+        "_target_adapter",
+        lambda arch: replace(trunk, by_method={"dfly": dfly}),
+    )
+    # The trunk's dspark wires per-row verify and a head; dfly does not.
+    assert spec_adapters.verifies_per_row(
+        _NAME, "dspark", data_parallel_degree=1
+    )
+    assert not spec_adapters.verifies_per_row(_NAME, "dfly")
+    assert spec_adapters.wires_head_score(_NAME, "dspark")
+    assert not spec_adapters.wires_head_score(_NAME, "dfly")
+    # The layout rule answers for the method's adapter: the trunk's rule
+    # refuses data parallelism for dspark, and dfly has no rule at all.
+    assert (
+        spec_adapters.per_row_verify_layout_error(
+            _NAME,
+            "dspark",
+            data_parallel_degree=2,
+            hisparse=False,
+            decode_context_parallel_degree=1,
+            n_devices=1,
+        )
+        == "no per-row layout"
+    )
+    assert (
+        spec_adapters.per_row_verify_layout_error(
+            _NAME,
+            "dfly",
+            data_parallel_degree=2,
+            hisparse=False,
+            decode_context_parallel_degree=1,
+            n_devices=1,
+        )
+        is None
+    )
+    # The served-methods accessor reads the adapter the registry holds.
+    assert spec_adapters.served_spec_methods(_NAME) == {"dspark", "dfly"}
+
+
 def test_a_registered_decoder_targets_only_where_spec_decoding_calls_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -175,7 +324,6 @@ def _draft(*modalities: InputModality) -> Any:
         multi_gpu_supported=True,
         checkpoint_draft_width=None,
         input_modalities=set(modalities),
-        per_row_sampling_acceptance=False,
     )
 
 
@@ -217,16 +365,22 @@ def test_a_registered_decoder_pairs_as_the_variant_serving_selects(
         assert arch.name == f"{target.name}+mtp"
 
 
+@pytest.mark.parametrize("replicas", [1, 2])
 def test_a_batch_without_context_lengths_takes_each_devices(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, replicas: int
 ) -> None:
     """A registered decoder's batching keeps its replica's length for its
-    own graph only, and the fused graph takes one per device."""
+    own graph only, and the fused graph takes one per device: each
+    replica's on its own devices, which sit in a row."""
     page = 4
-    contexts = [
-        create_text_context(np.arange(5, dtype=np.int64)),
-        create_text_context(np.arange(2, dtype=np.int64)),
-    ]
+    batches = [
+        [
+            create_text_context(np.arange(5, dtype=np.int64)),
+            create_text_context(np.arange(2, dtype=np.int64)),
+        ],
+        [create_text_context(np.arange(3, dtype=np.int64))],
+    ][:replicas]
+    devices = 2 * replicas
     for name, value in {
         "batch_distributed_buffers": lambda arch, inputs: (None, ()),
         "batch_trailing_buffers": lambda arch, method, inputs: [],
@@ -236,15 +390,16 @@ def test_a_batch_without_context_lengths_takes_each_devices(
     batching: Any = object.__new__(_BatchProcessor)
     batching.spec_config = SimpleNamespace(
         input_spec=SpecDecodeInputTypeSpec(
-            devices=[DeviceRef.CPU(), DeviceRef.CPU()], distributed=True
+            devices=[DeviceRef.CPU()] * devices, distributed=True
         )
     )
     batching.runtime = SimpleNamespace(
-        devices=[CPU(), CPU()],
+        devices=[CPU()] * devices,
         signal_buffers=[],
         pipeline_config=SimpleNamespace(
             model=SimpleNamespace(
-                kv_cache=SimpleNamespace(kv_cache_page_size=page)
+                data_parallel_degree=replicas,
+                kv_cache=SimpleNamespace(kv_cache_page_size=page),
             )
         ),
     )
@@ -264,10 +419,15 @@ def test_a_batch_without_context_lengths_takes_each_devices(
         prepare_initial_token_inputs=lambda *args: target_inputs
     )
     batching.__dict__["_replay_hooks"] = None
-    first = batching._distributed_inputs([contexts], None, 1)
-    second = batching._distributed_inputs([contexts], None, 1)
-    # Each request's 5 and 2 tokens round up to whole pages of 4.
-    assert [b.to_numpy()[0] for b in first.batch_context_lengths] == [12, 12]
+    first = batching._distributed_inputs(batches, None, 1)
+    second = batching._distributed_inputs(batches, None, 1)
+    # Each request's 5, 2 and 3 tokens round up to whole pages of 4.
+    assert [b.to_numpy()[0] for b in first.batch_context_lengths] == [
+        12,
+        12,
+        4,
+        4,
+    ][:devices]
     # The buffers persist, so a captured graph reads each batch's lengths.
     assert all(
         a is b
@@ -305,7 +465,8 @@ def test_a_registered_targets_batch_takes_the_pairings_signal_buffers(
         signal_buffers=signals,
         pipeline_config=SimpleNamespace(
             model=SimpleNamespace(
-                kv_cache=SimpleNamespace(kv_cache_page_size=4)
+                data_parallel_degree=1,
+                kv_cache=SimpleNamespace(kv_cache_page_size=4),
             )
         ),
     )

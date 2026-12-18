@@ -53,6 +53,7 @@ from max.pipelines.lib import (
     ModelOutputs,
     PipelineConfig,
     PipelineModelWithKVCache,
+    SupportedArchitecture,
     WeightEntry,
     WeightRenaming,
     WeightTransform,
@@ -73,8 +74,8 @@ from max.profiler import traced
 from transformers import AutoConfig
 from typing_extensions import override
 
-from ..deepseekV3.deepseekV3 import DeepseekV3
-from ..deepseekV3.model import DeepseekV3Inputs
+from ..deepseekV3_common.deepseekV3 import DeepseekV3
+from ..deepseekV3_common.model import DeepseekV3Inputs
 from .batch_processor import (
     KimiK2_5BatchProcessor,
     KimiK2_5BatchProcessorBase,
@@ -554,6 +555,14 @@ class KimiK2_5Model(
                 f" {moe_strategy}-MoE strategy."
             )
         return model_config
+
+    @classmethod
+    def names_decoder_weights(
+        cls, config: PipelineConfig, arch: SupportedArchitecture
+    ) -> bool:
+        """Returns ``True``: the checkpoint always loads through rules."""
+        del config, arch
+        return True
 
     def _load_state_dict(self) -> dict[str, Any]:
         # One entry names the whole checkpoint; each graph binds its part.

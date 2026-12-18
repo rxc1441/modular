@@ -1687,10 +1687,10 @@ LogicalResult DeclResolver::resolve(ASTDecl &decl, DeclResolvedness howResolved,
       // parse, report an error about unrecognized tokens at end of
       // declaration.
       if (!decl.isMatchingEndCursor(lexer.getCursor()) && !decl.isErroneous()) {
-        if (lexer.getToken().isAny(Token::kw_def, Token::kw_struct,
-                                   Token::kw___enum, Token::kw___union,
-                                   Token::kw_trait, Token::kw_class,
-                                   Token::kw_var)) {
+        if (lexer.getToken().isAny(
+                Token::kw_def, Token::kw_struct, Token::kw_enum,
+                Token::kw___enum, Token::kw_union, Token::kw___union,
+                Token::kw_trait, Token::kw_class, Token::kw_var)) {
           lexer.emitTokenError(
               "definition isn't on its own line at the correct "
               "indentation");
@@ -2360,12 +2360,12 @@ StringAttr DeclResolver::getMangledName(StringAttr baseName, ASTDecl &container,
     switch (convention) {
     case ArgConvention::Unresolved:
       llvm_unreachable("unresolved convention in a resolved signature");
-    case ArgConvention::OwnedReg:
-      llvm_unreachable("not used by the parser");
     case ArgConvention::PackImmMem:
     case ArgConvention::PackMut:
     case ArgConvention::PackOwnedMem:
       llvm_unreachable("pack arguments are mangled above");
+    case ArgConvention::OwnedReg:
+    case ArgConvention::DeinitReg:
     case ArgConvention::OwnedMem:
     case ArgConvention::DeinitMem:
       mangledName += '$';

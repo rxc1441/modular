@@ -353,6 +353,9 @@ struct Context[target: CompilationTarget](
     ) raises HALError:
         """Copies `dst.byte_size` bytes from host memory into `dst`, blocking
         until complete."""
+        # As in `Queue.copy_to_device`.
+        if dst.byte_size() == 0:
+            return
         self._core[]._raw[].copy_to_device_sync(
             self._core[]._handle, dst._view, src
         )
@@ -364,6 +367,8 @@ struct Context[target: CompilationTarget](
     ) raises HALError:
         """Copies `src.byte_size` bytes from `src` into host memory, blocking
         until complete."""
+        if src.byte_size() == 0:
+            return
         self._core[]._raw[].copy_from_device_sync(
             self._core[]._handle, dst, src._view
         )
@@ -379,12 +384,16 @@ struct Context[target: CompilationTarget](
             src.byte_size() >= dst.byte_size(),
             "copy_intra_device source view smaller than destination",
         )
+        if dst.byte_size() == 0:
+            return
         self._core[]._raw[].copy_intra_device_sync(
             self._core[]._handle, dst._view, src._view
         )
 
     def set_memory(self, dst: BufferView, value: UInt8) raises HALError:
         """Sets every byte of `dst` to `value`, blocking until complete."""
+        if dst.byte_size() == 0:
+            return
         self._core[]._raw[].set_memory_sync(
             self._core[]._handle, dst._view, value
         )
@@ -394,6 +403,8 @@ struct Context[target: CompilationTarget](
     ) raises HALError:
         """Fills `dst` with a repeated `value_size`-byte `value`, blocking until
         complete. `value_size` must be one of 1, 2, 4, or 8."""
+        if dst.byte_size() == 0:
+            return
         self._core[]._raw[].fill_sync(
             self._core[]._handle, dst._view, value, value_size
         )
@@ -408,7 +419,7 @@ struct Context[target: CompilationTarget](
     ](self) -> CompiledFunctionInfo[fn_type, func, Self.target,]:
         return compile_info[
             func,
-            emission_kind="object",
+            emission_kind=.object,
             target=Self.target,
             compile_options=compile_options,
             link_options=link_options,
@@ -574,7 +585,7 @@ struct Context[target: CompilationTarget](
     def memory_get_address(
         self, mem: Buffer[Self.target]
     ) raises HALError -> UInt64:
-        """Get the GPU address of a device memory allocation."""
+        """Gets the GPU address of a device memory allocation."""
         return (
             self._core[]
             ._raw[]
@@ -584,7 +595,7 @@ struct Context[target: CompilationTarget](
     def memory_get_host_address[
         mut: Bool, //, origin: Origin[mut=mut]
     ](self, mem: Buffer[Self.target]) raises HALError -> Pointer[UInt8, origin]:
-        """Get a host-dereferenceable pointer to a host-accessible allocation.
+        """Gets a host-dereferenceable pointer to a host-accessible allocation.
 
         Host-accessible memory is any allocation on a host (CPU) device and
         pinned GPU allocations (`alloc_host_pinned`); on unified-memory GPUs

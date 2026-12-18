@@ -99,19 +99,6 @@ M_driver_status_t M_driver_device::property(llvm::StringRef name, void *value) {
   return M_DRIVER_STATUS_UNKNOWN_PROPERTY_NAME;
 }
 
-M_driver_status_t M_driver_device::destroy(M_driver_device_t device) {
-  if (auto preambleResult = device->deviceMethodPreamble(); !preambleResult) {
-    return preambleResult.error();
-  }
-
-  if (hipError_t r = device->getDriver().hip().hipDeviceReset();
-      r != hipSuccess)
-    return hipErrorStatus(&device->getDriver(), r, "hipDeviceReset");
-
-  delete device;
-  return M_DRIVER_STATUS_SUCCESS;
-}
-
 M_driver_status_t M_driver_device::canAccessPeer(const M_driver_device &peer,
                                                  bool *out_can_access) {
   if (out_can_access == nullptr)
@@ -146,6 +133,12 @@ static hipDeviceAttribute_t cudaToHipAttribute(int32_t cudaAttr) {
     return hipDeviceAttributeMaxSharedMemoryPerBlock;
   case 16: // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
     return hipDeviceAttributeMultiprocessorCount;
+  case 33: // CU_DEVICE_ATTRIBUTE_PCI_BUS_ID
+    return hipDeviceAttributePciBusId;
+  case 34: // CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID
+    return hipDeviceAttributePciDeviceId;
+  case 50: // CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID
+    return hipDeviceAttributePciDomainID;
   case 75: // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
     return hipDeviceAttributeComputeCapabilityMajor;
   case 76: // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR

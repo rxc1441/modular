@@ -113,16 +113,15 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
 
         var byte_size = UInt64(size * size_of[Self.dtype]())
         var buffer = ctx._impl._context[].alloc_host_pinned(byte_size)
-        var addr = UInt64(0)
-        var host_ptr: Pointer[UInt8, MutUntrackedOrigin]
+        # `Pointer` is non-nullable, so an empty buffer gets a dangling
+        # address, as an empty `DeviceBuffer` does.
+        # SAFETY: Nothing reads or writes through the pointer of an empty
+        # buffer.
+        var host_ptr = Self._HostPtr.unsafe_dangling().unsafe_bitcast[UInt8]()
         if byte_size > 0:
             host_ptr = ctx._impl._context[].memory_get_host_address[
                 MutUntrackedOrigin
             ](buffer)
-        else:
-            host_ptr = Pointer[UInt8, MutUntrackedOrigin](
-                unsafe_from_address=Int(addr)
-            )
         self._impl = Self._HAL(
             ctx.copy().into_unknown_target(),
             ArcPointer(
@@ -222,7 +221,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         comptime guard not use_legacy_backend() else:
             return self._impl[idx]
 
-        return self.unsafe_ptr()[unsafe_offset=idx]
+        return self._untracked_ptr().unsafe_offset(idx)[]
 
     @inline(.always)
     def __setitem__(self, idx: Int, val: Scalar[Self.dtype]):
@@ -239,7 +238,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
             self._impl[idx] = val
             return
 
-        self.unsafe_ptr()[unsafe_offset=idx] = val
+        self._untracked_ptr().unsafe_offset(idx)[] = val
 
     def __len__(self) -> Int:
         """Returns the number of elements in this buffer.
@@ -262,14 +261,13 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
     # Methods
     # ===-------------------------------------------------------------------===#
 
-    def unsafe_ptr(self) -> Self._HostPtr:
-        """Returns the raw host pointer without transferring ownership.
+    def _untracked_ptr(self) -> Self._HostPtr:
+        """Returns the raw host pointer with an untracked origin.
 
-        This method provides direct access to the underlying host pointer for
-        advanced use cases. The buffer retains ownership of the pointer.
+        The pointer does not keep the buffer alive.
 
         Returns:
-            The raw host pointer owned by this buffer.
+            The raw host pointer that this buffer owns.
         """
         comptime guard not use_legacy_backend() else:
             return rebind[Self._HostPtr](self._impl.unsafe_ptr())
@@ -277,6 +275,31 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         return self._impl._inner[]._host_ptr.unsafe_bitcast[
             Scalar[Self.dtype]
         ]()
+
+    def unsafe_ptr[
+        mut: Bool, //, origin: Origin[mut=mut]
+    ](ref[origin] self) -> Pointer[Scalar[Self.dtype], origin]:
+        """Returns the raw host pointer without transferring ownership.
+
+        The pointer carries the origin of this buffer, so the compiler does
+        not destroy the buffer before the last use of the pointer. A copy of
+        the address that the compiler cannot follow, such as `Int(ptr)`, a
+        pointer cast to an untracked origin, or a kernel argument, does not
+        keep the buffer alive. A new value assigned to the buffer's variable
+        destroys the old buffer even while a pointer to it is in use.
+
+        Parameters:
+            mut: Whether the returned pointer is mutable.
+            origin: The origin of the buffer reference.
+
+        Returns:
+            The raw host pointer that this buffer owns.
+        """
+        return (
+            self._untracked_ptr()
+            .unsafe_mut_cast[mut]()
+            .unsafe_origin_cast[origin]()
+        )
 
     def as_span[
         origin: Origin, //
@@ -301,7 +324,7 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
                 Scalar[Self.dtype],
                 origin_of(self)._get_owned_interior["buffer"],
             ](
-                to=self.unsafe_ptr()._get_ref_with_unsafe_interior_origin[
+                to=self._untracked_ptr()._get_ref_with_unsafe_interior_origin[
                     "buffer", origin_of(self)
                 ]()
             ),
@@ -376,15 +399,16 @@ struct HostBuffer[dtype: DType](ImplicitlyCopyable, Sized, Writable):
         var host_ptr = self._impl._inner[]._host_ptr.unsafe_offset(
             byte_range[0]
         )
-        var addr = UInt64(Int(host_ptr))
         # The view's buffer is a non-owning wrapper over the parent's pinned
-        # memory. The plugin rejects wrapping a null address, so an empty
-        # parent's view uses a zero-byte allocation instead, as `DeviceBuffer`
-        # does; both are released with `free_sync`.
+        # memory. An empty view has no memory to wrap, so it takes a zero-byte
+        # allocation instead, as `DeviceBuffer` does; both are released with
+        # `free_sync`.
         var context = self._impl._inner[]._buffer._context
         var buffer = context[].alloc_sync(
             0
-        ) if addr == 0 else context[].wrap_memory(addr, UInt64(byte_size))
+        ) if byte_size == 0 else context[].wrap_memory(
+            UInt64(Int(host_ptr)), UInt64(byte_size)
+        )
         return HostBuffer[view_type](
             _impl=_HALHostBuffer[view_type](
                 self._impl._ctx,

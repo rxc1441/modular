@@ -180,6 +180,10 @@ struct M_driver_flag:
     pass
 
 
+struct M_driver_physical:
+    pass
+
+
 # ===-----------------------------------------------------------------------===#
 # Version negotiation struct — must match C layout of M_driver_version.
 # ===-----------------------------------------------------------------------===#
@@ -238,6 +242,7 @@ comptime FunctionHandle = ExternalHandle[M_driver_function]
 comptime MemoryHandle = ExternalHandle[M_driver_memory]
 comptime RuntimeBundleHandle = ExternalHandle[M_driver_runtime_bundle]
 comptime FlagHandle = ExternalHandle[M_driver_flag]
+comptime PhysicalHandle = ExternalHandle[M_driver_physical]
 
 
 @fieldwise_init
@@ -341,6 +346,47 @@ trait HALSymbolGroup(RawPluginComponent):
     """Whether the manifest marks the group required. A plugin loads only
     with every required group; an optional group loads through
     `load_optional`."""
+
+
+trait OptionalGroupSlot:
+    """A field of an extension set that holds one optional group."""
+
+    comptime Group: HALSymbolGroup
+    """The group the field holds."""
+
+
+struct OptionalGroup[G: HALSymbolGroup](
+    Copyable,
+    HALPluginConstructable,
+    Movable,
+    OptionalGroupSlot,
+    TrivialRegisterPassable,
+):
+    """One optional capability group of an extension set.
+
+    A field of this type states that the set's target can have the group `G`.
+    The field holds the group's symbols when the loaded plugin exports them.
+    Read it through `extension` or `try_extension`, after checking `has`.
+
+    Parameters:
+        G: The group.
+    """
+
+    comptime Group = Self.G
+    var _group: OptionalReg[Self.G]
+
+    def __init__(
+        out self, lib: OwnedDLHandle, so_path: StringSpan
+    ) raises HALError:
+        self._group = load_optional[Self.G](lib, so_path)
+
+    def get(self) -> OptionalReg[Self.G]:
+        """Returns the group, or None when the plugin does not export it.
+
+        Returns:
+            The loaded group, or None.
+        """
+        return self._group
 
 
 # Every plugin entry point is a `HALFunction` field, and each module that loads

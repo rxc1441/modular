@@ -19,9 +19,11 @@ import re
 import time
 import urllib.error
 import urllib.request
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
 
 from fastapi import APIRouter
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from max.experimental.cascade.core import Runtime, pipeline_method
 from max.experimental.cascade.interfaces.gen_ai import GenAIInterface, Modality
 from max.experimental.cascade.serve import (
@@ -29,7 +31,7 @@ from max.experimental.cascade.serve import (
     completions,
     open_responses,
 )
-from max.serve.config import APIType, MetricRecordingMethod, Settings
+from max.serve.config import MetricRecordingMethod, Settings
 from max.serve.schemas.openai import ListModelsResponse, MaxModel
 from prometheus_client import generate_latest
 
@@ -131,16 +133,9 @@ async def build_router(
     """Auto-configure routes based on what the pipeline can generate.
 
     ``runtime`` is the one ``pipeline`` was deployed on; routes that need
-    serving-side workers of their own deploy them there. ``settings`` gates the
-    route set by ``MAX_SERVE_API_TYPES``, as the standard server does; without
-    it, every route the pipeline's modality supports is mounted.
+    serving-side workers of their own deploy them there.
     """
     router = APIRouter()
-    api_types = (
-        settings.api_types
-        if settings is not None
-        else [APIType.OPENAI, APIType.SAGEMAKER]
-    )
 
     # The router is only built (and served) after the pipeline's workers are
     # deployed, so a plain 200 here signals readiness. This matches the
@@ -149,6 +144,15 @@ async def build_router(
     @router.get("/health")
     async def health() -> Response:
         return Response(status_code=200)
+
+    @router.get("/version")
+    async def version() -> JSONResponse:
+        """Report the installed ``max`` version, as the standard server does."""
+        try:
+            return JSONResponse({"version": package_version("max")})
+        except PackageNotFoundError:
+            logger.debug("Version could not be reported for max.")
+            return JSONResponse({"version": "unknown"})
 
     @router.get("/metrics", response_class=PlainTextResponse)
     async def get_metrics() -> str:
@@ -182,45 +186,41 @@ async def build_router(
             )
         return Response(status_code=200, content="Success")
 
-    if APIType.OPENAI in api_types:
-        # The probes production runs hit the versioned path; the unversioned
-        # one above stays for the load balancers that already use it.
-        @router.get("/v1/health")
-        async def v1_health() -> Response:
-            """Health check on the OpenAI-prefixed path."""
-            return Response(status_code=200)
+    # The probes production runs hit the versioned path; the unversioned
+    # one above stays for the load balancers that already use it.
+    @router.get("/v1/health")
+    async def v1_health() -> Response:
+        """Health check on the OpenAI-prefixed path."""
+        return Response(status_code=200)
 
-        @router.get("/v1/models", response_model=None)
-        @pipeline_method
-        async def models() -> ListModelsResponse:
-            """List the model this server serves."""
-            return ListModelsResponse(
-                object="list",
-                data=[
-                    MaxModel(
-                        id=pipeline.model_name,
-                        object="model",
-                        created=int(time.time()),
-                        owned_by="",
-                        max_model_len=await _max_model_len(pipeline),
-                    )
-                ],
-            )
-
-        if Modality.TEXT in output_modalities:
-            router.include_router(
-                await chat_completions.build_router(
-                    pipeline, runtime, emit_reasoning_content, settings
+    @router.get("/v1/models", response_model=None)
+    @pipeline_method
+    async def models() -> ListModelsResponse:
+        """List the model this server serves."""
+        return ListModelsResponse(
+            object="list",
+            data=[
+                MaxModel(
+                    id=pipeline.model_name,
+                    object="model",
+                    created=int(time.time()),
+                    owned_by="",
+                    max_model_len=await _max_model_len(pipeline),
                 )
-            )
-            router.include_router(
-                await completions.build_router(pipeline, settings)
-            )
+            ],
+        )
 
-    if (
-        Modality.IMAGE in output_modalities
-        and APIType.OPENRESPONSES in api_types
-    ):
+    if Modality.TEXT in output_modalities:
+        router.include_router(
+            await chat_completions.build_router(
+                pipeline, runtime, emit_reasoning_content, settings
+            )
+        )
+        router.include_router(
+            await completions.build_router(pipeline, settings)
+        )
+
+    if Modality.IMAGE in output_modalities:
         router.include_router(open_responses.build_router(pipeline))
 
     return router

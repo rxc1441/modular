@@ -749,6 +749,18 @@ class MAXModelConfig(MAXModelConfigBase):
     )
     """Whether to use subgraphs for the model."""
 
+    deterministic: bool = Field(
+        default=True,
+        description=(
+            "Whether the model's graphs take the deterministic form of the "
+            "ops that have one: the sparse attention indexer's top-k and the "
+            "fused top-k/top-p token sampler. Those ops then return the same "
+            "result for the same input on every launch. False lets them take "
+            "faster kernels without that guarantee. Default is true."
+        ),
+    )
+    """Whether the model's top-k and sampling ops are deterministic."""
+
     data_parallel_degree: int = Field(
         default=1,
         description=(
@@ -764,10 +776,9 @@ class MAXModelConfig(MAXModelConfigBase):
             "Decode context parallelism: the number of attention "
             "tensor-parallel ranks that split each request's KV cache by "
             "token position instead of replicating it. Must divide the "
-            "attention tensor-parallel degree; 1 disables it. Only an engine "
-            "serving the model's pipeline artifact honors it: MAX's own KV "
-            "cache manager doesn't split positions yet, so max serve and max "
-            "generate refuse it."
+            "attention tensor-parallel degree; 1 disables it. ``max serve`` "
+            "and ``max export`` take it. ``max generate`` refuses it, because "
+            "its KV cache manager holds every position on every rank."
         ),
     )
     """The decode context parallel degree within each attention replica."""
@@ -1285,6 +1296,7 @@ class MAXModelConfig(MAXModelConfigBase):
             enable_echo=args.enable_echo,
             chat_template=args.chat_template,
             use_subgraphs=args.use_subgraphs,
+            deterministic=args.deterministic,
             data_parallel_degree=args.data_parallel_degree,
             decode_context_parallel_degree=args.decode_context_parallel_degree,
             decode_context_parallel_interleave=args.decode_context_parallel_interleave,

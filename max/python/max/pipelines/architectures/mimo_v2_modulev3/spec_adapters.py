@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from max.graph import TensorValue
+from max.nn.common_layers.lm_head import mask_padded_tail
 from max.nn.ep import init as ep_init
 from max.nn.outputs import ReturnHiddenStates
 from max.pipelines.speculative._tensor_compat import (
@@ -42,7 +43,6 @@ from max.pipelines.speculative.spec_adapters.target_adapter import (
     always_takes_prefill_rows,
 )
 from max.pipelines.speculative.spec_target import Verified
-from max.pipelines.speculative.unified_graph_ops import mask_padded_tail
 from max.tensor import Tensor
 
 from .dflash import DFlashMiMoV2
@@ -68,7 +68,9 @@ class MiMoV2BlockTarget:
     """The ModuleV3 MiMo-V2 target over the merged rows, returning its taps.
 
     Acceptance samples its recovered and bonus tokens from these logits, so
-    they carry the ``lm_head`` padding rows at negative infinity.
+    they carry the ``lm_head`` padding rows at negative infinity. Under data
+    parallelism each replica's rows of them stay on its own device, where
+    the driver judges its proposals.
     """
 
     def __init__(
@@ -109,18 +111,41 @@ class MiMoV2BlockTarget:
             batch.ep_inputs or (),
             self.target.norm.weight.mesh,
         )
-        logits, taps = self.target.verify(
-            batch.merged_tokens,
-            batch.return_n_logits,
-            batch.merged_offsets,
-            {
-                FULL: as_graph_values(list(batch.kv_collections)),
-                SLIDING: as_graph_values(list(batch.passthrough_kv[SLIDING])),
-            },
-            ep=ep,
-            host_merged_offsets=batch.host_merged_offsets,
-            data_parallel_splits=batch.data_parallel_splits,
-        )
+        kv_by_group = {
+            FULL: as_graph_values(list(batch.kv_collections)),
+            SLIDING: as_graph_values(list(batch.passthrough_kv[SLIDING])),
+        }
+        replica_logits: list[Tensor] | None = None
+        if batch.data_parallel_degree > 1:
+            assert batch.host_merged_offsets is not None
+            assert batch.data_parallel_splits is not None
+            per_replica, taps = self.target.replica_verify(
+                batch.merged_tokens,
+                batch.return_n_logits,
+                batch.merged_offsets,
+                kv_by_group,
+                ep,
+                batch.host_merged_offsets,
+                batch.data_parallel_splits,
+                batch.verify_lengths,
+                batch.merged_live_ends,
+                batch.data_parallel_degree,
+            )
+            replica_logits = [
+                self._sampleable(logits) for logits in per_replica
+            ]
+            logits = replica_logits[0]
+        else:
+            joined, taps = self.target.verify(
+                batch.merged_tokens,
+                batch.return_n_logits,
+                batch.merged_offsets,
+                kv_by_group,
+                ep=ep,
+                verify_lengths=batch.verify_lengths,
+                merged_live_ends=batch.merged_live_ends,
+            )
+            logits = self._sampleable(joined.local_shards[0])
         n_devices = batch.n_devs
         # Device-major, as the graph-API target's capture tail is: the
         # proposer rebuilds one tensor per tap from the copies -- replicated
@@ -132,14 +157,13 @@ class MiMoV2BlockTarget:
             for t in range(len(taps))
         ]
         return Verified(
-            logits=Tensor.from_graph_value(
-                mask_padded_tail(
-                    TensorValue(logits.local_shards[0]),
-                    self.vocab_size,
-                    self.sampleable_vocab_size,
-                )
-            ),
-            hidden=list(hidden),
+            logits=logits, hidden=list(hidden), replica_logits=replica_logits
+        )
+
+    def _sampleable(self, logits: Tensor) -> Tensor:
+        """``logits`` with the ids past the sampleable vocabulary masked."""
+        return mask_padded_tail(
+            logits, self.vocab_size, self.sampleable_vocab_size
         )
 
 
@@ -188,12 +212,14 @@ def block_proposer(
     """
     assert isinstance(verify, MiMoV2BlockTarget)
     assert isinstance(draft, DFlashMiMoV2)
-    return DFlashMiMoV2Proposer(
+    proposer = DFlashMiMoV2Proposer(
         draft,
         verify.target,
         num_speculative_tokens=speculative.draft_width,
         sampleable_vocab_size=draft_config.sampleable_vocab_size,
     )
+    proposer.confidence_outputs = speculative.per_row_verify
+    return proposer
 
 
 ADAPTER = TargetAdapter(
@@ -204,4 +230,7 @@ ADAPTER = TargetAdapter(
     # Where Mach binds them for the graph-API pairing's export too.
     signal_buffer_index=_SIGNAL_BUFFER_INDEX,
     verify_takes_prefill_rows=always_takes_prefill_rows,
+    # The per-row width read needs the merged-rows host marker to pin
+    # merged_seq_len.
+    merged_rows_marker_methods=frozenset({"dflash"}),
 )

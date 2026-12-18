@@ -21,14 +21,19 @@ signature's DP pair, context lengths and EP tail; the staged DP2xEP2
 trace's batch split, dispatch and combine; the drafter's and the KV tree's
 full-head placement; the production config build's per-replica checks; the
 packed inputs' slots; the EP buffers' verify-row budget; and the refusals.
-Mirrors the ModuleV3 base model's own EP/DP construction gates.
+Mirrors the ModuleV3 base model's own EP/DP construction gates. The
+per-row verify's TP2 and DP2xEP2 staging pins its collectives against
+the flag-off builds and probes the live ends each replica's gather
+reads.
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from max import tree
@@ -41,7 +46,6 @@ from max.driver import (
 )
 from max.dtype import DType
 from max.graph import BufferType, DeviceRef, TensorType
-from max.nn import _graph_ops as kernels
 from max.nn.ep.init import payload_types
 from max.nn.ep_config import EPConfig
 from max.nn.kv_cache import MHAKVCacheParams, MultiKVCacheParams
@@ -58,10 +62,15 @@ from max.pipelines.lib.pipeline_variants.spec_decode_pipeline_model import (
     _Inputs,
 )
 from max.pipelines.lib.registration_runtime import ModuleRuntime
+from max.pipelines.speculative import SpeculativeConfig
+from max.pipelines.speculative import driver as spec_driver
+from max.tensor import Tensor
+from max.tensor.sharding import DeviceMesh, Replicated, Sharded
 from mimo_dflash_v3_fixtures import (
     BLOCK,
     DRAFTS,
     _FakeAttrConfig,
+    _sm10x_pin,  # noqa: F401
     build_module,
     build_parts,
     fused_weights,
@@ -112,9 +121,6 @@ def dp_built() -> Any:
     """The fused module built at DP2xEP2, its configs and KV tree, never
     run."""
     refs = _gpu_refs()
-    # The trace never runs, so it needs no GPU; the pin makes the kernel
-    # wrappers trace the SM100 shape paths the B200 box will compile.
-    kernels._is_sm10x_gpu = lambda: True
     config, draft, kv_tree = build_parts(
         refs,
         data_parallel_degree=N_DEVICES,
@@ -377,6 +383,167 @@ def test_the_packed_inputs_fill_the_dp_slots(dp_built: Any) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# The per-row verify's multi-device staging
+# --------------------------------------------------------------------------- #
+
+
+def _per_row() -> SpeculativeConfig:
+    """The per-row config the ``max export`` on arm serves."""
+    return SpeculativeConfig(
+        speculative_method="dflash",
+        num_speculative_tokens=DRAFTS,
+        per_row_verify=True,
+    )
+
+
+def _staged_text(
+    n_devices: int,
+    *,
+    data_parallel_degree: int = 1,
+    speculative: SpeculativeConfig | None = None,
+) -> tuple[str, Any]:
+    """The fused module staged on virtual SM100 devices, and its module.
+
+    The trace never runs, so it needs no GPU; the module's SM100 pin
+    makes the kernel wrappers trace the shape paths the B200 box will
+    compile. The per-row config builds its own driver, so the two arms
+    stage their own graphs.
+    """
+    refs = _gpu_refs(n_devices)
+    kwargs: dict[str, Any] = {"data_parallel_degree": data_parallel_degree}
+    if data_parallel_degree > 1:
+        kwargs["ep_config"] = _p2p_ep_config(n_devices)
+    config, draft, kv_tree = build_parts(refs, **kwargs)
+    module = build_module(
+        config,
+        draft,
+        kv_tree,
+        structured_output=False,
+        speculative=speculative,
+    )
+    call = module.driver_call()
+    staged, _registry = module.stage(
+        *call.input_types,
+        weights=fused_weights(config, draft),
+        signal_buffer_index=call.driver.input_spec.signal_buffer_index,
+    )
+    return str(staged), module
+
+
+def _collective_counts(text: str) -> tuple[int, int]:
+    """The trace's broadcast and allgather counts."""
+    return (
+        text.count("mo.distributed.broadcast"),
+        text.count("mo.distributed.allgather"),
+    )
+
+
+@dataclass
+class _GatherProbe:
+    """The live ends the prefix-gather probe saw."""
+
+    live_ends: Tensor | None = None
+
+
+def _record_live_ends(
+    probe: _GatherProbe,
+) -> Callable[
+    [Tensor, Tensor, Tensor, Tensor, DeviceMesh, Tensor | None], Tensor
+]:
+    """Wraps the shared prefix gather, recording the live ends it gets."""
+    real = spec_driver._gather_prefix_rows
+
+    def record(
+        h: Tensor,
+        input_row_offsets: Tensor,
+        verify_lengths: Tensor,
+        return_n_logits: Tensor,
+        mesh: DeviceMesh,
+        live_ends: Tensor | None = None,
+    ) -> Tensor:
+        probe.live_ends = live_ends
+        return real(
+            h,
+            input_row_offsets,
+            verify_lengths,
+            return_n_logits,
+            mesh,
+            live_ends,
+        )
+
+    return record
+
+
+def test_the_tp2_per_row_staging_keeps_the_replica_join_out() -> None:
+    """At TP2 the per-row verify stages with the per-row placements the
+    flag-off build never makes, and no replica join: one replica holds
+    the whole batch, so the prefix gather reads the global ends
+    unchanged."""
+    off_text, _off_module = _staged_text(N_DEVICES)
+    off_broadcast, off_allgather = _collective_counts(off_text)
+    assert off_broadcast > 0, "the flag-off build broadcasts its batch"
+
+    seen = _GatherProbe()
+    with patch.object(
+        spec_driver, "_gather_prefix_rows", _record_live_ends(seen)
+    ):
+        on_text, on_module = _staged_text(N_DEVICES, speculative=_per_row())
+    driver = on_module.driver_call().driver
+    assert driver.input_spec.include_per_row_verify
+    # One replica: the probe sees the global ends unchanged, placed as
+    # the offsets' _place places them.
+    assert seen.live_ends is not None
+    ends = seen.live_ends
+    assert all(
+        isinstance(placement, Replicated)
+        for placement in ends.mapping.placements
+    )
+    on_broadcast, on_allgather = _collective_counts(on_text)
+    # Per-row adds three broadcasts the flag-off tail never makes: the
+    # verify lengths, the live ends, and the gather's slot range.
+    assert on_broadcast == off_broadcast + 3
+    # One replica: no join exists for the gather to replace or duplicate.
+    assert on_allgather == off_allgather
+
+
+def test_the_dp2_per_row_staging_gathers_each_replicas_own_ends() -> None:
+    """At DP2xEP2 each replica gathers its own rows' prefixes and keeps
+    them: no allgather joins them, and the probe sees the live ends placed
+    per replica -- sharded over the batch axis, where a bare broadcast
+    would leave them Replicated. The rebase's values are pinned on the CPU
+    mesh by test_verify_per_row's DP case."""
+    off_text, _off_module = _staged_text(
+        N_DEVICES, data_parallel_degree=N_DEVICES
+    )
+    off_broadcast, off_allgather = _collective_counts(off_text)
+
+    seen = _GatherProbe()
+    with patch.object(
+        spec_driver, "_gather_prefix_rows", _record_live_ends(seen)
+    ):
+        on_text, on_module = _staged_text(
+            N_DEVICES,
+            data_parallel_degree=N_DEVICES,
+            speculative=_per_row(),
+        )
+    driver = on_module.driver_call().driver
+    assert driver.input_spec.include_per_row_verify
+    assert seen.live_ends is not None
+    # Each replica's ends are its own rows in its local frame; a bare
+    # broadcast leaves them Replicated, which fails the placement below.
+    ends = seen.live_ends
+    assert len(ends.local_shards) == N_DEVICES
+    assert all(placement == Sharded(0) for placement in ends.mapping.placements)
+    on_broadcast, on_allgather = _collective_counts(on_text)
+    # Per-row adds three broadcasts the flag-off tail never makes: the
+    # verify lengths, the live ends, and the gather's slot range.
+    assert on_broadcast == off_broadcast + 3
+    # Neither build joins the replicas' verify rows. The per-row head's one
+    # more allgather brings the drafts' scores to device 0 beside them.
+    assert on_allgather == off_allgather + 1
+
+
+# --------------------------------------------------------------------------- #
 # Refusals
 # --------------------------------------------------------------------------- #
 
@@ -437,6 +604,7 @@ def _pipeline_config(
         speculative=(
             SimpleNamespace(draft_width=DRAFTS) if speculative else None
         ),
+        artifact_export=False,
     )
 
 
@@ -500,3 +668,27 @@ def test_the_ep_config_refuses_an_unbounded_verify_batch() -> None:
     )
     with pytest.raises(ValueError, match="needs max_batch_size"):
         _ep_config_of(_pipeline_config(max_batch_size=None), config)
+
+
+@pytest.mark.parametrize("per_row", [False, True], ids=["sampled", "per_row"])
+def test_each_replica_receives_its_own_logits(per_row: bool) -> None:
+    """At DP2xEP2 each replica verifies and drafts its own rows on its own
+    device: the head split over every device hands each replica only its
+    own rows of the verify's and the draft head's logits, in one
+    all-to-all each. Sampled drafts keep their distributions per replica; a
+    per-row verify gathers each replica's own row prefixes."""
+    text, module = _staged_text(
+        N_DEVICES,
+        data_parallel_degree=N_DEVICES,
+        speculative=SpeculativeConfig(
+            speculative_method="dflash",
+            num_speculative_tokens=DRAFTS,
+            draft_proposal="argmax" if per_row else "sampled",
+            per_row_verify=per_row,
+        ),
+    )
+    assert text.count("mo.distributed.all_to_all") == 2
+    driver = module.driver_call().driver
+    assert driver.input_spec.draft_probs_replicas == (
+        0 if per_row else N_DEVICES
+    )

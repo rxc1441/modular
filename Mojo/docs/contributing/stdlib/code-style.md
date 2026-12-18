@@ -196,9 +196,9 @@ code.
 | `trait`                                     | `trait Copyable`                                 | `PascalCase` |
 | Trait composition                           | `comptime KeyElement = Movable & Hashable`       | `PascalCase` |
 | `struct` type                               | `struct Point`                                   | `PascalCase` |
-| `__enum` type                               | `__enum IOErrorKind`                             | `PascalCase` |
-| `__union` type                              | `__union IpAddr`                                 | `PascalCase` |
-| `__enum` or `__union` case                  | `case not_found`                                 | `snake_case` |
+| `enum` type                                 | `enum IOErrorKind`                               | `PascalCase` |
+| `union` type                                | `union IpAddr`                                   | `PascalCase` |
+| `enum` or `union` case                      | `case not_found`                                 | `snake_case` |
 | Module or struct `comptime` value           | `comptime max_size = 64`                         | `snake_case` |
 | Module or struct `comptime` value generator | `comptime doubled[n: Int] = 2 * n`               | `snake_case` |
 | Module-level `comptime` type alias          | `comptime Int8 = Scalar[DType.int8]`             | `PascalCase` |
@@ -432,7 +432,7 @@ library must have docstrings (code comments that describe the API behavior).
 The LSP warns about missing or malformed docstrings, and you can generate a
 docstring based on the signature using an LSP Quick Fix:
 
-<img src="./images/doc-lint-quick-fix.png" width=350 />
+![](./images/doc-lint-quick-fix.png)
 
 To validate docstrings from the command line, see
 [API docstring validation](#api-docstring-validation). For the full set of

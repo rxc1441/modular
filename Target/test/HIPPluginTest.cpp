@@ -35,6 +35,7 @@ TEST_F(DriverPluginTest, OptionalGroups) {
   EXPECT_TRUE(completion_flag_group.present());
   EXPECT_TRUE(completion_flag_reset_group.present());
   EXPECT_TRUE(completion_flag_address_group.present());
+  EXPECT_FALSE(vmm_group.present());
 }
 
 TEST_F(DriverPluginTest, CustomStatusMessage) {
@@ -59,6 +60,22 @@ TEST_F(DriverPluginDeviceTest, HostUnifiedPropertyIsImplemented) {
     ASSERT_SUCCESS(device_property(
         device, M_DRIVER_DEVICE_PROPERTY_HOST_UNIFIED, &unified));
     EXPECT_TRUE(unified == 0 || unified == 1) << "got " << unified;
+  }
+}
+
+// HALDeviceContext builds the PCI bus id from these codes.
+TEST_F(DriverPluginDeviceTest, PciLocationAttributesAreMapped) {
+  constexpr int32_t kPciBusId = 33;
+  constexpr int32_t kPciDeviceId = 34;
+  constexpr int32_t kPciDomainId = 50;
+  for (M_driver_device_t device : devices) {
+    int32_t domain = -1, bus = -1, slot = -1;
+    ASSERT_SUCCESS(device_attribute(device, kPciDomainId, &domain));
+    ASSERT_SUCCESS(device_attribute(device, kPciBusId, &bus));
+    ASSERT_SUCCESS(device_attribute(device, kPciDeviceId, &slot));
+    EXPECT_GE(domain, 0);
+    EXPECT_TRUE(bus >= 0 && bus <= 0xff) << "bus " << bus;
+    EXPECT_TRUE(slot >= 0 && slot <= 0x1f) << "device " << slot;
   }
 }
 

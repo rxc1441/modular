@@ -115,12 +115,13 @@ static bool isStatementThatMightHaveDecorators(Token::Kind tokenKind) {
   case Token::kw_match:
   case Token::kw___match:
   case Token::kw_guard:
-  case Token::kw___guard:
   case Token::kw___async:
   case Token::kw_def:
   case Token::kw_fn:
   case Token::kw_struct:
+  case Token::kw_enum:
   case Token::kw___enum:
+  case Token::kw_union:
   case Token::kw___union:
   case Token::kw_class:
   case Token::kw_from:
@@ -459,7 +460,8 @@ struct StmtParser : public ParserBase {
   ParseResult checkImportScope(SMLoc kwLoc);
   ParseResult parseImportModuleName(SharedState::ImportPath &parsedName,
                                     bool allowRelativeImport);
-  ParseResult parseDefFnStmt(LexerCursor startCursor, size_t curIndent);
+  ParseResult parseDefFnStmt(LexerCursor startCursor, size_t curIndent,
+                             bool mayHaveImplicitDecorator);
   ParseResult parseStructStmt(LexerCursor startCursor, size_t curIndent);
   ParseResult parseEnumCaseStmt(size_t stmtIndent);
   ParseResult parseTraitStmt(LexerCursor startCursor, size_t curIndent);
@@ -985,7 +987,12 @@ ParseResult StmtParser::parseStmt(bool onlySimpleStmt, bool &parsedCompound,
 
   // Skip over any decorators that are present.  These will be reparsed during
   // signature resolution phase of a declaration.
+  bool mayHaveImplicitDecorator = false;
   while (consumeIf(Token::at)) {
+    // Leave unfamiliar decorator syntax for signature resolution. Only rule
+    // out `@implicit` when the decorator starts with a different name.
+    mayHaveImplicitDecorator |= !getToken().isIdentifier() ||
+                                getTokenSpelling().trim('`') == "implicit";
     auto stopOnStatement = [&]() -> bool {
       return isStatementThatMightHaveDecorators(getToken().getKind());
     };
@@ -1067,7 +1074,6 @@ ParseResult StmtParser::parseStmt(bool onlySimpleStmt, bool &parsedCompound,
       return success();
     return parseMatchStmt(stmtIndent, /*isComptime=*/false);
   case Token::kw_guard:
-  case Token::kw___guard:
     rejectDecorator();  // Decorators not allowed.
     rejectSimpleStmt(); // Not a simple_stmt.
     if (rejectInNonFunctionScope())
@@ -1089,9 +1095,11 @@ ParseResult StmtParser::parseStmt(bool onlySimpleStmt, bool &parsedCompound,
   case Token::kw_def:
   case Token::kw_fn:
     rejectSimpleStmt(); // Not a simple_stmt.
-    return parseDefFnStmt(startCursor, stmtIndent);
+    return parseDefFnStmt(startCursor, stmtIndent, mayHaveImplicitDecorator);
   case Token::kw_struct:
+  case Token::kw_enum:
   case Token::kw___enum:
+  case Token::kw_union:
   case Token::kw___union:
     rejectSimpleStmt(); // Not a simple_stmt.
     return parseStructStmt(startCursor, stmtIndent);
@@ -1290,7 +1298,6 @@ ParseResult StmtParser::parseComptimeCompoundStmt(LexerCursor startCursor,
       return success();
     return parseMatchStmt(curIndent, /*isComptime=*/true);
   case Token::kw_guard:
-  case Token::kw___guard:
     rejectDecorator();
     if (rejectInNonFunctionScope("guard"))
       return success();
@@ -1738,7 +1745,7 @@ ParseResult StmtParser::parseRaiseStmt(size_t raiseIndent) {
 
 /// assert_stmt ::= "assert" expression ["," expression]
 ///
-/// Desugars into a call to debug_assert[assert_mode="safe"](cond, msg).
+/// Desugars into a call to debug_assert(cond, msg).
 ParseResult StmtParser::parseAssertStmt(size_t assertIndent) {
   SMLoc kwLoc = consumeToken(Token::kw_assert).getLoc();
 
@@ -1937,14 +1944,7 @@ FailureOr<TypedAttr> StmtParser::emitComptimeConditionalClauses(
 /// remain visible in the continuation. The failure path ends in a fallthrough
 /// assertion because a guard's `else` suite must exit its enclosing scope.
 ParseResult StmtParser::parseGuardStmt(size_t curIndent, bool isComptime) {
-  Token guardToken = consumeToken();
-  assert((guardToken.is(Token::kw_guard) || guardToken.is(Token::kw___guard)) &&
-         "expected guard keyword");
-  SMLoc guardLoc = guardToken.getLoc();
-  if (guardToken.is(Token::kw___guard)) {
-    shared.emitWarning(guardLoc, "'__guard' is deprecated; use 'guard'")
-        << FixIt::replaceToken(guardLoc, "guard");
-  }
+  SMLoc guardLoc = consumeToken(Token::kw_guard).getLoc();
 
   SmallVector<ConditionalClause, 2> clauses;
   if (failed(parseConditionalClauseList(clauses, curIndent)))
@@ -3148,7 +3148,7 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
   // installed by the caller should set this false so they stay visible).
   //
   // Unreachable cases still parse/emit their body so errors inside it are
-  // diagnosed, then the whole region is replaced with `hlcf.unreachable`.
+  // diagnosed, then the region is replaced with `hlcf.match.next`.
   auto emitCaseBody = [&](const MatchCaseEntry &caseEntry, bool inMatchCase,
                           bool needsScope = true) {
     Region *caseRegion = builder.getInsertionBlock()->getParent();
@@ -3171,13 +3171,36 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
     // continues into the case body below.
     bool bodyEmittedIntoGuardThen = false;
     if (caseEntry.guardExpr) {
+      auto guardLoc = translateLocation(caseEntry.guardExpr->getLoc());
       IREmitter emitter = getEmitter();
+      LIT::AccessScopeOp accessScope;
+      // The next case can reuse tests of the subject if this guard fails.
+      // Keep those tests valid without restricting the selected case body.
+      if (auto refType =
+              dyn_cast<RefType>(emissionState.rootSubject.getType())) {
+        TypedAttr origin = refType.getOrigin();
+        Type boolType =
+            SIMDType::get(builder.getContext(), 1, KGENDType::kBool);
+        accessScope =
+            LIT::AccessScopeOp::create(builder, guardLoc, TypeRange{boolType},
+                                       ArrayRef<TypedAttr>{origin});
+        emitter.builder->setInsertionPointToStart(
+            &accessScope.getBody().emplaceBlock());
+      }
       RValue guardRVal =
           emitter.emitExprScalarBool(caseEntry.guardExpr, EC_BoolCondition);
       Value guardVal = emitter.emitSRValue(
           {AnyValue(guardRVal), caseEntry.guardExpr}, EC_BoolCondition);
+      if (accessScope) {
+        if (guardVal) {
+          LIT::AccessYieldOp::create(*emitter.builder, guardLoc,
+                                     ValueRange{guardVal});
+          guardVal = accessScope.getResult(0);
+        } else {
+          accessScope.erase();
+        }
+      }
       if (guardVal) {
-        auto guardLoc = translateLocation(caseEntry.guardExpr->getLoc());
         HLCF::IfOp::create(
             builder, guardLoc, TypeRange{}, guardVal,
             [&]() -> LogicalResult {
@@ -3211,12 +3234,19 @@ void StmtParser::emitCases(ArrayRef<MatchCaseEntry> caseEntries,
       }
     }
 
-    // Prior cases cover every subject value: drop the IR we just built (kept
-    // only long enough to diagnose the body) and terminate with unreachable.
-    if (caseEntry.isUnreachable)
-      LIT::markRegionUnreachable(
-          caseRegion, translateLocation(caseEntry.patternExpr->getLoc()),
-          getRaiseContext());
+    // A covered case never matches. In a match, values that miss earlier cases
+    // still reach it, so pass them on; at top level, earlier cases cover every
+    // value.
+    if (caseEntry.isUnreachable) {
+      auto caseLoc = translateLocation(caseEntry.patternExpr->getLoc());
+      LIT::markRegionUnreachable(caseRegion, caseLoc, getRaiseContext());
+      if (inMatchCase) {
+        Operation *unreachable = caseRegion->front().getTerminator();
+        OpBuilder nextBuilder(unreachable);
+        HLCF::MatchNextOp::create(nextBuilder, caseLoc);
+        unreachable->erase();
+      }
+    }
   };
 
   // Or-patterns materialize aggregate bindings while emitting commands, before
@@ -4246,10 +4276,9 @@ ParseResult StmtParser::parseSingleWithStmt(size_t curIndent, SMLoc smLoc,
     auto sig = FnOrFnLiteralTypeGeneratorType::tryGet(enterMethod.getType());
     if (sig.has_value() && !sig->getArgConventions().empty()) {
       auto firstArgConvention = sig->getArgConventions()[0];
-      assert(firstArgConvention != ArgConvention::OwnedReg &&
-             "not used by the mojo parser");
-      bool ownedSelf = firstArgConvention == ArgConvention::OwnedMem ||
-                       firstArgConvention == ArgConvention::DeinitMem;
+      bool ownedSelf = firstArgConvention == ArgConvention::OwnedReg ||
+                       firstArgConvention == ArgConvention::OwnedMem ||
+                       isDeinitArgument(firstArgConvention);
 
       // One error that people hit is defining a context manager with both an
       // owned enter method and an exit method.  This will generate a terrible
@@ -5546,8 +5575,59 @@ StmtParser::parseImportModuleName(SharedState::ImportPath &parsedName,
 // Definition statements
 //===----------------------------------------------------------------------===//
 
+/// Scan an initializer's argument list so copy and move synthesis can skip
+/// unrelated signatures during struct body resolution. This only needs to rule
+/// out definite non-candidates; leave ambiguous or malformed headers to normal
+/// signature resolution.
+static bool scanOrdinaryInitializer(ParserBase &p, size_t indent) {
+  bool sawSpecialName = false;
+  auto skipGroup = [&](Token::Kind closing, bool checkNames) {
+    SmallVector<Token::Kind> closers{closing};
+    p.consumeToken();
+    while (p.getToken().isNot(Token::eof)) {
+      Token token = p.consumeToken();
+      switch (token.getKind()) {
+      case Token::l_paren:
+        closers.push_back(Token::r_paren);
+        break;
+      case Token::l_square:
+        closers.push_back(Token::r_square);
+        break;
+      case Token::l_brace:
+        closers.push_back(Token::r_brace);
+        break;
+      case Token::r_paren:
+      case Token::r_square:
+      case Token::r_brace:
+        if (closers.pop_back_val() != token.getKind())
+          return false;
+        if (closers.empty())
+          return true;
+        break;
+      default:
+        if (checkNames && closers.size() == 1) {
+          StringRef spelling = token.getSpelling().trim('`');
+          sawSpecialName |= spelling == "copy" || spelling == "move";
+        }
+        break;
+      }
+    }
+    return false;
+  };
+
+  if (p.getToken().is(Token::l_square) &&
+      !skipGroup(Token::r_square, /*checkNames=*/false))
+    return false;
+  if (auto tokIndent = p.getToken().getIndentation();
+      tokIndent && *tokIndent <= indent)
+    return false;
+  return p.getToken().is(Token::l_paren) &&
+         skipGroup(Token::r_paren, /*checkNames=*/true) && !sawSpecialName;
+}
+
 ParseResult StmtParser::parseDefFnStmt(LexerCursor startCursor,
-                                       size_t curIndent) {
+                                       size_t curIndent,
+                                       bool mayHaveImplicitDecorator) {
   warnIfUnprefixedAsyncSpelling(getToken());
   if (consumeIf(Token::kw___async) && rejectTokenAtStartOfLine("'def' keyword"))
     return failure();
@@ -5632,12 +5712,24 @@ ParseResult StmtParser::parseDefFnStmt(LexerCursor startCursor,
   if (isa<TraitASTDecl>(curDeclScope))
     maybeMarkDefaultedTraitMethod(fnOp);
 
+  // Record whether the header rules out a copy or move initializer.
+  bool ordinaryInitializer =
+      baseName == "__init__" && scanOrdinaryInitializer(*this, curIndent);
+
   // Skip the body of this definition: go to a token at the start of the next
   // line at the same indent level (or less) as the current definition.
   skipUntilIndentation(curIndent);
   ASTDecl &funcDecl =
       getDeclResolver().addDecl(fnOp, loc, baseName, curDeclScope, startCursor,
                                 getLexer().getCursor(), curIndent);
+  if (ordinaryInitializer)
+    cast<DefASTDecl>(funcDecl).markOrdinaryInitializer();
+
+  // If this is a non-@implicit initializer, mark it as explicit. This allows
+  // overload resolution to avoid resolving the signature when checking for
+  // implicit convertibility.
+  if (baseName == "__init__" && !mayHaveImplicitDecorator)
+    cast<DefASTDecl>(funcDecl).markExplicitInitializer();
 
   // Add an EndFnOp to the end of the body. This makes the function able to
   // verify clean, even if we don't body or signature resolve it.  We may end up
@@ -5758,7 +5850,7 @@ ParseResult StmtParser::parseVarStmt(LexerCursor startCursor,
       structDecl && structDecl->getOp().isEnumOrUnion()) {
     rejectDecorator();
     emitError(loc, structDecl->getOp().isEnum()
-                       ? "enums do not support 'var' fields; use '__union' to "
+                       ? "enums do not support 'var' fields; use 'union' to "
                          "store case payloads"
                        : "unions do not support 'var' fields; store state in "
                          "a case payload");
@@ -5988,13 +6080,13 @@ ParseResult StmtParser::parseAliasDeclStmtBody(LexerCursor startCursor,
   return success();
 }
 
-/// Parse a `struct`, a `__union` or an `__enum` declaration. Union and enum
+/// Parse a `struct`, an `enum` or a `union` declaration. Union and enum
 /// cases declare the state of their struct.
 ParseResult StmtParser::parseStructStmt(LexerCursor startCursor,
                                         size_t curIndent) {
   Token::Kind keyword = getToken().getKind();
-  bool isEnum = keyword == Token::kw___enum;
-  bool isUnion = keyword == Token::kw___union;
+  bool isEnum = keyword == Token::kw_enum || keyword == Token::kw___enum;
+  bool isUnion = keyword == Token::kw_union || keyword == Token::kw___union;
   StringRef kind = isUnion ? "union" : isEnum ? "enum" : "struct";
 
   // We don't support non-top level structs (yet?).
@@ -6008,6 +6100,16 @@ ParseResult StmtParser::parseStructStmt(LexerCursor startCursor,
   } else if (isa<DefASTDecl>(getParentDecl())) {
     emitTokenError(kind + " inside a function not supported here");
     nestFailure = true;
+  }
+  if (keyword == Token::kw___enum) {
+    SMLoc enumLoc = getToken().getLoc();
+    shared.emitWarning(enumLoc, "'__enum' is deprecated; use 'enum'")
+        << FixIt::replaceToken(enumLoc, "enum");
+  }
+  if (keyword == Token::kw___union) {
+    SMLoc unionLoc = getToken().getLoc();
+    shared.emitWarning(unionLoc, "'__union' is deprecated; use 'union'")
+        << FixIt::replaceToken(unionLoc, "union");
   }
   consumeToken(keyword);
 

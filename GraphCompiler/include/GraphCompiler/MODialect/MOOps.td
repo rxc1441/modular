@@ -1980,9 +1980,9 @@ def MO_SliceOp : MO_TensorOp<"slice", [
   }];
   let arguments = (ins
     MO_Tensor:$input,
-    MO_IndicesVectorIfRanked:$start,
-    MO_IndicesVectorIfRanked:$stop,
-    MO_IndicesVectorIfRanked:$step,
+    MO_Rank1IndexTensor:$start,
+    MO_Rank1IndexTensor:$stop,
+    MO_Rank1IndexTensor:$step,
     MO_ParamDecls:$outputParamDecls
   );
   let results = (outs MO_Tensor:$result);
@@ -2264,11 +2264,10 @@ def MO_AvgPoolOp : MO_TensorOp<"avg_pool", [
 
     Supports 2D pooling on 4-D NHWC input.
 
-    `strides`, `dilations`, and `paddings` are rank 1 or unranked. For a
-    static-rank input each has `input_rank - 2` elements, one per spatial
-    dim, except `paddings`, which has `2 * (input_rank - 2)` laid out as
-    (dim1_before, dim1_after, dim2_before, dim2_after, ...) with dim1 = H and
-    dim2 = W. Strides and dilations apply to the filter only.
+    `strides`, `dilations`, and `paddings` are rank 1. Each has `input_rank - 2`
+    elements, one per spatial dim, except `paddings`, which has `2 * (input_rank
+    - 2)` laid out as (dim1_before, dim1_after, dim2_before, dim2_after, ...)
+    with dim1 = H and dim2 = W. Strides and dilations apply to the filter only.
 
     Example:
 
@@ -2288,10 +2287,10 @@ def MO_AvgPoolOp : MO_TensorOp<"avg_pool", [
 
   let arguments = (ins
     MO_Tensor:$input,
-    MO_ShapeLikeIfRanked:$filter_shape,
-    MO_ShapeLikeIfRanked:$strides,
-    MO_ShapeLikeIfRanked:$dilations,
-    MO_ShapeLikeIfRanked:$paddings,
+    MO_ShapeLike:$filter_shape,
+    MO_ShapeLike:$strides,
+    MO_ShapeLike:$dilations,
+    MO_ShapeLike:$paddings,
     BoolAttr:$count_boundary,
     MO_ParamDecls:$outputParamDecls
   );
@@ -2320,11 +2319,10 @@ def MO_AvgPoolCeilOp : MO_TensorOp<"avg_pool_ceil_mode_true", [
 
     Supports 2D pooling on 4-D NHWC input.
 
-    `strides`, `dilations`, and `paddings` are rank 1 or unranked. For a
-    static-rank input each has `input_rank - 2` elements, one per spatial
-    dim, except `paddings`, which has `2 * (input_rank - 2)` laid out as
-    (dim1_before, dim1_after, dim2_before, dim2_after, ...) with dim1 = H and
-    dim2 = W. Strides and dilations apply to the filter only.
+    `strides`, `dilations`, and `paddings` are rank 1. Each has `input_rank - 2`
+    elements, one per spatial dim, except `paddings`, which has `2 * (input_rank
+    - 2)` laid out as (dim1_before, dim1_after, dim2_before, dim2_after, ...)
+    with dim1 = H and dim2 = W. Strides and dilations apply to the filter only.
 
     Example:
 
@@ -2344,10 +2342,10 @@ def MO_AvgPoolCeilOp : MO_TensorOp<"avg_pool_ceil_mode_true", [
 
   let arguments = (ins
     MO_Tensor:$input,
-    MO_ShapeLikeIfRanked:$filter_shape,
-    MO_ShapeLikeIfRanked:$strides,
-    MO_ShapeLikeIfRanked:$dilations,
-    MO_ShapeLikeIfRanked:$paddings,
+    MO_ShapeLike:$filter_shape,
+    MO_ShapeLike:$strides,
+    MO_ShapeLike:$dilations,
+    MO_ShapeLike:$paddings,
     BoolAttr:$count_boundary,
     MO_ParamDecls:$outputParamDecls
   );
@@ -2376,11 +2374,10 @@ def MO_MaxPoolOp : MO_TensorOp<"max_pool", [
 
     Supports 2D pooling on 4-D NHWC input.
 
-    `strides`, `dilations`, and `paddings` are rank 1 or unranked. For a
-    static-rank input each has `input_rank - 2` elements, one per spatial
-    dim, except `paddings`, which has `2 * (input_rank - 2)` laid out as
-    (dim1_before, dim1_after, dim2_before, dim2_after, ...) with dim1 = H and
-    dim2 = W. Strides and dilations apply to the filter only.
+    `strides`, `dilations`, and `paddings` are rank 1. Each has `input_rank - 2`
+    elements, one per spatial dim, except `paddings`, which has `2 * (input_rank
+    - 2)` laid out as (dim1_before, dim1_after, dim2_before, dim2_after, ...)
+    with dim1 = H and dim2 = W. Strides and dilations apply to the filter only.
 
     Example:
 
@@ -2400,10 +2397,10 @@ def MO_MaxPoolOp : MO_TensorOp<"max_pool", [
 
   let arguments = (ins
     MO_Tensor:$input,
-    MO_ShapeLikeIfRanked:$filter_shape,
-    MO_ShapeLikeIfRanked:$strides,
-    MO_ShapeLikeIfRanked:$dilations,
-    MO_ShapeLikeIfRanked:$paddings,
+    MO_ShapeLike:$filter_shape,
+    MO_ShapeLike:$strides,
+    MO_ShapeLike:$dilations,
+    MO_ShapeLike:$paddings,
     MO_ParamDecls:$outputParamDecls
   );
   let results = (outs MO_Tensor:$result);
@@ -2430,11 +2427,10 @@ def MO_MaxPoolCeilOp : MO_TensorOp<"max_pool_ceil_mode_true", [
 
     Supports 2D pooling on 4-D NHWC input.
 
-    `strides`, `dilations`, and `paddings` are rank 1 or unranked. For a
-    static-rank input each has `input_rank - 2` elements, one per spatial
-    dim, except `paddings`, which has `2 * (input_rank - 2)` laid out as
-    (dim1_before, dim1_after, dim2_before, dim2_after, ...) with dim1 = H and
-    dim2 = W. Strides and dilations apply to the filter only.
+    `strides`, `dilations`, and `paddings` are rank 1. Each has `input_rank - 2`
+    elements, one per spatial dim, except `paddings`, which has `2 * (input_rank
+    - 2)` laid out as (dim1_before, dim1_after, dim2_before, dim2_after, ...)
+    with dim1 = H and dim2 = W. Strides and dilations apply to the filter only.
 
     Example:
 
@@ -2454,10 +2450,10 @@ def MO_MaxPoolCeilOp : MO_TensorOp<"max_pool_ceil_mode_true", [
 
   let arguments = (ins
     MO_Tensor:$input,
-    MO_ShapeLikeIfRanked:$filter_shape,
-    MO_ShapeLikeIfRanked:$strides,
-    MO_ShapeLikeIfRanked:$dilations,
-    MO_ShapeLikeIfRanked:$paddings,
+    MO_ShapeLike:$filter_shape,
+    MO_ShapeLike:$strides,
+    MO_ShapeLike:$dilations,
+    MO_ShapeLike:$paddings,
     MO_ParamDecls:$outputParamDecls
   );
   let results = (outs MO_Tensor:$result);
@@ -2488,12 +2484,11 @@ def MO_ConvOp : MO_TensorOp<"conv", [
     picks it (FCRS for 2D, FCQRS for 3D). Supported: FCRS, RSCF (legacy), and
     packed variants like FRSCf.
 
-    `strides`, `dilations`, and `paddings` are rank 1 or unranked. For a
-    static-rank input each has `input_rank - 2` elements, one per spatial
-    dim, except `paddings`, which has `2 * (input_rank - 2)` laid out as
-    (dim1_before, dim1_after, dim2_before, dim2_after, ...) with dim1 = H and
-    dim2 = W. Padding is zeros around the spatial dims of `input`; padding a
-    2x3 `input` with [0, 1, 2, 1] yields:
+    `strides`, `dilations`, and `paddings` are rank 1. Each has `input_rank - 2`
+    elements, one per spatial dim, except `paddings`, which has `2 * (input_rank
+    - 2)` laid out as (dim1_before, dim1_after, dim2_before, dim2_after, ...)
+    with dim1 = H and dim2 = W. Padding is zeros around the spatial dims of
+    `input`; padding a 2x3 `input` with [0, 1, 2, 1] yields:
 
     ```python
     input = [
@@ -2535,9 +2530,9 @@ def MO_ConvOp : MO_TensorOp<"conv", [
   let arguments = (ins
     MO_Tensor:$input,
     MO_Tensor:$filter,
-    MO_ShapeLikeIfRanked:$strides,
-    MO_ShapeLikeIfRanked:$dilations,
-    MO_ShapeLikeIfRanked:$paddings,
+    MO_ShapeLike:$strides,
+    MO_ShapeLike:$dilations,
+    MO_ShapeLike:$paddings,
     MO_RankedScalarIndexTensor:$num_groups,
     DefaultValuedAttr<StrAttr, "\"NHWC\"">:$input_layout,
     DefaultValuedAttr<StrAttr, "">:$filter_layout,
@@ -2577,11 +2572,11 @@ def MO_ConvTransposeOp : MO_TensorOp<"conv_transpose", [
     out_channels) and the filter is RSFC, i.e. (height, width, out_channels,
     in_channels).
 
-    `strides`, `dilations`, `paddings`, and `output_paddings` are rank 1 or
-    unranked. For a static-rank input each has `input_rank - 2` elements, one
-    per spatial dim, except `paddings`, which has `2 * (input_rank - 2)` laid
-    out as (dim1_before, dim1_after, dim2_before, dim2_after, ...) with dim1 =
-    H_out and dim2 = W_out. Padding a 2x4 `output` with [0, 1, 2, 1] yields:
+    `strides`, `dilations`, `paddings`, and `output_paddings` are rank 1. Each
+    has `input_rank - 2` elements, one per spatial dim, except `paddings`, which
+    has `2 * (input_rank - 2)` laid out as (dim1_before, dim1_after,
+    dim2_before, dim2_after, ...) with dim1 = H_out and dim2 = W_out. Padding a
+    2x4 `output` with [0, 1, 2, 1] yields:
 
     ```python
     output = [
@@ -2624,10 +2619,10 @@ def MO_ConvTransposeOp : MO_TensorOp<"conv_transpose", [
   let arguments = (ins
     MO_Tensor:$input,
     MO_Tensor:$filter,
-    MO_ShapeLikeIfRanked:$strides,
-    MO_ShapeLikeIfRanked:$dilations,
-    MO_ShapeLikeIfRanked:$paddings,
-    MO_ShapeLikeIfRanked:$output_paddings,
+    MO_ShapeLike:$strides,
+    MO_ShapeLike:$dilations,
+    MO_ShapeLike:$paddings,
+    MO_ShapeLike:$output_paddings,
     DefaultValuedAttr<StrAttr, "\"NHWC\"">:$input_layout,
     DefaultValuedAttr<StrAttr, "">:$filter_layout,
     MO_ParamDecls:$outputParamDecls
@@ -2823,13 +2818,11 @@ def MO_ShapeOfOp : MO_TensorOp<"shape_of", [
     Examples:
 
     ```mlir
-      // statically ranked
       %arg1: !mo.tensor<[1, 2, 3], f32>
       %shape1 = mo.shape_of(%arg1) : !mo.tensor<[3], si64>
 
-      // dynamically ranked
-      %arg2: !mo.tensor<?, f32>
-      %shape2 = mo.shape_of(%arg2) : !mo.tensor<[?], si64>
+      %arg2: !mo.tensor<[N, 4], f32>
+      %shape2 = mo.shape_of(%arg2) : !mo.tensor<[2], si64>
     ```
   }];
 
@@ -3099,7 +3092,7 @@ def MO_SplitOp : MO_TensorOp<"split", [
 
   let arguments = (ins
     MO_Tensor:$input,
-    MO_IndicesVectorIfRanked:$splitSizes,
+    MO_Rank1IndexTensor:$splitSizes,
     IndexAttr:$axis,
     MO_ParamDecls:$outputParamDecls
   );
@@ -3304,8 +3297,8 @@ def MO_GatherOp : MO_TensorOp<"gather", [
 ]> {
   let summary = "`gather` operation";
   let description = [{
-    Gathers slices from input's axis according to indices. For static ranks,
-    the output rank is `inputRank - 1 + indicesRank`:
+    Gathers slices from input's axis according to indices. The output rank is
+    `inputRank - 1 + indicesRank`:
     ```
     output[a_0, ..., a_n, i, ..., j, b_0, ... b_n] =
       input[a_0, ..., a_n, indices[i, ..., j], b_0, ..., b_n]
@@ -3324,7 +3317,7 @@ def MO_GatherOp : MO_TensorOp<"gather", [
   }];
 
   let arguments = (ins
-    MO_NonScalarIfRanked:$input,
+    MO_NonScalarTensor:$input,
     MO_IndicesTensor:$indices,
     IndexAttr:$axis,
     MO_ParamDecls:$outputParamDecls
@@ -3389,7 +3382,7 @@ def MO_GatherNdOp : MO_TensorOp<"gather_nd", [
   }];
 
   let arguments = (ins
-    MO_NonScalarIfRanked:$input,
+    MO_NonScalarTensor:$input,
     MO_IndicesTensor:$indices,
     // TODO(#21324): Support dynamic batchDims
     IndexAttr:$batchDims,
@@ -3438,7 +3431,7 @@ def MO_ScatterOp : MO_TensorOp<"scatter", [
 
   let arguments = (ins
     MO_Tensor:$input,
-    MO_NonScalarIfRanked:$updates,
+    MO_NonScalarTensor:$updates,
     MO_IndicesTensor:$indices,
     IndexAttr:$axis,
     MO_ParamDecls:$outputParamDecls
@@ -3460,7 +3453,7 @@ class MO_ScatterReductionOp<string name, list<Trait> traits = []> :
   ]> {
   let arguments = (ins
     MO_Tensor:$input,
-    MO_NonScalarIfRanked:$updates,
+    MO_NonScalarTensor:$updates,
     MO_IndicesTensor:$indices,
     MO_RankedScalarIndexTensor:$axis,
     MO_ParamDecls:$outputParamDecls
@@ -3595,7 +3588,7 @@ def MO_ScatterNdOp : MO_TensorOp<"scatter_nd", [
 
   let arguments = (ins
     MO_Tensor:$input,
-    MO_NonScalarIfRanked:$updates,
+    MO_NonScalarTensor:$updates,
     MO_IndicesTensor:$indices,
     MO_ParamDecls:$outputParamDecls
   );
@@ -3613,7 +3606,7 @@ class MO_ScatterNdReductionOp<string name, list<Trait> traits = []> :
   ]> {
   let arguments = (ins
     MO_Tensor:$input,
-    MO_NonScalarIfRanked:$updates,
+    MO_NonScalarTensor:$updates,
     MO_IndicesTensor:$indices,
     MO_ParamDecls:$outputParamDecls
   );
@@ -3962,7 +3955,7 @@ def MO_RangeOp : MO_TensorOp<"range", [
     MO_RankedScalarTensor:$step,
     MO_ParamDecls:$outputParamDecls
   );
-  let results = (outs MO_VectorIfRanked:$result);
+  let results = (outs MO_Rank1Tensor:$result);
 
   let assemblyFormat = [{
     `` custom<ParamDecls>($outputParamDecls) `(` operands `)` attr-dict `:`
@@ -4869,9 +4862,9 @@ def MO_MutableStoreSliceOp : MO_MutableOp<"mutable.store.slice", [
   let arguments = (ins
     MO_Buffer:$inBuffer,
     MO_Tensor:$slice,
-    MO_IndicesVectorIfRanked:$start,
-    MO_IndicesVectorIfRanked:$stop,
-    MO_IndicesVectorIfRanked:$step,
+    MO_Rank1IndexTensor:$start,
+    MO_Rank1IndexTensor:$stop,
+    MO_Rank1IndexTensor:$step,
     MO_Chain:$inChain,
     MO_ParamDecls:$outputParamDecls
   );
@@ -4926,6 +4919,36 @@ def MO_AllReduceSumOp : MO_DistributedOp<"distributed.allreduce.sum", [
     Variadic<MO_Tensor>:$outputs,
     MO_Chain:$outChain
   );
+  let assemblyFormat = [{
+    `(` operands `)` (` ` `[` `group_size` `=` $group_size^ `]`)? attr-dict `:`
+    functional-type(operands, results)
+  }];
+}
+
+def MO_PureAllReduceSumOp : MO_TensorOp<"distributed.pure.allreduce.sum", [
+  Pure,
+  AllTypesMatch<["inputs", "outputs"]>,
+  MO_MultiDevice,
+]> {
+  let summary = "Allreduce sum across N devices with compiler-managed signal "
+                "buffers.";
+  let description = [{
+    Sums same-shaped inputs, one per device, across devices.
+
+    Unlike `mo.distributed.allreduce.sum`, this op takes only tensors: the
+    compiler manages the signal buffers and collective ordering.
+
+    A nonzero `group_size` smaller than the input count splits devices into
+    contiguous independent groups (e.g. TP groups under DP); shapes then only
+    need to match within a group.
+  }];
+  let hasVerifier = 1;
+  let hasFolder = 1;
+  let arguments = (ins
+    Variadic<MO_Tensor>:$inputs,
+    DefaultValuedAttr<I64Attr, "0">:$group_size
+  );
+  let results = (outs Variadic<MO_Tensor>:$outputs);
   let assemblyFormat = [{
     `(` operands `)` (` ` `[` `group_size` `=` $group_size^ `]`)? attr-dict `:`
     functional-type(operands, results)
@@ -5138,11 +5161,14 @@ def MO_AllToAllOp : MO_DistributedOp<"distributed.all_to_all", [
 ]> {
   let summary = "All-to-all across N devices.";
   let description = [{
-    Each device splits its input into `group_size` equal chunks along
-    `split_axis` and sends chunk `j` to rank `j` of its group; each device's
-    output concatenates the chunks it receives, in source rank order, along
-    `concat_axis`. An output has its input's shape with `split_axis` divided
-    by `group_size` and `concat_axis` multiplied by it.
+    Each device splits its input into `group_size` chunks along `split_axis`
+    and sends chunk `j` to rank `j` of its group; each device's output
+    concatenates the chunks it receives, in source rank order, along
+    `concat_axis`. Every input of a group splits the same way: output `j`'s
+    extent along `split_axis` is the size of chunk `j`, times `group_size`
+    when `split_axis` is also `concat_axis`, and a group's chunks sum to the
+    size of `split_axis`. An output otherwise has its input's shape with
+    `concat_axis` multiplied by `group_size`.
 
     `group_size` splits the devices into contiguous independent groups (e.g.
     the TP groups of DP replicas); inputs must have the same shape within a
@@ -5203,13 +5229,6 @@ def MO_AllGatherOp : MO_DistributedOp<"distributed.allgather", [
   let description = [{
     Concatenates inputs, one per device, along dimension 0 and replicates the
     result on every device.
-
-    With `slice_rows`, device `d` receives only rows
-    `[d * R / N, (d + 1) * R / N)` of each gathered piece, where `R` is the
-    row count of every input and `N` the device count, instead of the whole
-    piece. It needs one full-world group (`group_size` equal to the input
-    count), and its results have `R / N` rows. This moves `N` times fewer
-    bytes than the plain form followed by a row slice, with the same values.
   }];
   let hasVerifier = 1;
   // Folds the single-input case.
@@ -5218,8 +5237,7 @@ def MO_AllGatherOp : MO_DistributedOp<"distributed.allgather", [
     Variadic<MO_Tensor>:$inputs,
     Variadic<MO_Buffer>:$signalBuffers,
     MO_Chain:$inChain,
-    DefaultValuedAttr<I64Attr, "0">:$group_size,
-    DefaultValuedAttr<BoolAttr, "false">:$slice_rows
+    DefaultValuedAttr<I64Attr, "0">:$group_size
   );
   let results = (outs
     Variadic<MO_Tensor>:$outputs,
@@ -5227,7 +5245,7 @@ def MO_AllGatherOp : MO_DistributedOp<"distributed.allgather", [
   );
 
   let assemblyFormat = [{
-    `(` operands `)` `` custom<AllGatherAttrs>($group_size, $slice_rows)
+    `(` operands `)` `` custom<AllGatherAttrs>($group_size)
     attr-dict `:` functional-type(operands, results)
   }];
 }

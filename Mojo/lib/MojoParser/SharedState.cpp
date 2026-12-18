@@ -1131,11 +1131,6 @@ TraitASTDecl *SharedState::getBuiltinDevicePassableTrait(llvm::SMLoc loc) {
   return cast<TraitASTDecl>(result.getIfSuccess()[0]);
 }
 
-ASTDecl *SharedState::getBuiltinRaisingCoroutineType(llvm::SMLoc loc) {
-  return getCachedBuiltinTypeDecl({"std", "builtin", "_coroutine"},
-                                  "RaisingCoroutine", loc);
-}
-
 ASTType SharedState::getStandardCollectionType(llvm::SMLoc loc,
                                                StringRef name) {
   return getCachedBuiltinType({"std", "collections"}, name, loc);
@@ -1991,6 +1986,22 @@ void SharedState::setDefaultCaptureForScope(ASTDecl &scope,
   getImpl().captureConventionForScope[&scope] = convention;
 }
 
+void SharedState::moveCapturesToScope(ASTDecl &from, ASTDecl &to) {
+  Impl &impl = getImpl();
+  if (auto it = impl.capturesInScope.find(&from);
+      it != impl.capturesInScope.end()) {
+    llvm::MapVector<StringRef, Capture> captures = std::move(it->second);
+    impl.capturesInScope.erase(it);
+    impl.capturesInScope[&to] = std::move(captures);
+  }
+  if (auto it = impl.captureConventionForScope.find(&from);
+      it != impl.captureConventionForScope.end()) {
+    CaptureConvention convention = it->second;
+    impl.captureConventionForScope.erase(it);
+    impl.captureConventionForScope[&to] = convention;
+  }
+}
+
 CaptureConvention SharedState::defaultCaptureConventionInScope(ASTDecl &decl) {
   auto ptr = getImpl().captureConventionForScope.find(&decl);
   if (ptr != getImpl().captureConventionForScope.end())
@@ -2820,9 +2831,7 @@ FailureOr<TypedAttr> BuiltinFunctionFolder::fold(Operation &op) {
     //   lit.load.consume %tmp
     // Which happens in ctors for builtin operations.  Ignore anything more
     // complex.
-    ASTDecl *decl = ASTType(eltType).getDecl(shared);
-    if (decl &&
-        ASTType(eltType).isTrivialRegisterType(decl->getLoc(), shared)) {
+    if (ASTDecl *decl = ASTType(eltType).getDecl(shared)) {
       // A struct with no fields never get initialized, so it has to start as a
       // pre-built value.
       auto *structDecl = dyn_cast<StructASTDecl>(decl);

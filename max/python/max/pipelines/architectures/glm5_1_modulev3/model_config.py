@@ -284,6 +284,41 @@ def stage_latent_slots(
     return widest * stage_selection_groups(indexer_types, stage.layers)
 
 
+def stage_held_layers(
+    indexer_types: Sequence[str],
+    num_layers: int,
+    stage: PipelineStage | None,
+) -> tuple[int | None, int | None]:
+    """Returns the MLA and indexer layers a padded pipeline stage holds.
+
+    A stage puts each of its layers in the latent slot of its position and
+    each of its ``full`` layers in the next indexer slot, so both caches hold
+    their layers in their first slots. The spare slots that
+    :func:`stage_latent_slots` and :func:`stage_selection_groups` add hold no
+    layer, and a hand-off to a whole decoder must not count them. Either is
+    ``None`` when every slot of that cache holds a layer.
+
+    Args:
+        indexer_types: The whole decoder's schedule from
+            :func:`resolve_indexer_types`, or empty.
+        num_layers: The whole decoder's layer count.
+        stage: The stage the config builds, or ``None`` for the whole model.
+    """
+    if stage is None or stage.num_stages == 1:
+        return None, None
+    latent = len(stage.layers)
+    schedule = stage_indexer_types(indexer_types, stage.layers)
+    index = sum(t == "full" for t in schedule) if schedule else latent
+
+    def held(layers: int, slots: int) -> int | None:
+        return layers if layers != slots else None
+
+    return (
+        held(latent, stage_latent_slots(indexer_types, num_layers, stage)),
+        held(index, stage_selection_groups(indexer_types, stage.layers)),
+    )
+
+
 def nextn_drafts(pipeline_config: PipelineConfig) -> bool:
     """Returns whether the checkpoint's NextN layer drafts for the target."""
     speculative = pipeline_config.speculative
@@ -524,11 +559,6 @@ class Glm5_1Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
     """
 
     takes_batch_context_lengths: ClassVar[bool] = True
-    ep_dispatch_token_layout: ClassVar[str | None] = "tp_sharded"
-    """How tokens reach the expert dispatch. Without allreduce, attention
-    reduce-scatters them across the TP ranks first, which is the layout
-    GLM-5.3's recipe serves; exporters pick the matching EP backend from it.
-    """
 
     DEFAULT_ENCODING: ClassVar[SupportedEncoding] = "float8_e4m3fn"
     SUPPORTED_ENCODINGS: ClassVar[set[SupportedEncoding]] = {
@@ -627,6 +657,9 @@ class Glm5_1Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
     indexer_types: list[str] = field(default_factory=list)
     # GLM-5.x sets indexer_rope_interleave=true.
     indexer_rope_interleave: bool = False
+    deterministic: bool = True
+    """Whether the indexers' top-k is deterministic, from
+    :attr:`~max.pipelines.MAXModelConfig.deterministic`."""
     decode_context_parallel_degree: int = 1
     """Attention ranks that split each request's KV positions (1 = off).
 
@@ -947,9 +980,13 @@ class Glm5_1Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
         num_layers = mla_kv_params.num_layers
         whole_schedule = resolve_indexer_types(huggingface_config, num_layers)
         stage = pipeline_config.model.pipeline_stage
+        held_latent, held_index = stage_held_layers(
+            whole_schedule, num_layers, stage
+        )
         mla_kv_params = replace(
             mla_kv_params,
             num_layers=stage_latent_slots(whole_schedule, num_layers, stage),
+            held_layers=held_latent,
             sparse_indices_stride=sparse_selection_width(
                 mla_kv_params, huggingface_config.index_topk
             ),
@@ -1007,6 +1044,7 @@ class Glm5_1Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
         indexer_kv_params = replace(
             indexer_kv_params.joining_sparse_dispatch_of(mla_kv_params),
             context_parallel=context_parallel,
+            held_layers=held_index,
         )
         return MultiKVCacheParams.from_params(
             {"mla": mla_kv_params, "indexer": indexer_kv_params}
@@ -1121,6 +1159,7 @@ class Glm5_1Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
             indexer_rope_interleave=getattr(
                 config, "indexer_rope_interleave", False
             ),
+            deterministic=model_config.deterministic,
             quantization_encoding=quantization_encoding,
             unpadded_vocab_size=glm_unpadded_vocab_size(pipeline_config),
             hisparse=hisparse,

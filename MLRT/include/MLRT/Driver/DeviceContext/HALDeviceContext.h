@@ -29,6 +29,7 @@
 #include "AsyncRT/Runtime/Globals/VirtualDeviceGlobals.h"
 #include "CompilationDevice.h"
 #include "ErrorMacros.h"
+#include "HostRegisterFlags.h"
 #include "Support/AlignedAlloc.h"
 #include "Support/ErrorOr.h"
 #include "Support/RCRef.h"
@@ -159,6 +160,8 @@ public:
   /// Queries a numeric device attribute. `attr` is forwarded to the plugin as
   /// a CUDA-style `CUdevice_attribute` code; non-CUDA plugins translate it.
   ErrorOr<int> getAttribute(Attribute attr) const;
+  /// Returns the PCI address in the legacy backend's form. CUDA and HIP only.
+  ErrorOr<std::string> getPciBusId() const;
   /// Memory held by device-graph pools. The HAL backend does not support
   /// device graphs, so no graph pool ever exists and both counters are zero.
   ErrorOr<GraphMemInfo> getGraphMemoryInfo() const { return GraphMemInfo(); }
@@ -800,8 +803,11 @@ public:
     return Error("getHostAccessiblePointer is not supported on this device");
   }
 
-  /// Registers a host range; device copies use the returned `ptr()`, not `ptr`.
-  ErrorOr<DeviceBufferRef> wrapHostMemory(void *ptr, size_t byteSize);
+  /// Registers a host range. Use the returned `ptr()` for device copies.
+  /// HAL rejects nonzero flags until it supports I/O registration.
+  ErrorOr<DeviceBufferRef>
+  wrapHostMemory(void *ptr, size_t byteSize,
+                 HostRegisterFlags flags = HostRegisterFlags::None);
 
   /// Runs `handler` on a later poll, once the work enqueued so far completes.
   ErrorOrSuccess enqueueEventHandler(std::function<void()> handler);

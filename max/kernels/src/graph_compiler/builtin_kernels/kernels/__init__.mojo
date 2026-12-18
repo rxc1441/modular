@@ -54,7 +54,7 @@ from max.gpu.host import (
 )
 from layout.tile_tensor import row_major
 from max.gpu.host.info import is_cpu, is_gpu
-from max.gpu.primitives.grid_controls import PDLLevel, pdl_launch_attributes
+from max.gpu.primitives.grid_controls import PDLLevel, pdl_launch_config
 from kv_cache.types import KVCacheStaticParams, PagedKVCacheCollection
 from layout import (
     ComptimeInt,
@@ -105,6 +105,8 @@ from nn.moe_routed_experts_tp import (
     RoutedTpWorkspace,
     routed_experts_tp,
 )
+from linalg.swiglu_activation import get_swiglu_activation
+from nn.moe_expert_ffn import moe_expert_ffn
 from nn.moe import (
     eplb_remap,
     moe_create_indices,
@@ -118,6 +120,7 @@ from nn.moe import (
     sink_gate_router,
     single_group_router,
     single_group_router_eplb,
+    topk_router,
 )
 from nn.nms import non_max_suppression, non_max_suppression_shape_func
 from nn.pool import max_pool, pool_shape, pool_shape_ceil
@@ -147,7 +150,10 @@ from nn.sampling import (
 from nn.toppminp import min_p_sampling as min_p_sampling_cpu
 from nn.toppminp_gpu import min_p_sampling_gpu
 from state_space.gated_delta_conv1d import (
+    CHECKPOINTS_NONE_THREADS,
     CONV1D_TOKENS_PER_BLOCK,
+    gated_delta_conv1d_checkpoints_none_gpu,
+    gated_delta_conv1d_fwd_checkpoint_gpu,
     gated_delta_conv1d_fwd_gpu,
 )
 from state_space.gated_delta import (
@@ -187,10 +193,8 @@ from extensibility import (
     InputVariadicTensors,
     LoadAccess,
     Loadable,
-    ManagedTensorSlice,
     MutableInput,
     Output,
-    OutputTensor,
     Storable,
     StoreAccess,
     Tensor,
@@ -201,9 +205,6 @@ from extensibility import (
     simd_load_from_managed_tensor_slice,
     simd_store_into_managed_tensor_slice,
     unsafe_fused_view,
-)
-from extensibility import (
-    _MutableInputTensor as MutableInputTensor,
 )
 from extensibility import (
     _MutableInputVariadicTensors as MutableInputVariadicTensors,
@@ -2149,6 +2150,290 @@ struct Struct_moe_finalize:
         )
 
 
+@extensibility.register("moe.expert.ffn")
+struct Struct_moe_expert_ffn:
+    """Registers the `moe.expert.ffn` graph op with the graph compiler."""
+
+    @inline(.always)
+    @staticmethod
+    def execute[
+        activation: StaticString = "silu",
+        swiglu_alpha: Float32 = 0.0,
+        swiglu_limit: Float32 = 0.0,
+        interleaved: Bool = False,
+    ](
+        output: Some[Output & Tensor],
+        a: Some[Input & Tensor],
+        w_gate_up: Some[Input & Tensor],
+        w_down: Some[Input & Tensor],
+        expert_start_indices: Some[Input & Tensor],
+        expert_ids: Some[Input & Tensor],
+        expert_usage_stats: Some[Input & Tensor],
+        context: DeviceContext,
+    ) raises:
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        comptime assert conforms_to(type_of(a), TileTensorable)
+        comptime assert conforms_to(type_of(w_gate_up), TileTensorable)
+        comptime assert conforms_to(type_of(w_down), TileTensorable)
+        comptime assert conforms_to(
+            type_of(expert_start_indices), TileTensorable
+        )
+        comptime assert conforms_to(type_of(expert_ids), TileTensorable)
+        comptime assert conforms_to(type_of(expert_usage_stats), TileTensorable)
+        comptime assert type_of(output).rank == 2
+        comptime assert type_of(a).rank == 2
+        comptime assert type_of(w_gate_up).rank == 3
+        comptime assert type_of(w_down).rank == 3
+        comptime assert type_of(expert_start_indices).rank == 1
+        comptime assert type_of(expert_ids).rank == 1
+        comptime assert type_of(expert_usage_stats).rank == 1
+        # The biases and the finalize operands are not read, so other operands
+        # stand in for them.
+        moe_expert_ffn[
+            activation=get_swiglu_activation[
+                activation, swiglu_alpha, swiglu_limit
+            ],
+            interleaved=interleaved,
+            has_gate_up_bias=False,
+            has_down_bias=False,
+            finalize=False,
+        ](
+            output.to_tile_tensor(),
+            a.to_tile_tensor[mut=False](),
+            w_gate_up.to_tile_tensor[mut=False](),
+            w_down.to_tile_tensor[mut=False](),
+            w_gate_up.to_tile_tensor[mut=False](),
+            w_down.to_tile_tensor[mut=False](),
+            expert_start_indices.to_tile_tensor[.uint32, mut=False](),
+            expert_ids.to_tile_tensor[.int32, mut=False](),
+            expert_usage_stats.to_tile_tensor[.uint32, mut=False](),
+            expert_start_indices.to_tile_tensor[.uint32, mut=False](),
+            a.to_tile_tensor[mut=False](),
+            context,
+        )
+
+
+@extensibility.register("moe.expert.ffn.bias")
+struct Struct_moe_expert_ffn_bias:
+    """Registers the `moe.expert.ffn.bias` graph op with the graph compiler."""
+
+    @inline(.always)
+    @staticmethod
+    def execute[
+        activation: StaticString = "silu",
+        swiglu_alpha: Float32 = 0.0,
+        swiglu_limit: Float32 = 0.0,
+        interleaved: Bool = False,
+        has_down_bias: Bool = True,
+    ](
+        output: Some[Output & Tensor],
+        a: Some[Input & Tensor],
+        w_gate_up: Some[Input & Tensor],
+        w_down: Some[Input & Tensor],
+        gate_up_bias: Some[Input & Tensor],
+        down_bias: Some[Input & Tensor],
+        expert_start_indices: Some[Input & Tensor],
+        expert_ids: Some[Input & Tensor],
+        expert_usage_stats: Some[Input & Tensor],
+        context: DeviceContext,
+    ) raises:
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        comptime assert conforms_to(type_of(a), TileTensorable)
+        comptime assert conforms_to(type_of(w_gate_up), TileTensorable)
+        comptime assert conforms_to(type_of(w_down), TileTensorable)
+        comptime assert conforms_to(type_of(gate_up_bias), TileTensorable)
+        comptime assert conforms_to(type_of(down_bias), TileTensorable)
+        comptime assert conforms_to(
+            type_of(expert_start_indices), TileTensorable
+        )
+        comptime assert conforms_to(type_of(expert_ids), TileTensorable)
+        comptime assert conforms_to(type_of(expert_usage_stats), TileTensorable)
+        comptime assert type_of(output).rank == 2
+        comptime assert type_of(a).rank == 2
+        comptime assert type_of(w_gate_up).rank == 3
+        comptime assert type_of(w_down).rank == 3
+        comptime assert type_of(gate_up_bias).rank == 2
+        comptime assert type_of(down_bias).rank == 2
+        comptime assert type_of(expert_start_indices).rank == 1
+        comptime assert type_of(expert_ids).rank == 1
+        comptime assert type_of(expert_usage_stats).rank == 1
+        # The finalize operands are not read, so other operands
+        # stand in for them.
+        # Without has_down_bias, down_bias is a stand-in that is not read.
+        moe_expert_ffn[
+            activation=get_swiglu_activation[
+                activation, swiglu_alpha, swiglu_limit
+            ],
+            interleaved=interleaved,
+            has_gate_up_bias=True,
+            has_down_bias=has_down_bias,
+            finalize=False,
+        ](
+            output.to_tile_tensor(),
+            a.to_tile_tensor[mut=False](),
+            w_gate_up.to_tile_tensor[mut=False](),
+            w_down.to_tile_tensor[mut=False](),
+            gate_up_bias.to_tile_tensor[mut=False](),
+            down_bias.to_tile_tensor[mut=False](),
+            expert_start_indices.to_tile_tensor[.uint32, mut=False](),
+            expert_ids.to_tile_tensor[.int32, mut=False](),
+            expert_usage_stats.to_tile_tensor[.uint32, mut=False](),
+            expert_start_indices.to_tile_tensor[.uint32, mut=False](),
+            a.to_tile_tensor[mut=False](),
+            context,
+        )
+
+
+@extensibility.register("moe.expert.ffn.finalize")
+struct Struct_moe_expert_ffn_finalize:
+    """Registers the `moe.expert.ffn.finalize` graph op with the graph compiler.
+    """
+
+    @inline(.always)
+    @staticmethod
+    def execute[
+        activation: StaticString = "silu",
+        swiglu_alpha: Float32 = 0.0,
+        swiglu_limit: Float32 = 0.0,
+        interleaved: Bool = False,
+    ](
+        output: Some[Output & Tensor],
+        a: Some[Input & Tensor],
+        w_gate_up: Some[Input & Tensor],
+        w_down: Some[Input & Tensor],
+        expert_start_indices: Some[Input & Tensor],
+        expert_ids: Some[Input & Tensor],
+        expert_usage_stats: Some[Input & Tensor],
+        restore_token_order: Some[Input & Tensor],
+        router_weight: Some[Input & Tensor],
+        context: DeviceContext,
+    ) raises:
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        comptime assert conforms_to(type_of(a), TileTensorable)
+        comptime assert conforms_to(type_of(w_gate_up), TileTensorable)
+        comptime assert conforms_to(type_of(w_down), TileTensorable)
+        comptime assert conforms_to(
+            type_of(expert_start_indices), TileTensorable
+        )
+        comptime assert conforms_to(type_of(expert_ids), TileTensorable)
+        comptime assert conforms_to(type_of(expert_usage_stats), TileTensorable)
+        comptime assert conforms_to(
+            type_of(restore_token_order), TileTensorable
+        )
+        comptime assert conforms_to(type_of(router_weight), TileTensorable)
+        comptime assert type_of(output).rank == 2
+        comptime assert type_of(a).rank == 2
+        comptime assert type_of(w_gate_up).rank == 3
+        comptime assert type_of(w_down).rank == 3
+        comptime assert type_of(expert_start_indices).rank == 1
+        comptime assert type_of(expert_ids).rank == 1
+        comptime assert type_of(expert_usage_stats).rank == 1
+        comptime assert type_of(restore_token_order).rank == 1
+        comptime assert type_of(router_weight).rank == 2
+        # The biases are not read, so other operands
+        # stand in for them.
+        moe_expert_ffn[
+            activation=get_swiglu_activation[
+                activation, swiglu_alpha, swiglu_limit
+            ],
+            interleaved=interleaved,
+            has_gate_up_bias=False,
+            has_down_bias=False,
+            finalize=True,
+        ](
+            output.to_tile_tensor(),
+            a.to_tile_tensor[mut=False](),
+            w_gate_up.to_tile_tensor[mut=False](),
+            w_down.to_tile_tensor[mut=False](),
+            w_gate_up.to_tile_tensor[mut=False](),
+            w_down.to_tile_tensor[mut=False](),
+            expert_start_indices.to_tile_tensor[.uint32, mut=False](),
+            expert_ids.to_tile_tensor[.int32, mut=False](),
+            expert_usage_stats.to_tile_tensor[.uint32, mut=False](),
+            restore_token_order.to_tile_tensor[.uint32, mut=False](),
+            router_weight.to_tile_tensor[mut=False](),
+            context,
+        )
+
+
+@extensibility.register("moe.expert.ffn.bias.finalize")
+struct Struct_moe_expert_ffn_bias_finalize:
+    """Registers the `moe.expert.ffn.bias.finalize` graph op with the graph compiler.
+    """
+
+    @inline(.always)
+    @staticmethod
+    def execute[
+        activation: StaticString = "silu",
+        swiglu_alpha: Float32 = 0.0,
+        swiglu_limit: Float32 = 0.0,
+        interleaved: Bool = False,
+        has_down_bias: Bool = True,
+    ](
+        output: Some[Output & Tensor],
+        a: Some[Input & Tensor],
+        w_gate_up: Some[Input & Tensor],
+        w_down: Some[Input & Tensor],
+        gate_up_bias: Some[Input & Tensor],
+        down_bias: Some[Input & Tensor],
+        expert_start_indices: Some[Input & Tensor],
+        expert_ids: Some[Input & Tensor],
+        expert_usage_stats: Some[Input & Tensor],
+        restore_token_order: Some[Input & Tensor],
+        router_weight: Some[Input & Tensor],
+        context: DeviceContext,
+    ) raises:
+        comptime assert conforms_to(type_of(output), TileTensorable)
+        comptime assert conforms_to(type_of(a), TileTensorable)
+        comptime assert conforms_to(type_of(w_gate_up), TileTensorable)
+        comptime assert conforms_to(type_of(w_down), TileTensorable)
+        comptime assert conforms_to(type_of(gate_up_bias), TileTensorable)
+        comptime assert conforms_to(type_of(down_bias), TileTensorable)
+        comptime assert conforms_to(
+            type_of(expert_start_indices), TileTensorable
+        )
+        comptime assert conforms_to(type_of(expert_ids), TileTensorable)
+        comptime assert conforms_to(type_of(expert_usage_stats), TileTensorable)
+        comptime assert conforms_to(
+            type_of(restore_token_order), TileTensorable
+        )
+        comptime assert conforms_to(type_of(router_weight), TileTensorable)
+        comptime assert type_of(output).rank == 2
+        comptime assert type_of(a).rank == 2
+        comptime assert type_of(w_gate_up).rank == 3
+        comptime assert type_of(w_down).rank == 3
+        comptime assert type_of(gate_up_bias).rank == 2
+        comptime assert type_of(down_bias).rank == 2
+        comptime assert type_of(expert_start_indices).rank == 1
+        comptime assert type_of(expert_ids).rank == 1
+        comptime assert type_of(expert_usage_stats).rank == 1
+        comptime assert type_of(restore_token_order).rank == 1
+        comptime assert type_of(router_weight).rank == 2
+        # Without has_down_bias, down_bias is a stand-in that is not read.
+        moe_expert_ffn[
+            activation=get_swiglu_activation[
+                activation, swiglu_alpha, swiglu_limit
+            ],
+            interleaved=interleaved,
+            has_gate_up_bias=True,
+            has_down_bias=has_down_bias,
+            finalize=True,
+        ](
+            output.to_tile_tensor(),
+            a.to_tile_tensor[mut=False](),
+            w_gate_up.to_tile_tensor[mut=False](),
+            w_down.to_tile_tensor[mut=False](),
+            gate_up_bias.to_tile_tensor[mut=False](),
+            down_bias.to_tile_tensor[mut=False](),
+            expert_start_indices.to_tile_tensor[.uint32, mut=False](),
+            expert_ids.to_tile_tensor[.int32, mut=False](),
+            expert_usage_stats.to_tile_tensor[.uint32, mut=False](),
+            restore_token_order.to_tile_tensor[.uint32, mut=False](),
+            router_weight.to_tile_tensor[mut=False](),
+            context,
+        )
+
+
 @extensibility.register("moe.exit.act.concat")
 struct Struct_moe_exit_act_concat:
     """Registers the `moe.exit.act.concat` graph op with the graph compiler."""
@@ -2779,6 +3064,70 @@ struct Struct_moe_single_group_router:
         )
 
 
+@extensibility.register("moe.single.group.router.softmax")
+struct Struct_moe_single_group_router_softmax:
+    """Registers the `moe.single.group.router.softmax` graph op.
+
+    The `moe.single.group.router` op on logits: each token's warp softmaxes
+    its row before selecting, so no softmax launch precedes the router.
+    """
+
+    @inline(.always)
+    @staticmethod
+    def execute[
+        n_routed_experts: Int,
+        n_experts_per_tok: Int,
+        norm_weights: Bool,
+    ](
+        expert_indices: Some[Output & Tensor],
+        expert_weights: Some[Output & Tensor],
+        expert_scores: Some[Input & Fused & LoadAccess & Tensor],
+        expert_bias: Some[Input & Tensor],
+        routed_scaling_factor: Float32,
+        context: DeviceContext,
+    ) raises:
+        comptime assert conforms_to(type_of(expert_indices), TileTensorable)
+        comptime assert conforms_to(type_of(expert_weights), TileTensorable)
+        comptime assert conforms_to(type_of(expert_bias), TileTensorable)
+        comptime scores_type = type_of(expert_scores).dtype
+        comptime assert type_of(expert_indices).rank == 2
+        comptime assert type_of(expert_weights).rank == 2
+        comptime assert type_of(expert_scores).rank == 2
+        comptime assert type_of(expert_bias).rank == 1
+
+        # Project the host proxy to its access-enabled view so the closure can
+        # load on the GPU lane.
+        comptime assert conforms_to(type_of(expert_scores), UnsafeFusedView)
+        var scores_view = unsafe_fused_view(expert_scores)
+        comptime assert conforms_to(type_of(scores_view), Loadable)
+
+        @inline(.always)
+        def scores_input_fn[
+            width: Int
+        ](coords: Coord) {var scores_view} -> SIMD[scores_type, width]:
+            comptime assert (
+                coords.rank == 2
+            ), "the expert-scores lambda contract is rank 2"
+            return rebind[SIMD[scores_type, width]](
+                scores_view.load[width=width](coords)
+            )
+
+        single_group_router[
+            n_routed_experts,
+            n_experts_per_tok,
+            norm_weights=norm_weights,
+            softmax_scores=True,
+        ](
+            expert_indices.to_tile_tensor[.int32](),
+            expert_weights.to_tile_tensor[scores_type](),
+            row_major(expert_scores.shape()),
+            scores_input_fn,
+            expert_bias.to_tile_tensor().as_imm(),
+            routed_scaling_factor,
+            context,
+        )
+
+
 @extensibility.register("moe.single.group.router.packed")
 struct Struct_moe_single_group_router_packed:
     """Registers the `moe.single.group.router.packed` graph op.
@@ -3080,6 +3429,53 @@ struct Struct_moe_sink_gate_router:
             expert_bias.to_tile_tensor[mut=False](),
             global_scale.to_tile_tensor[.float32, mut=False](),
             route_scale,
+            context,
+        )
+
+
+@extensibility.register("moe.topk.router")
+struct Struct_moe_topk_router:
+    """Registers the `moe.topk.router` graph op with the graph compiler."""
+
+    @inline(.always)
+    @staticmethod
+    def execute[
+        n_routed_experts: Int,
+        n_experts_per_tok: Int,
+        scoring: StaticString,
+        norm_weights: Bool,
+    ](
+        expert_indices: Some[Output & Tensor],
+        expert_weights: Some[Output & Tensor],
+        logits: Some[Input & Tensor],
+        expert_bias: Some[Input & Tensor],
+        expert_scale: Some[Input & Tensor],
+        routed_scaling_factor: Float32,
+        context: DeviceContext,
+    ) raises:
+        comptime assert conforms_to(type_of(expert_indices), TileTensorable)
+        comptime assert conforms_to(type_of(expert_weights), TileTensorable)
+        comptime assert conforms_to(type_of(logits), TileTensorable)
+        comptime assert conforms_to(type_of(expert_bias), TileTensorable)
+        comptime assert conforms_to(type_of(expert_scale), TileTensorable)
+        comptime dtype = type_of(expert_weights).dtype
+        comptime assert type_of(expert_indices).rank == 2
+        comptime assert type_of(expert_weights).rank == 2
+        comptime assert type_of(logits).rank == 2
+        comptime assert type_of(expert_bias).rank == 1
+        comptime assert type_of(expert_scale).rank == 1
+        topk_router[
+            n_routed_experts,
+            n_experts_per_tok,
+            scoring,
+            norm_weights,
+        ](
+            expert_indices.to_tile_tensor[.int32](),
+            expert_weights.to_tile_tensor(),
+            logits.to_tile_tensor[dtype, mut=False](),
+            expert_bias.to_tile_tensor[mut=False](),
+            expert_scale.to_tile_tensor[mut=False](),
+            routed_scaling_factor,
             context,
         )
 
@@ -3603,12 +3999,17 @@ def pack_conv_transpose_filter_shape_shape(
 @extensibility.register("sampler.fused_token_sampling")
 struct Struct_fused_token_sampling:
     """Registers the `sampler.fused_token_sampling` graph op with the graph compiler.
+
+    Its `deterministic` parameter (defaults to `True`) selects the GPU
+    sampler's deterministic path; see `topk_topp_sampling_from_prob`. The CPU
+    sampler ignores it.
     """
 
     @inline(.always)
     @staticmethod
     def execute[
         _trace_name: StaticString,
+        deterministic: Bool = True,
     ](
         out_idxs: Some[Output & Tensor],
         K: Some[Input & Tensor],
@@ -3684,6 +4085,7 @@ struct Struct_fused_token_sampling:
                 seed=seed.to_tile_tensor[.uint64]()
                 .as_unsafe_any_origin()
                 .as_imm(),
+                deterministic=deterministic,
             )
 
 
@@ -3696,13 +4098,15 @@ struct Struct_fused_token_sampling_with_dist:
     Speculative decoding subtracts that distribution to build its rejection
     residual, and reads the sampled token's probability out of it. Op arity
     is fixed, so this is a second registration over the same kernel as
-    `sampler.fused_token_sampling` rather than an optional output on it.
+    `sampler.fused_token_sampling` rather than an optional output on it, and
+    it takes the same `deterministic` parameter.
     """
 
     @inline(.always)
     @staticmethod
     def execute[
         _trace_name: StaticString,
+        deterministic: Bool = True,
     ](
         out_tokens: Some[Output & Tensor],
         out_dist: Some[Output & Tensor],
@@ -3739,6 +4143,7 @@ struct Struct_fused_token_sampling_with_dist:
             input.to_tile_tensor(),
             out_tokens.to_tile_tensor[.int64](),
             Int(max_k),
+            deterministic=deterministic,
             top_k_arr=K.to_tile_tensor[.int64]()
             .as_unsafe_any_origin()
             .as_imm(),
@@ -3967,13 +4372,22 @@ struct Struct_gumbel_argmax_from_residual:
 
 
 @extensibility.register("sampler.argmax_with_bias")
-struct Struct_argmax_with_bias:
+struct Struct_argmax_with_bias[with_score: Bool = False]:
     """Registers the `sampler.argmax_with_bias` graph op.
 
     Takes, per row, the argmax of `logits[:, position, :] + bias`, with both
     inputs upcast and added in float32 in registers: the same index as an
     argmax of the materialized float32 sum. The DSpark Markov head runs it
     once per draft position and reads the draft logits in place.
+
+    With `with_score`, also writes the row's score in the same scan: the
+    score `top_token_logit` gives when the row max is finite. A row whose
+    sum holds `+inf` or has no finite element scores `+inf`, a rule of this
+    kernel's own, since `top_token_logit` skips `+inf` elements. Without it
+    the kernel never touches `out_scores`, so it may have no rows.
+
+    Parameters:
+        with_score: Also emit the per-row score.
     """
 
     @inline(.always)
@@ -3982,27 +4396,40 @@ struct Struct_argmax_with_bias:
         _trace_name: StaticString,
     ](
         out_tokens: Some[Output & Tensor],
+        out_scores: Some[Output & Tensor],
         position: Scalar,
         logits: Some[Input & Tensor],
         bias: Some[Input & Tensor],
         ctx: DeviceContext,
     ) raises:
         comptime assert conforms_to(type_of(out_tokens), TileTensorable)
+        comptime assert conforms_to(type_of(out_scores), TileTensorable)
         comptime assert conforms_to(type_of(logits), TileTensorable)
         comptime assert conforms_to(type_of(bias), TileTensorable)
         comptime assert type_of(out_tokens).rank == 1
+        comptime assert type_of(out_scores).rank == 1
         comptime assert type_of(logits).rank == 3
         comptime assert type_of(bias).rank == 2
         comptime assert (
             ctx.target.is_gpu()
         ), "sampler.argmax_with_bias is GPU-only"
-        argmax_with_bias_gpu(
-            ctx,
-            logits.to_tile_tensor(),
-            bias.to_tile_tensor(),
-            Int(position),
-            out_tokens.to_tile_tensor[.int64](),
-        )
+        comptime if Self.with_score:
+            argmax_with_bias_gpu[with_score=True](
+                ctx,
+                logits.to_tile_tensor(),
+                bias.to_tile_tensor(),
+                Int(position),
+                out_tokens.to_tile_tensor[.int64](),
+                out_scores.to_tile_tensor[.float32](),
+            )
+        else:
+            argmax_with_bias_gpu(
+                ctx,
+                logits.to_tile_tensor(),
+                bias.to_tile_tensor(),
+                Int(position),
+                out_tokens.to_tile_tensor[.int64](),
+            )
 
 
 @extensibility.register("sampler.keyed_uniform")
@@ -4573,6 +5000,7 @@ struct GatedDeltaConv1dFwd[write_state: Bool = True, silu: Bool = False]:
         state_dtype: DType,
         //,
         capture_input: Bool,
+        checkpoint: Bool = False,
     ](
         conv_output_ragged: TileTensor[mut=True, work_dtype, ...],
         qkv_input_ragged: TileTensor[work_dtype, ...],
@@ -4583,14 +5011,28 @@ struct GatedDeltaConv1dFwd[write_state: Bool = True, silu: Bool = False]:
         qkv_window: TileTensor[mut=True, work_dtype, ...],
         num_draft_tokens: Int,
         ctx: DeviceContext,
+        checkpoint_slots: Int = 0,
+        checkpoint_rows: Optional[
+            ImmPointer[Scalar[DType.uint32], ImmAnyOrigin]
+        ] = None,
+        checkpoint_tokens: Optional[
+            ImmPointer[Scalar[DType.int32], ImmAnyOrigin]
+        ] = None,
     ) raises:
         """Launches the conv. With `capture_input`, a verify's forward
         launch at `num_draft_tokens` drafts, it copies each row that fits a
         slot of `qkv_window` to that slot and writes the window of every
         longer row at the row's last real token (see
         `gated_delta_conv1d_fwd_gpu`). `qkv_window` holds `batch_size` slots
-        of equal length and is otherwise never touched.
+        of equal length and is otherwise never touched. With `checkpoint`,
+        `gated_delta_conv1d_fwd_checkpoint_gpu` runs instead and also writes
+        each row's checkpoint windows from `checkpoint_rows` and
+        `checkpoint_tokens` (`[batch_size, checkpoint_slots]` each, required
+        then).
         """
+        comptime assert not (
+            checkpoint and capture_input
+        ), "gated_delta_conv1d_fwd: a verify's launch takes no checkpoint"
         comptime assert conv_output_ragged.rank == 2
         comptime assert qkv_input_ragged.rank == 2
         comptime assert conv_weight.rank == 2
@@ -4644,6 +5086,23 @@ struct GatedDeltaConv1dFwd[write_state: Bool = True, silu: Bool = False]:
         ), "gated_delta_conv1d_fwd is only supported on GPU."
 
         if batch_size == 0 or total_seq_len == 0:
+            comptime if checkpoint:
+                # Every row is empty, so any requested checkpoint is out of
+                # range: trap on the device rather than skip it.
+                if batch_size > 0 and checkpoint_slots > 0:
+                    if not checkpoint_tokens:
+                        raise Error(
+                            "gated_delta_conv1d_fwd: a checkpoint launch"
+                            " needs checkpoint_tokens"
+                        )
+                    ctx.enqueue_function[
+                        gated_delta_conv1d_checkpoints_none_gpu
+                    ](
+                        checkpoint_tokens.value(),
+                        Int32(batch_size * checkpoint_slots),
+                        grid_dim=(1,),
+                        block_dim=(CHECKPOINTS_NONE_THREADS,),
+                    )
             return
 
         var window_row_len = 0
@@ -4694,7 +5153,57 @@ struct GatedDeltaConv1dFwd[write_state: Bool = True, silu: Bool = False]:
         # NOTE: Only kernel_size=4 is currently compiled (Qwen3.5 default).
         # To support a new model with a different kernel size, add a further
         # elif branch here following the same pattern.
-        if kernel_size == 4:
+        if kernel_size == 4 and checkpoint:
+            # Compiled only for the checkpoint op.
+            comptime if checkpoint:
+                comptime kKernelSize = 4
+                if not checkpoint_rows or not checkpoint_tokens:
+                    raise Error(
+                        "gated_delta_conv1d_fwd: a checkpoint launch needs"
+                        " checkpoint_rows and checkpoint_tokens"
+                    )
+                gpu_ctx.enqueue_function[
+                    gated_delta_conv1d_fwd_checkpoint_gpu[
+                        work_dtype,
+                        state_dtype,
+                        kKernelSize,
+                        CONV1D_BLOCK_DIM,
+                        Self.write_state,
+                        qkv_input_ragged.LayoutType,
+                        conv_weight.LayoutType,
+                        conv_state.LayoutType,
+                        slot_idx.LayoutType,
+                        input_row_offsets.LayoutType,
+                        conv_output_ragged.LayoutType,
+                        qkv_input_ragged.Engine,
+                        capture_input,
+                        qkv_window.LayoutType,
+                        Self.silu,
+                    ]
+                ](
+                    Int32(batch_size),
+                    Int32(total_seq_len),
+                    Int32(conv_dim),
+                    Int32(tokens_per_block),
+                    Int32(window_row_len),
+                    Int32(num_draft_tokens),
+                    qkv_input_ragged,
+                    conv_weight,
+                    conv_state,
+                    slot_idx,
+                    input_row_offsets,
+                    conv_output_ragged,
+                    qkv_window,
+                    Int32(checkpoint_slots),
+                    checkpoint_rows.value(),
+                    checkpoint_tokens.value(),
+                    execution_config=pdl_launch_config(
+                        grid_dim=(grid_dim_tokens, grid_dim_channels),
+                        block_dim=(CONV1D_BLOCK_DIM,),
+                        pdl_level=PDLLevel.ON,
+                    ),
+                )
+        elif kernel_size == 4:
             comptime kKernelSize = 4
             gpu_ctx.enqueue_function[
                 gated_delta_conv1d_fwd_gpu[
@@ -4728,9 +5237,11 @@ struct GatedDeltaConv1dFwd[write_state: Bool = True, silu: Bool = False]:
                 input_row_offsets,
                 conv_output_ragged,
                 qkv_window,
-                grid_dim=(grid_dim_tokens, grid_dim_channels),
-                block_dim=(CONV1D_BLOCK_DIM,),
-                attributes=pdl_launch_attributes(PDLLevel.ON),
+                execution_config=pdl_launch_config(
+                    grid_dim=(grid_dim_tokens, grid_dim_channels),
+                    block_dim=(CONV1D_BLOCK_DIM,),
+                    pdl_level=PDLLevel.ON,
+                ),
             )
         else:
             raise Error(
@@ -4783,6 +5294,141 @@ def gated_delta_conv1d_fwd_shape(
         type_of(input_row_offsets).dtype == .uint32
     ), "input_row_offsets dtype must be uint32"
     # conv_output_ragged has same shape as qkv_input_ragged
+    return qkv_input_ragged.shape()
+
+
+@extensibility.register("gated_delta_conv1d_fwd_checkpoint")
+struct GatedDeltaConv1dFwdCheckpoint[
+    write_state: Bool = True, silu: Bool = False
+]:
+    """`gated_delta_conv1d_fwd` that also writes rows' windows at given
+    tokens.
+
+    Takes `gated_delta_conv1d_fwd`'s tensors, then two more, `[batch_size,
+    C]` each:
+
+    - checkpoint_tokens: int32. Row b's slot c asks for the window as it
+      stands after the row's first `t = checkpoint_tokens[b, c]` tokens in
+      this call, or for none with -1. Used slots come first, in ascending
+      `t`, each `0 < t < len_b`; the kernel traps otherwise.
+    - checkpoint_rows: uint32. The pool slot, in `slot_idx`'s space, that
+      takes that window.
+
+    A requested slot gets the `kernel_size - 1` conv inputs before token
+    `t`, oldest first: the window the final-state write would leave had the
+    row ended at `t`, carrying the old window forward when `t <
+    kernel_size - 1`. The output and every other pool slot are those of
+    `gated_delta_conv1d_fwd`. A checkpoint slot must be no row's `slot_idx`
+    slot, nor another checkpoint's slot.
+
+    Parameters:
+        write_state: As `gated_delta_conv1d_fwd`'s.
+        silu: As `gated_delta_conv1d_fwd`'s.
+    """
+
+    @staticmethod
+    def execute(
+        conv_output_ragged: Some[Output & Tensor],
+        qkv_input_ragged: Some[Input & Tensor],
+        conv_weight: Some[Input & Tensor],
+        conv_state: Some[MutableInput & Tensor],
+        slot_idx: Some[Input & Tensor],
+        input_row_offsets: Some[Input & Tensor],
+        checkpoint_tokens: Some[Input & Tensor],
+        checkpoint_rows: Some[Input & Tensor],
+        ctx: DeviceContext,
+    ) raises:
+        comptime assert conforms_to(type_of(conv_output_ragged), TileTensorable)
+        comptime assert conforms_to(type_of(qkv_input_ragged), TileTensorable)
+        comptime assert conforms_to(type_of(conv_weight), TileTensorable)
+        comptime assert conforms_to(type_of(conv_state), TileTensorable)
+        comptime assert conforms_to(type_of(slot_idx), TileTensorable)
+        comptime assert conforms_to(type_of(input_row_offsets), TileTensorable)
+        comptime assert conforms_to(type_of(checkpoint_tokens), TileTensorable)
+        comptime assert conforms_to(type_of(checkpoint_rows), TileTensorable)
+        comptime work_dtype = type_of(conv_output_ragged).dtype
+        comptime assert type_of(conv_output_ragged).rank == 2
+        comptime assert type_of(qkv_input_ragged).rank == 2
+        comptime assert type_of(conv_weight).rank == 2
+        comptime assert type_of(conv_state).rank == 3
+        comptime assert type_of(slot_idx).rank == 1
+        comptime assert type_of(input_row_offsets).rank == 1
+        comptime assert type_of(checkpoint_tokens).rank == 2
+        comptime assert type_of(checkpoint_rows).rank == 2
+        comptime assert type_of(checkpoint_tokens).dtype == DType.int32
+        comptime assert type_of(checkpoint_rows).dtype == DType.uint32
+        var batch_size = Int(slot_idx.shape()[0].value())
+        var tokens_tt = checkpoint_tokens.to_tile_tensor[.int32]()
+        var rows_tt = checkpoint_rows.to_tile_tensor[.uint32]()
+        var slots = Int(tokens_tt.dim[1]())
+        if (
+            Int(tokens_tt.dim[0]()) != batch_size
+            or Int(rows_tt.dim[0]()) != batch_size
+            or Int(rows_tt.dim[1]()) != slots
+        ):
+            raise Error(
+                t"gated_delta_conv1d_fwd_checkpoint: checkpoint_tokens and"
+                t" checkpoint_rows must be [{batch_size}, C] each, got"
+                t" [{Int(tokens_tt.dim[0]())}, {slots}] and"
+                t" [{Int(rows_tt.dim[0]())}, {Int(rows_tt.dim[1]())}]"
+            )
+        if (
+            batch_size > 0
+            and slots > 0
+            and not (
+                Int(tokens_tt.dynamic_stride(1)) == 1
+                and Int(tokens_tt.dynamic_stride(0)) == slots
+                and Int(rows_tt.dynamic_stride(1)) == 1
+                and Int(rows_tt.dynamic_stride(0)) == slots
+            )
+        ):
+            raise Error(
+                "gated_delta_conv1d_fwd_checkpoint: checkpoint_tokens and"
+                " checkpoint_rows must be dense"
+            )
+        GatedDeltaConv1dFwd[Self.write_state, Self.silu].launch[
+            capture_input=False, checkpoint=True
+        ](
+            conv_output_ragged.to_tile_tensor(),
+            qkv_input_ragged.to_tile_tensor[work_dtype](),
+            conv_weight.to_tile_tensor[work_dtype](),
+            conv_state.to_tile_tensor(),
+            slot_idx.to_tile_tensor[.uint32](),
+            input_row_offsets.to_tile_tensor[.uint32](),
+            conv_output_ragged.to_tile_tensor(),
+            0,
+            ctx,
+            checkpoint_slots=slots,
+            checkpoint_rows=rows_tt.as_imm()
+            .unsafe_ptr()
+            .as_unsafe_any_origin(),
+            checkpoint_tokens=tokens_tt.as_imm()
+            .unsafe_ptr()
+            .as_unsafe_any_origin(),
+        )
+
+
+@extensibility.register_shape_function("gated_delta_conv1d_fwd_checkpoint")
+def gated_delta_conv1d_fwd_checkpoint_shape(
+    qkv_input_ragged: Some[Tensor],
+    conv_weight: Some[Tensor],
+    conv_state: Some[Tensor],
+    slot_idx: Some[Tensor],
+    input_row_offsets: Some[Tensor],
+    checkpoint_tokens: Some[Tensor],
+    checkpoint_rows: Some[Tensor],
+) -> type_of(qkv_input_ragged.shape()):
+    """Computes the output shape for `gated_delta_conv1d_fwd_checkpoint`: as
+    `gated_delta_conv1d_fwd`'s, `qkv_input_ragged`'s shape."""
+    comptime assert (
+        type_of(qkv_input_ragged).rank == 2
+    ), "qkv_input_ragged must be rank 2"
+    comptime assert (
+        type_of(checkpoint_tokens).rank == 2
+    ), "checkpoint_tokens must be rank 2"
+    comptime assert (
+        type_of(checkpoint_rows).rank == 2
+    ), "checkpoint_rows must be rank 2"
     return qkv_input_ragged.shape()
 
 
@@ -5023,12 +5669,14 @@ struct GatedDeltaConvReplay:
             conv_rows_tt,
             row_indices_tt,
             replay_offsets_tt,
-            grid_dim=(
-                batch_size * NUM_LAYERS,
-                ceildiv(conv_dim, CONV_REPLAY_BLOCK_DIM),
+            execution_config=pdl_launch_config(
+                grid_dim=(
+                    batch_size * NUM_LAYERS,
+                    ceildiv(conv_dim, CONV_REPLAY_BLOCK_DIM),
+                ),
+                block_dim=(CONV_REPLAY_BLOCK_DIM,),
+                pdl_level=PDLLevel.ON,
             ),
-            block_dim=(CONV_REPLAY_BLOCK_DIM,),
-            attributes=pdl_launch_attributes(PDLLevel.ON),
         )
 
 
@@ -5262,10 +5910,12 @@ struct GatedDeltaRecurrenceFwd:
                 decay_per_token_tt,
                 beta_per_token_tt,
                 input_row_offsets_tt,
-                # One CTA per (batch_item, value_head).
-                grid_dim=(shape.batch_size * shape.num_value_heads,),
-                block_dim=(kVD,),
-                attributes=pdl_launch_attributes(PDLLevel.ON),
+                execution_config=pdl_launch_config(
+                    # One CTA per (batch_item, value_head).
+                    grid_dim=(shape.batch_size * shape.num_value_heads,),
+                    block_dim=(kVD,),
+                    pdl_level=PDLLevel.ON,
+                ),
             )
         else:
             raise Error(
@@ -5564,11 +6214,13 @@ struct GatedDeltaRecurrenceVerifyRingFwd:
                             input_row_offsets_tt,
                             ring_tt,
                             ring_slot_idx_tt,
-                            grid_dim=(
-                                shape.batch_size * shape.num_value_heads,
+                            execution_config=pdl_launch_config(
+                                grid_dim=(
+                                    shape.batch_size * shape.num_value_heads,
+                                ),
+                                block_dim=(128,),
+                                pdl_level=PDLLevel.ON,
                             ),
-                            block_dim=(128,),
-                            attributes=pdl_launch_attributes(PDLLevel.ON),
                         )
         if not dispatched:
             raise Error(
@@ -5756,9 +6408,13 @@ struct GatedDeltaStateFold:
                         ring_tt,
                         ring_row_ids_tt,
                         num_accepted_tt,
-                        grid_dim=(batch_size * num_layers * num_value_heads,),
-                        block_dim=(128,),
-                        attributes=pdl_launch_attributes(PDLLevel.ON),
+                        execution_config=pdl_launch_config(
+                            grid_dim=(
+                                batch_size * num_layers * num_value_heads,
+                            ),
+                            block_dim=(128,),
+                            pdl_level=PDLLevel.ON,
+                        ),
                     )
         if not dispatched:
             raise Error(
@@ -6049,8 +6705,8 @@ def _mamba2_ssd_scan_launch[
     var total_len = Int(x.shape()[0].value())
 
     debug_assert(
-        num_draft_tokens == 0 or total_len >= batch * (num_draft_tokens + 1),
-        "each row needs one real token plus its drafts",
+        num_draft_tokens == 0 or total_len >= batch,
+        "each row needs one real token",
     )
     var row_rule = MIXED and is_mixed_launch(num_draft_tokens, batch, total_len)
 
@@ -6382,14 +7038,16 @@ def _mamba2_ssd_scan_launch[
                                 query_start_loc_tt,
                                 has_initial_state_tt,
                                 update_state_tt,
-                                host_args=(x_fn, dt_fn, b_fn, c_fn, slot_fn),
-                                grid_dim=(
-                                    ceildiv(head_dim, CH_PER_BLOCK),
-                                    nheads,
-                                    batch,
+                                execution_config=pdl_launch_config(
+                                    grid_dim=(
+                                        ceildiv(head_dim, CH_PER_BLOCK),
+                                        nheads,
+                                        batch,
+                                    ),
+                                    block_dim=(DSTATE_SPLIT, ROWS, 1),
+                                    pdl_level=PDLLevel.ON,
                                 ),
-                                block_dim=(DSTATE_SPLIT, ROWS, 1),
-                                attributes=pdl_launch_attributes(PDLLevel.ON),
+                                host_args=(x_fn, dt_fn, b_fn, c_fn, slot_fn),
                             )
 
     var dstate = Int(B.shape()[2].value())

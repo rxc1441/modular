@@ -32,7 +32,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import SimpleNamespace
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 from max.driver import Buffer, accelerator_api
@@ -59,18 +59,22 @@ from max.pipelines.modeling.config_enums import (
     SupportedEncoding,
     supported_encoding_dtype,
 )
-from max.pipelines.speculative.config import (
-    SpeculativeConfig,
-    SpeculativeMethod,
-)
+from max.pipelines.speculative.config import SpeculativeMethod
+from max.pipelines.speculative.spec_adapters import served_spec_methods
 from transformers import AutoConfig
 from typing_extensions import Self, override
 
 from . import interface
 from .vision_encoder import DeepseekV41VisionConfig
 
+if TYPE_CHECKING:
+    from .dfly import V41DFlyConfig
+
 # DSpark draft stages when the checkpoint config does not say.
 _DEFAULT_DSPARK_STAGES = 3
+
+# The registry name whose adapter answers this trunk's served methods.
+_ARCH_NAME = "DeepseekV41ForCausalLM"
 
 
 def _env_switch(name: str, *, default: bool = True) -> bool:
@@ -122,7 +126,13 @@ SHARED_FFN_SIDE_STREAM_ENV = "MAX_DSV41_SHARED_FFN_SIDE_STREAM"
 
 
 def shared_ffn_side_stream_enabled() -> bool:
-    """Whether the trunk's shared expert runs on a side device stream."""
+    """Whether the trunk's expert-parallel shared expert runs on a side stream.
+
+    Off by default: the shared FFN runs inline. With
+    ``MAX_DSV41_SHARED_FFN_SIDE_STREAM=1`` it forks before the gate and
+    overlaps the gate, dispatch, routed FFN and combine. The fork has not
+    been measured on the unfused expert-parallel path, so it stays opt-in.
+    """
     return _env_switch(SHARED_FFN_SIDE_STREAM_ENV, default=False)
 
 
@@ -300,24 +310,28 @@ def forward_rows(runtime: Any, max_length: int) -> int:
 
 
 def draft_rows(pipeline_config: PipelineConfig) -> int:
-    """Return DSpark's extra rows; require ``max_batch_size`` when enabled."""
+    """Return the draft rows a verify step adds; needs ``max_batch_size``."""
     speculative = pipeline_config.speculative
-    if speculative is None or speculative.speculative_method != "dspark":
+    if (
+        speculative is None
+        or speculative.speculative_method not in served_spec_methods(_ARCH_NAME)
+    ):
         return 0
     max_batch_size = pipeline_config.runtime.max_batch_size
     if max_batch_size is None:
         raise ValueError(
-            "DeepSeek-V4.1 DSpark needs max_batch_size, which bounds the "
-            "draft rows a verification step adds to the forward's rows"
+            f"DeepSeek-V4.1 {speculative.speculative_method} needs "
+            "max_batch_size, which bounds the draft rows a verification "
+            "step adds to the forward's rows"
         )
     return max_batch_size * (speculative.num_speculative_tokens or 0)
 
 
 def dispatch_rows(pipeline_config: PipelineConfig) -> int:
-    """Return input rows plus DSpark drafts.
+    """Return input rows plus the draft rows.
 
     Raises:
-        ValueError: If DSpark is enabled without ``max_batch_size``.
+        ValueError: If a block draft is enabled without ``max_batch_size``.
     """
     return pipeline_config.runtime.max_batch_input_tokens + draft_rows(
         pipeline_config
@@ -330,22 +344,9 @@ def position_capacity(config: DeepseekV41Config) -> int:
 
 
 def forward_row_bound(pipeline_config: PipelineConfig, max_length: int) -> int:
-    """Return the maximum forward rows, including DSpark drafts."""
+    """Return the maximum forward rows, including the draft rows."""
     return forward_rows(pipeline_config.runtime, max_length) + draft_rows(
         pipeline_config
-    )
-
-
-def replicates_spec_head(speculative: SpeculativeConfig | None) -> bool:
-    """Returns whether every DP rank loads the whole LM head for its draft head.
-
-    A per-replica draft head reads the whole head on its own device, unless
-    the replica logits delivery scores its rows against a vocabulary shard.
-    """
-    return (
-        speculative is not None
-        and speculative.draft_head_parallelism == "replica"
-        and speculative.logits_delivery != "replica"
     )
 
 
@@ -562,8 +563,6 @@ class DeepseekV41Config(ArchConfigWithKVCache):
     max_seq_len: int
     quantization_encoding: SupportedEncoding | None = None
     data_parallel_degree: int = 1
-    replicate_spec_head: bool = False
-    """Load a full LM head per DP rank for replica-local speculative logits."""
     raw_checkpoint_weights: bool = False
     """Declare stored checkpoint tensors; weight-only transforms run in init."""
     routed_expert_format: RoutedExpertFormat = RoutedExpertFormat.NVFP4
@@ -662,6 +661,10 @@ class DeepseekV41Config(ArchConfigWithKVCache):
     # The drafter MoE's expert counts; 0/absent falls back to the trunk's.
     dspark_n_routed_experts: int = 128
     dspark_num_experts_per_tok: int = 3
+
+    # The DFly2 drafter's fields, from the drafter checkpoint's
+    # ``dfly_config`` block; ``None`` on the trunk.
+    dfly: V41DFlyConfig | None = None
 
     # What a DSpark pairing's batching and graph take beside the weights,
     # which the trunk's ``build_module`` sets: the pinned Engram tables and
@@ -793,21 +796,23 @@ class DeepseekV41Config(ArchConfigWithKVCache):
         appends.
 
         Raises:
-            ValueError: If the speculative method is anything but DSpark,
-                the only pairing this trunk has, or DSpark is named without
-                its ``num_speculative_tokens`` resolved: the draft width
-                sizes the pool's per-request blocks and the state ring's
-                depth check, so it cannot stay unset.
+            ValueError: If the speculative method is anything but DSpark or
+                DFly2, the pairings this trunk serves, or a method is named
+                without its ``num_speculative_tokens`` resolved: the draft
+                width sizes the pool's per-request blocks and the state
+                ring's depth check, so it cannot stay unset.
         """
         del cache_dtype
         speculative_method: SpeculativeMethod | None = None
         num_draft_tokens = 0
         if pipeline_config.speculative:
             speculative_method = pipeline_config.speculative.speculative_method
-            if speculative_method not in (None, "dspark"):
+            served = served_spec_methods(_ARCH_NAME)
+            if speculative_method not in (None, *served):
                 raise ValueError(
-                    "DeepSeek-V4.1 (ModuleV3) speculates only with dspark, "
-                    f"not {speculative_method}."
+                    "DeepSeek-V4.1 (ModuleV3) speculates only with"
+                    f" {' or '.join(sorted(served))}, not"
+                    f" {speculative_method}."
                 )
             drafts = pipeline_config.speculative.num_speculative_tokens
             if speculative_method is not None and drafts is None:
@@ -957,9 +962,6 @@ class DeepseekV41Config(ArchConfigWithKVCache):
             data_parallel_degree=model_config.data_parallel_degree,
             max_batch_rows=forward_row_bound(pipeline_config, max_seq_len),
             artifact_export=pipeline_config.artifact_export,
-            replicate_spec_head=replicates_spec_head(
-                pipeline_config.speculative
-            ),
             routed_expert_format=RoutedExpertFormat.of(hf_config),
             has_vision=interface.has_vision_tower(hf_config),
             vision=vision_config(pipeline_config),

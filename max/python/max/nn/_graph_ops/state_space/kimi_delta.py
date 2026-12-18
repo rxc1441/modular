@@ -31,13 +31,21 @@ from max.dtype import DType
 from max.graph import (
     BufferValue,
     Dim,
+    DimLike,
     Graph,
     StaticDim,
     TensorType,
     TensorValue,
     ops,
 )
-from max.nn._graph_ops import _check_dtype, _check_rank, _check_same_dtype
+from max.nn._graph_ops import (
+    _check_dtype,
+    _check_rank,
+    _check_same_dtype,
+    _mixed_step_split_value,
+)
+
+from .checkpoints import checkpoint_operands
 
 __all__ = [
     "KDA_GATE_LOWER_BOUND",
@@ -64,13 +72,16 @@ __all__ = [
     "kda_gate_mode",
     "kda_gate_up",
     "kda_gate_up_servable",
+    "kda_mixed_conv",
     "kda_ring_record_elements",
+    "kda_sm100_long_rows_servable",
     "kda_state_fold",
     "kda_verify_ring",
     "kda_verify_ring_conv",
     "kda_verify_ring_conv_packed",
     "kda_verify_ring_kgroup_conv",
     "kda_verify_ring_kgroup_conv_servable",
+    "kda_verify_ring_mixed",
 ]
 
 KdaGateMode = Literal["original", "safe"]
@@ -230,8 +241,19 @@ def _check_amd_chunk_contract(
 KDA_GATE_LOWER_BOUND = -5.0
 """Hard-coded lower bound for ``gate_mode="safe"``."""
 
+# TODO(HWABS-543): Read this from the stdlib's `_has_blackwell_tcgen05`
+# instead of copying its architecture list by hand.
 TCGEN05_ARCHITECTURES = frozenset(
-    ("sm_100", "sm_100a", "sm_101", "sm_101a", "sm_103", "sm_103a")
+    (
+        "sm_100",
+        "sm_100a",
+        "sm_101",
+        "sm_101a",
+        "sm_103",
+        "sm_103a",
+        "sm_107",
+        "sm_107a",
+    )
 )
 """Accelerators with Blackwell tcgen05, as the stdlib's
 ``Accelerator._has_blackwell_tcgen05`` names them."""
@@ -770,8 +792,75 @@ def _check_shapes(
             )
 
 
+def _check_chunk_checkpoint(
+    q: TensorValue,
+    v: TensorValue,
+    raw_gate: TensorValue,
+    state_pool: BufferValue,
+    *,
+    output_dtype: DType,
+    use_computebound: bool,
+    gate_mode: KdaGateMode,
+    beta_mode: KdaBetaMode,
+    state_layout: KdaStateLayout,
+) -> None:
+    """Rejects checkpoint requests off the arms that write them.
+
+    On AMD every launch the op runs is the gfx950 chunk pipeline, which
+    writes checkpoints, so :func:`_check_amd_chunk_contract` covers it. On
+    NVIDIA, raises when the launch's static contract keeps ``kda_chunk``
+    off the SM100 pool prefill, the only arm there that writes them. What
+    only the run knows (dense operands, a dynamic head count) the op checks
+    itself, and it traps on the device if a row asks for a checkpoint on
+    another arm.
+    """
+    if accelerator_api() == "hip":
+        return
+    heads = v.shape[1]
+    reasons = []
+    if accelerator_api() != "cuda" or not has_blackwell_tcgen05():
+        reasons.append("an accelerator with tcgen05 (SM100) or gfx950")
+    if not (
+        gate_mode == "safe"
+        and beta_mode == "logits"
+        and state_layout == "K_FIRST"
+        and use_computebound
+    ):
+        reasons.append(
+            "gate_mode='safe', beta_mode='logits', state_layout='K_FIRST'"
+            " and use_computebound=True"
+        )
+    if not (
+        q.dtype == DType.bfloat16
+        and raw_gate.dtype == DType.float32
+        and state_pool.dtype == DType.float32
+        and output_dtype == DType.float32
+    ):
+        reasons.append(
+            "bf16 q/k/v, float32 gates, a float32 pool and a float32 output"
+        )
+    if (
+        q.shape[2] != _FUSED_HEAD_DIM
+        or v.shape[2] != _FUSED_HEAD_DIM
+        or q.shape[1] != heads
+        or (
+            isinstance(heads, StaticDim)
+            and int(heads) not in _SM100_PREFILL_HEADS
+        )
+    ):
+        reasons.append(
+            "head_dim 128, one value head a key head and a head count in"
+            f" {list(_SM100_PREFILL_HEADS)}"
+        )
+    if reasons:
+        raise ValueError(
+            "kda_chunk writes checkpoints on NVIDIA only on its SM100 pool"
+            " prefill, which needs " + "; ".join(reasons)
+        )
+
+
 def _kda_recurrence(
-    op_name: Literal["kda_decode", "kda_chunk"],
+    op_name: Literal["kda_decode", "kda_chunk", "kda_chunk_checkpoint"],
     q: TensorValue,
     k: TensorValue,
     v: TensorValue,
@@ -791,8 +880,13 @@ def _kda_recurrence(
     pin_fma: bool = False,
     input_mode: KdaInputMode = "activated",
     activation_dtype: DType | None = None,
+    extra_inputs: Sequence[TensorValue] = (),
 ) -> TensorValue:
-    """Shared implementation for ``kda_decode`` and ``kda_chunk``."""
+    """Shared implementation for ``kda_decode`` and ``kda_chunk``.
+
+    ``extra_inputs`` follow ``state_indices``, as ``kda_chunk_checkpoint``'s
+    checkpoint operands do.
+    """
     if op_name != "kda_decode" and input_mode != "activated":
         raise ValueError(
             f"{op_name}: input_mode is a kda_decode axis, got {input_mode!r}"
@@ -829,7 +923,7 @@ def _kda_recurrence(
         "beta_mode": beta_mode,
         "state_layout": state_layout,
     }
-    if op_name == "kda_chunk":
+    if op_name != "kda_decode":
         parameters["use_computebound"] = use_computebound
     else:
         parameters["pin_fma"] = pin_fma
@@ -854,6 +948,7 @@ def _kda_recurrence(
             cu_seqlens,
             state_pool,
             state_indices,
+            *extra_inputs,
         ],
         [
             TensorType(
@@ -905,6 +1000,11 @@ def kda_decode(
     prologue, while any other batch first runs one in-op activation launch
     and then continues on the chunk pipeline or the token-serial kernel, as
     an ``"activated"`` call would.
+
+    The op takes no checkpoint operands. A checkpoint lies strictly inside
+    a row of more than 32 tokens, and graphs that route on
+    :func:`kda_chunk_predicate` send every batch with such a row to
+    :func:`kda_chunk`, which writes them.
 
     Args:
         q: The queries, ``[total_tokens, num_key_heads, key_head_dim]``.
@@ -1024,6 +1124,8 @@ def kda_chunk(
     gate_mode: KdaGateMode = "original",
     beta_mode: KdaBetaMode = "logits",
     state_layout: KdaStateLayout = "K_FIRST",
+    checkpoint_tokens: TensorValue | None = None,
+    checkpoint_rows: TensorValue | None = None,
 ) -> TensorValue:
     """Runs the KDA chunk-parallel prefill recurrence, mutating ``state_pool``.
 
@@ -1040,6 +1142,21 @@ def kda_chunk(
     value_head_dim == 128``, ``num_key_heads == num_value_heads``,
     ``gate_mode="safe"``, bf16 ``q``/``k``/``v``, a bf16 or fp32 output, fp32
     gates and state, and ``use_computebound=False``.
+
+    With ``checkpoint_tokens`` and ``checkpoint_rows`` (see
+    :mod:`~max.nn._graph_ops.state_space.checkpoints`) the op also writes,
+    for each row ``b`` and slot ``c`` with ``t = checkpoint_tokens[b, c]``
+    not ``-1``, the row's state after its first ``t`` tokens into pool row
+    ``checkpoint_rows[b, c]``, in the pool's dtype and layout and rounded as
+    the final state is. Outputs and final states are unchanged. The SM100
+    pool prefill and the gfx950 chunk pipeline write checkpoints, and on
+    both each ``t`` must be a multiple of 32 with ``0 < t < len_b``. The op
+    raises at graph build when the static contract rules those paths out.
+    When a row asks for a checkpoint that the run cannot write (a ``t`` off
+    that rule, or on NVIDIA an arm other than the SM100 prefill chosen at
+    run time for strided operands or a head count outside ``(16, 8)``), the
+    op traps on the device: it never runs on without a requested
+    checkpoint.
 
     Args:
         q: The queries, ``[total_tokens, num_key_heads, key_head_dim]``.
@@ -1071,6 +1188,12 @@ def kda_chunk(
             ``"logits"``.
         state_layout: The pool axis order; must match how the pool was
             allocated. Defaults to ``"K_FIRST"``.
+        checkpoint_tokens: The int32 ``[batch_size, C]`` token offsets of
+            each row's checkpoints, relative to the row's first token in
+            this call, ``-1`` for none. Needs ``checkpoint_rows``.
+        checkpoint_rows: The uint32 ``[batch_size, C]`` pool rows, in
+            ``state_indices``' space, that take the checkpoints. Needs
+            ``checkpoint_tokens``.
 
     Returns:
         The readout, ``[total_tokens, num_value_heads, value_head_dim]``, in
@@ -1078,10 +1201,28 @@ def kda_chunk(
 
     Raises:
         ValueError: If the dtype groupings bind no kernel, the ranks and
-            extents disagree, or, on AMD, the arguments fall outside the AMD
-            contract. The kernel's own shape guards are ``debug_assert`` on
-            NVIDIA, so they are absent from a production build.
+            extents disagree, on AMD, the arguments fall outside the AMD
+            contract, checkpoints are asked for on NVIDIA off the SM100
+            pool prefill's static contract, or with only one of their
+            operands.
+            The kernel's own shape guards are ``debug_assert`` on NVIDIA, so
+            they are absent from a production build.
     """
+    extra_inputs = checkpoint_operands(
+        "kda_chunk", checkpoint_tokens, checkpoint_rows, state_indices.shape[0]
+    )
+    if extra_inputs:
+        _check_chunk_checkpoint(
+            q,
+            v,
+            raw_gate,
+            state_pool,
+            output_dtype=output_dtype,
+            use_computebound=use_computebound,
+            gate_mode=gate_mode,
+            beta_mode=beta_mode,
+            state_layout=state_layout,
+        )
     if accelerator_api() == "hip":
         _check_amd_chunk_contract(
             q,
@@ -1093,7 +1234,7 @@ def kda_chunk(
             use_computebound=use_computebound,
         )
     return _kda_recurrence(
-        "kda_chunk",
+        "kda_chunk_checkpoint" if extra_inputs else "kda_chunk",
         q,
         k,
         v,
@@ -1109,6 +1250,7 @@ def kda_chunk(
         beta_mode=beta_mode,
         state_layout=state_layout,
         use_computebound=use_computebound,
+        extra_inputs=extra_inputs,
     )
 
 
@@ -1437,8 +1579,187 @@ def kda_verify_ring(
     return ops.squeeze(results[0].tensor, 0)
 
 
+def kda_verify_ring_mixed(
+    q: TensorValue,
+    k: TensorValue,
+    v: TensorValue,
+    prompt_q: TensorValue,
+    prompt_k: TensorValue,
+    prompt_v: TensorValue,
+    raw_gate: TensorValue,
+    beta_logits: TensorValue,
+    a_log: TensorValue,
+    dt_bias: TensorValue,
+    cu_seqlens: TensorValue,
+    state_pool: BufferValue,
+    state_indices: TensorValue,
+    ring: BufferValue,
+    ring_indices: TensorValue,
+    verify_width: TensorValue,
+    *,
+    output_dtype: DType,
+    gate_mode: KdaGateMode = "safe",
+    mixed_step_split: TensorValue | None = None,
+    checkpoint_tokens: TensorValue | None = None,
+    checkpoint_rows: TensorValue | None = None,
+) -> TensorValue:
+    """Runs a mixed verify over :func:`kda_mixed_conv`'s output, on NVIDIA.
+
+    A mixed verify carries prompt rows, longer than one token and its
+    drafts, beside its verifying rows. The verifying rows run
+    :func:`kda_verify_ring` on the float32 ``q``, ``k`` and ``v``, and the
+    prompt rows run the SM100 bf16 prefill on ``prompt_q``, ``prompt_k`` and
+    ``prompt_v``, its own operands, which it reads where they lie, over their
+    tokens before the drafts. A prompt row commits ``state_pool`` there and
+    records nothing; its drafts' outputs are zeros. Each kind reads only its
+    own rows of its triple. The contract is :func:`kda_verify_ring`'s with
+    ``chunk_long_rows`` at GLM-5.3-Flash's geometry
+    (:func:`kda_sm100_long_rows_servable`): logit beta and a ``"K_FIRST"``
+    pool.
+
+    With ``checkpoint_tokens`` and ``checkpoint_rows``, a prompt row also
+    writes its state after each requested ``t`` tokens as :func:`kda_chunk`
+    does, ``t`` counted from the row's first token, a multiple of 32 and
+    below its real length, ``len - K``. A verifying row must ask for none.
+    The op traps on the device when a request breaks either rule.
+
+    Args:
+        q: The verifying rows' queries,
+            ``[total_tokens, num_key_heads, key_head_dim]``.
+        k: The verifying rows' keys, in the shape and dtype of ``q``.
+        v: The verifying rows' values,
+            ``[total_tokens, num_value_heads, value_head_dim]``, in the dtype
+            of ``q``.
+        prompt_q: The prompt rows' bf16 queries, in the shape of ``q``.
+        prompt_k: The prompt rows' bf16 keys, in the shape of ``k``.
+        prompt_v: The prompt rows' bf16 values, in the shape of ``v``.
+        raw_gate: As for :func:`kda_verify_ring`.
+        beta_logits: As for :func:`kda_verify_ring`.
+        a_log: As for :func:`kda_verify_ring`.
+        dt_bias: As for :func:`kda_verify_ring`.
+        cu_seqlens: As for :func:`kda_verify_ring`.
+        state_pool: As for :func:`kda_verify_ring`; also committed for the
+            prompt rows.
+        state_indices: As for :func:`kda_verify_ring`.
+        ring: As for :func:`kda_verify_ring`.
+        ring_indices: As for :func:`kda_verify_ring`.
+        verify_width: As for :func:`kda_verify_ring`.
+        output_dtype: The dtype of the returned tensor.
+        gate_mode: The forget-gate form. Defaults to ``"safe"``.
+        mixed_step_split: The KV cache's host ``uint32[7]`` split record of
+            the step, whose prefill view holds the prompt rows: only those
+            rows reach the prefill. ``None`` sends zeros, and every row
+            reaches it.
+        checkpoint_tokens: As for :func:`kda_chunk`.
+        checkpoint_rows: As for :func:`kda_chunk`.
+
+    Returns:
+        The readout, ``[total_tokens, num_value_heads, value_head_dim]``, in
+        ``output_dtype``.
+
+    Raises:
+        ValueError: If the operands fall outside :func:`kda_verify_ring`'s
+            contract, the prompt triple is not bf16 in the shapes of
+            ``q``, ``k`` and ``v``, or checkpoints are asked for off
+            :func:`kda_sm100_long_rows_servable`'s geometry or the
+            ``"safe"`` gate.
+    """
+    checkpoint_inputs = checkpoint_operands(
+        "kda_verify_ring_mixed",
+        checkpoint_tokens,
+        checkpoint_rows,
+        state_indices.shape[0],
+    )
+    if checkpoint_inputs and not (
+        gate_mode == "safe"
+        and isinstance(v.shape[1], StaticDim)
+        and isinstance(v.shape[2], StaticDim)
+        and kda_sm100_long_rows_servable(int(v.shape[1]), int(v.shape[2]))
+    ):
+        raise ValueError(
+            "kda_verify_ring_mixed writes checkpoints only on the SM100"
+            " prefill: an accelerator with tcgen05, the 'safe' gate, 128-wide"
+            f" heads and a static head count in {list(_SM100_PREFILL_HEADS)}"
+        )
+    _check_dtypes(
+        q,
+        k,
+        v,
+        raw_gate,
+        beta_logits,
+        a_log,
+        dt_bias,
+        cu_seqlens,
+        state_indices,
+    )
+    _check_shapes(
+        "kda_verify_ring_mixed",
+        q,
+        k,
+        v,
+        raw_gate,
+        beta_logits,
+        a_log,
+        dt_bias,
+        cu_seqlens,
+        state_pool,
+        state_indices,
+        STATE_LAYOUT,
+    )
+    _check_dtype(DType.float32, ring=ring)
+    _check_rank(4, ring=ring)
+    _check_dtype(
+        DType.bfloat16, prompt_q=prompt_q, prompt_k=prompt_k, prompt_v=prompt_v
+    )
+    for name, ours, theirs in (
+        ("prompt_q", prompt_q, q),
+        ("prompt_k", prompt_k, k),
+        ("prompt_v", prompt_v, v),
+    ):
+        if ours.shape != theirs.shape:
+            raise ValueError(
+                f"kda_verify_ring_mixed's {name} must be"
+                f" {list(theirs.shape)}, got {list(ours.shape)}"
+            )
+    total_tokens, num_value_heads, value_head_dim = v.shape
+    results = ops.inplace_custom(
+        "kda_verify_ring_mixed" + ("_checkpoint" if checkpoint_inputs else ""),
+        v.device,
+        [
+            *(ops.unsqueeze(t, 0) for t in (q, k, v)),
+            *(ops.unsqueeze(t, 0) for t in (prompt_q, prompt_k, prompt_v)),
+            ops.unsqueeze(raw_gate, 0),
+            ops.unsqueeze(beta_logits, 0),
+            a_log,
+            dt_bias,
+            cu_seqlens,
+            state_pool,
+            state_indices,
+            ring,
+            ring_indices.cast(DType.int32),
+            verify_width,
+            _mixed_step_split_value(mixed_step_split),
+            *checkpoint_inputs,
+        ],
+        [
+            TensorType(
+                output_dtype,
+                [1, total_tokens, num_value_heads, value_head_dim],
+                v.device,
+            )
+        ],
+        parameters={
+            "gate_mode": gate_mode,
+            "beta_mode": "logits",
+            "state_layout": STATE_LAYOUT,
+        },
+    )
+    return ops.squeeze(results[0].tensor, 0)
+
+
 _KGROUP_CONV_OP = "kda_verify_ring_kgroup_conv"
 _CHUNK_CONV_OP = "kda_chunk_conv"
+_MIXED_CONV_OP = "kda_mixed_conv"
 _GATE_UP_OP = "kda_gate_up"
 _FUSED_HEAD_DIM = 128
 """Key and value head width the fused verify ops are compiled for."""
@@ -1522,6 +1843,42 @@ def _check_conv_operands(
     _check_rank(1, conv_rows=conv_rows)
 
 
+def _check_split_conv_operands(
+    op_name: str,
+    qkv: TensorValue,
+    conv_weight: TensorValue,
+    conv_pool: BufferValue,
+    conv_rows: TensorValue,
+    input_row_offsets: TensorValue,
+    verify_width: TensorValue,
+    qk_channels: int,
+    v_channels: int,
+) -> None:
+    """Raises ``ValueError`` unless the operands fit a split conv op.
+
+    The op splits its output into q and k of ``qk_channels`` channels each,
+    then v of ``v_channels``.
+    """
+    _check_conv_operands(op_name, qkv, conv_weight, conv_pool, conv_rows)
+    _check_dtype(DType.uint32, input_row_offsets=input_row_offsets)
+    _check_dtype(DType.int64, verify_width=verify_width)
+    _check_rank(
+        1, input_row_offsets=input_row_offsets, verify_width=verify_width
+    )
+    if qk_channels % _CHUNK_CONV_VEC or v_channels % _CHUNK_CONV_VEC:
+        raise ValueError(
+            f"{op_name} splits q, k and v at multiples of"
+            f" {_CHUNK_CONV_VEC} channels, got {qk_channels} and {v_channels}"
+        )
+    conv_dim = qkv.shape[1]
+    _check_same_dim(
+        "the channel axis",
+        qkv=conv_dim,
+        heads=Dim(2 * qk_channels + v_channels),
+    )
+    _check_conv_shapes(conv_dim, conv_weight, conv_pool)
+
+
 def _window_rows(rows: Dim, verify_width: TensorValue) -> Dim:
     """Returns the rows of a verify's conv input copy, ``K + 1`` a sequence."""
     return Dim(rows) * (Dim(verify_width.shape[0]) + 1)
@@ -1538,6 +1895,8 @@ def kda_chunk_conv(
     num_key_heads: int,
     num_value_heads: int,
     head_dim: int,
+    checkpoint_tokens: TensorValue | None = None,
+    checkpoint_rows: TensorValue | None = None,
 ) -> tuple[TensorValue, TensorValue, TensorValue, TensorValue]:
     """Runs a draft-free verify's short conv into :func:`kda_chunk`'s q, k, v.
 
@@ -1554,6 +1913,16 @@ def kda_chunk_conv(
     beside :func:`kda_verify_ring_kgroup_conv`: a 4-tap conv, with ``qkv``
     holding q and k of the key heads and then v of the value heads.
 
+    With ``checkpoint_tokens`` and ``checkpoint_rows`` (see
+    :mod:`~max.nn._graph_ops.state_space.checkpoints`) the op also writes,
+    for each requested ``t``, the window the row would commit had it ended
+    at token ``t`` into the checkpoint's pool row: the three inputs before
+    ``t``, oldest first, carrying the stored window forward when ``t < 3``.
+    Any ``t`` with ``0 < t < len_b`` works; the op traps on the device on
+    any other. Outputs and the rows' own windows are unchanged. A
+    checkpoint row must be no row's ``conv_rows`` row nor another
+    checkpoint's row.
+
     Args:
         qkv: The bf16 or float32 raw conv input, ``[total_tokens,
             conv_dim]``.
@@ -1568,6 +1937,11 @@ def kda_chunk_conv(
         num_key_heads: The number of heads of q and of k.
         num_value_heads: The number of heads of v.
         head_dim: The number of channels in a head.
+        checkpoint_tokens: The int32 ``[batch_size, C]`` token offsets of
+            each row's checkpoints, ``-1`` for none. Needs
+            ``checkpoint_rows``.
+        checkpoint_rows: The uint32 ``[batch_size, C]`` conv pool rows that
+            take the checkpoint windows. Needs ``checkpoint_tokens``.
 
     Returns:
         A tuple of q and k, ``[total_tokens, num_key_heads, head_dim]``, and
@@ -1576,34 +1950,30 @@ def kda_chunk_conv(
         a verify of no drafts leaves unwritten.
 
     Raises:
-        ValueError: If the dtypes, ranks or extents fall outside the contract.
+        ValueError: If the dtypes, ranks or extents fall outside the
+            contract, or only one checkpoint operand is given.
     """
-    _check_conv_operands(_CHUNK_CONV_OP, qkv, conv_weight, conv_pool, conv_rows)
-    _check_dtype(DType.uint32, input_row_offsets=input_row_offsets)
-    _check_dtype(DType.int64, verify_width=verify_width)
-    _check_rank(
-        1, input_row_offsets=input_row_offsets, verify_width=verify_width
+    checkpoint_inputs = checkpoint_operands(
+        _CHUNK_CONV_OP, checkpoint_tokens, checkpoint_rows, conv_rows.shape[0]
+    )
+    _check_split_conv_operands(
+        _CHUNK_CONV_OP,
+        qkv,
+        conv_weight,
+        conv_pool,
+        conv_rows,
+        input_row_offsets,
+        verify_width,
+        num_key_heads * head_dim,
+        num_value_heads * head_dim,
     )
     total_tokens, conv_dim = qkv.shape
-    qk_channels = num_key_heads * head_dim
-    v_channels = num_value_heads * head_dim
-    if qk_channels % _CHUNK_CONV_VEC or v_channels % _CHUNK_CONV_VEC:
-        raise ValueError(
-            f"{_CHUNK_CONV_OP} splits q, k and v at multiples of"
-            f" {_CHUNK_CONV_VEC} channels, got {qk_channels} and {v_channels}"
-        )
-    _check_same_dim(
-        "the channel axis",
-        qkv=conv_dim,
-        heads=Dim(2 * qk_channels + v_channels),
-    )
-    _check_conv_shapes(conv_dim, conv_weight, conv_pool)
     device = qkv.device
     qk_type = TensorType(
         DType.bfloat16, [total_tokens, num_key_heads, head_dim], device
     )
     results = ops.inplace_custom(
-        _CHUNK_CONV_OP,
+        _CHUNK_CONV_OP + ("_checkpoint" if checkpoint_inputs else ""),
         device,
         [
             qkv,
@@ -1612,6 +1982,7 @@ def kda_chunk_conv(
             conv_rows,
             input_row_offsets,
             verify_width,
+            *checkpoint_inputs,
         ],
         [
             qk_type,
@@ -1630,6 +2001,147 @@ def kda_chunk_conv(
     )
     q, k, v, window = (result.tensor for result in results)
     return q, k, v, window
+
+
+def kda_mixed_conv(
+    qkv: TensorValue,
+    conv_weight: TensorValue,
+    conv_pool: BufferValue,
+    conv_rows: TensorValue,
+    input_row_offsets: TensorValue,
+    verify_width: TensorValue,
+    *,
+    num_key_heads: int,
+    num_value_heads: int,
+    head_dim: int,
+    checkpoint_tokens: TensorValue | None = None,
+    checkpoint_rows: TensorValue | None = None,
+) -> tuple[
+    tuple[TensorValue, TensorValue, TensorValue],
+    tuple[TensorValue, TensorValue, TensorValue],
+    TensorValue,
+]:
+    """Runs a mixed verify's short conv, split by row kind, in one launch.
+
+    A verify with drafts that carries prompt rows reads its rows two ways. A
+    row of at most one token and its ``K`` drafts verifies: it gets the
+    float32 q, k and v and the input copy that
+    :func:`~max.nn._graph_ops.state_space.gated_delta.gated_delta_conv1d_verify_fwd`
+    gives it with ``silu``, bit for bit, and its conv window stays for the
+    rollback. A longer row is a prompt chunk: it gets the bf16 q, k and v
+    :func:`kda_chunk_conv` writes, bit for bit, the SM100 prefill's own
+    operands, and commits its conv window at its last real token. A row
+    writes only its own kind's outputs.
+
+    The contract is :func:`kda_chunk_conv`'s, with at least one draft.
+
+    With ``checkpoint_tokens`` and ``checkpoint_rows``, a prompt row also
+    writes its checkpoint windows as :func:`kda_chunk_conv` does, each
+    ``t`` counted from the row's first token and below its real length,
+    ``len - K``. A verifying row must ask for none. The op traps on the
+    device when a request breaks either rule.
+
+    Args:
+        qkv: The bf16 or float32 raw conv input, ``[total_tokens,
+            conv_dim]``.
+        conv_weight: The float32 depthwise conv taps, ``[conv_dim, 4]``.
+        conv_pool: The conv window pool, ``[conv_rows, conv_dim, 3]``,
+            committed in place for the prompt rows.
+        conv_rows: The uint32 conv pool row of each sequence,
+            ``[batch_size]``.
+        input_row_offsets: The uint32 ragged offsets, ``[batch_size + 1]``.
+        verify_width: The ``[K]`` int64 tensor on the host whose length
+            ``K`` is the graph's draft width. The op reads only its length.
+        num_key_heads: The number of heads of q and of k.
+        num_value_heads: The number of heads of v.
+        head_dim: The number of channels in a head.
+        checkpoint_tokens: As for :func:`kda_chunk_conv`.
+        checkpoint_rows: As for :func:`kda_chunk_conv`.
+
+    Returns:
+        The prompt rows' bf16 q, k and v, the verifying rows' float32 q, k
+        and v, each ``[total_tokens, heads, head_dim]``, and the verifying
+        rows' float32 input copy, ``[batch_size * (K + 1), conv_dim]``.
+
+    Raises:
+        ValueError: If the dtypes, ranks or extents fall outside the
+            contract, or only one checkpoint operand is given.
+    """
+    checkpoint_inputs = checkpoint_operands(
+        _MIXED_CONV_OP, checkpoint_tokens, checkpoint_rows, conv_rows.shape[0]
+    )
+    _check_split_conv_operands(
+        _MIXED_CONV_OP,
+        qkv,
+        conv_weight,
+        conv_pool,
+        conv_rows,
+        input_row_offsets,
+        verify_width,
+        num_key_heads * head_dim,
+        num_value_heads * head_dim,
+    )
+    total_tokens, conv_dim = qkv.shape
+    device = qkv.device
+    shapes: list[list[DimLike]] = [
+        [total_tokens, num_key_heads, head_dim],
+        [total_tokens, num_key_heads, head_dim],
+        [total_tokens, num_value_heads, head_dim],
+    ]
+    results = ops.inplace_custom(
+        _MIXED_CONV_OP + ("_checkpoint" if checkpoint_inputs else ""),
+        device,
+        [
+            qkv,
+            conv_weight,
+            conv_pool,
+            conv_rows,
+            input_row_offsets,
+            verify_width,
+            *checkpoint_inputs,
+        ],
+        [
+            *(TensorType(DType.bfloat16, shape, device) for shape in shapes),
+            *(TensorType(DType.float32, shape, device) for shape in shapes),
+            TensorType(
+                DType.float32,
+                [_window_rows(conv_rows.shape[0], verify_width), conv_dim],
+                device,
+            ),
+        ],
+    )
+    q, k, v, q_verify, k_verify, v_verify, window = (
+        result.tensor for result in results
+    )
+    return (q, k, v), (q_verify, k_verify, v_verify), window
+
+
+_SM100_PREFILL_HEADS = (16, 8)
+"""Value heads a device that the SM100 bf16 prefill is built for, as
+``SM100_PREFILL_HEADS`` in ``Kernels/lib/kda/chunk_launch.mojo``."""
+
+
+def kda_sm100_long_rows_servable(num_value_heads: int, head_dim: int) -> bool:
+    """Returns whether :func:`kda_verify_ring_mixed` runs on this device.
+
+    It runs a mixed verify's prompt rows on the SM100 bf16 prefill, which
+    issues tcgen05 and is built for 128-wide heads at the head counts a device
+    of GLM-5.3-Flash holds at TP4 and TP8.
+
+    Args:
+        num_value_heads: Value heads one device runs.
+        head_dim: Key and value head width.
+
+    Returns:
+        ``True`` when a mixed verify's prompt rows can run on this
+        accelerator at this geometry.
+    """
+    return (
+        accelerator_api() == "cuda"
+        and has_blackwell_tcgen05()
+        and head_dim == _FUSED_HEAD_DIM
+        and num_value_heads in _SM100_PREFILL_HEADS
+    )
 
 
 def kda_verify_ring_kgroup_conv_servable(

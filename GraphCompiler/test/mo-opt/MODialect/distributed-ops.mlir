@@ -36,18 +36,6 @@ mo.graph @allgather_grouped(%in0: !mo.tensor<[5, 8], f32, gpu:0>, %in1: !mo.tens
   mo.output %out#0, %out#1, %out#2, %out#3, %out#4, %out#5, %out#6, %out#7 : !mo.tensor<[5, 8], f32, gpu:0>, !mo.tensor<[4, 8], f32, gpu:0>, !mo.tensor<[5, 8], f32, gpu:1>, !mo.tensor<[4, 8], f32, gpu:1>, !mo.tensor<[3, 8], f32, gpu:2>, !mo.tensor<[2, 8], f32, gpu:2>, !mo.tensor<[3, 8], f32, gpu:3>, !mo.tensor<[2, 8], f32, gpu:3>
 }
 
-// Row-sliced allgather: every device keeps its own half of each gathered
-// piece, so the outputs have half the rows. The attribute round-trips in the
-// custom `[group_size = N, slice_rows = true]` form.
-// CHECK-LABEL: mo.graph @allgather_slice_rows
-// CHECK: mo.distributed.allgather
-// CHECK-SAME: [group_size = 2, slice_rows = true]
-mo.graph @allgather_slice_rows(%in0: !mo.tensor<[4, 8], f32, gpu:0>, %in1: !mo.tensor<[4, 6], f32, gpu:1>, %sig0: !mo.buffer<[1], ui8, gpu:0>, %sig1: !mo.buffer<[1], ui8, gpu:1>) -> (!mo.tensor<[2, 8], f32, gpu:0>, !mo.tensor<[2, 6], f32, gpu:0>, !mo.tensor<[2, 8], f32, gpu:1>, !mo.tensor<[2, 6], f32, gpu:1>) {
-  %ch = mo.chain.create()
-  %out:4, %outChain = "mo.distributed.allgather"(%in0, %in1, %sig0, %sig1, %ch) {group_size = 2 : i64, slice_rows = true} : (!mo.tensor<[4, 8], f32, gpu:0>, !mo.tensor<[4, 6], f32, gpu:1>, !mo.buffer<[1], ui8, gpu:0>, !mo.buffer<[1], ui8, gpu:1>, !mo.chain) -> (!mo.tensor<[2, 8], f32, gpu:0>, !mo.tensor<[2, 6], f32, gpu:0>, !mo.tensor<[2, 8], f32, gpu:1>, !mo.tensor<[2, 6], f32, gpu:1>, !mo.chain)
-  mo.output %out#0, %out#1, %out#2, %out#3 : !mo.tensor<[2, 8], f32, gpu:0>, !mo.tensor<[2, 6], f32, gpu:0>, !mo.tensor<[2, 8], f32, gpu:1>, !mo.tensor<[2, 6], f32, gpu:1>
-}
-
 // Concatenated allgather: each device gets one tensor, its group's inputs
 // concatenated along `axis`.
 // CHECK-LABEL: mo.graph @allgather_concat
@@ -66,6 +54,33 @@ mo.graph @all_reduce_folds(%in0: !mo.tensor<[2, 17], f32, gpu:0>, %sig0: !mo.buf
   // CHECK: mo.output %[[IN0]], %[[CH]]
   %out, %outChain = mo.distributed.allreduce.sum(%in0, %sig0, %ch) : (!mo.tensor<[2, 17], f32, gpu:0>, !mo.buffer<[1], ui8, gpu:0>, !mo.chain) -> (!mo.tensor<[2, 17], f32, gpu:0>, !mo.chain)
   mo.output %out, %outChain : !mo.tensor<[2, 17], f32, gpu:0>, !mo.chain
+}
+
+// The pure allreduce takes and returns only tensors: no signal buffers or
+// chains.
+// CHECK-LABEL: mo.graph @pure_all_reduce_sum
+// CHECK-SAME: (%[[IN0:.*]]: !mo.tensor<[2, 3], f32, gpu:0>, %[[IN1:.*]]: !mo.tensor<[2, 3], f32, gpu:1>)
+// CHECK: mo.distributed.pure.allreduce.sum(%[[IN0]], %[[IN1]]) : (!mo.tensor<[2, 3], f32, gpu:0>, !mo.tensor<[2, 3], f32, gpu:1>) -> (!mo.tensor<[2, 3], f32, gpu:0>, !mo.tensor<[2, 3], f32, gpu:1>)
+mo.graph @pure_all_reduce_sum(%in0: !mo.tensor<[2, 3], f32, gpu:0>, %in1: !mo.tensor<[2, 3], f32, gpu:1>) -> (!mo.tensor<[2, 3], f32, gpu:0>, !mo.tensor<[2, 3], f32, gpu:1>) {
+  %out:2 = mo.distributed.pure.allreduce.sum(%in0, %in1) : (!mo.tensor<[2, 3], f32, gpu:0>, !mo.tensor<[2, 3], f32, gpu:1>) -> (!mo.tensor<[2, 3], f32, gpu:0>, !mo.tensor<[2, 3], f32, gpu:1>)
+  mo.output %out#0, %out#1 : !mo.tensor<[2, 3], f32, gpu:0>, !mo.tensor<[2, 3], f32, gpu:1>
+}
+
+// CHECK-LABEL: mo.graph @pure_all_reduce_sum_grouped
+// CHECK: mo.distributed.pure.allreduce.sum
+// CHECK-SAME: [group_size = 2]
+mo.graph @pure_all_reduce_sum_grouped(%in0: !mo.tensor<[5, 8], f32, gpu:0>, %in1: !mo.tensor<[5, 8], f32, gpu:1>, %in2: !mo.tensor<[3, 8], f32, gpu:2>, %in3: !mo.tensor<[3, 8], f32, gpu:3>) -> (!mo.tensor<[5, 8], f32, gpu:0>, !mo.tensor<[5, 8], f32, gpu:1>, !mo.tensor<[3, 8], f32, gpu:2>, !mo.tensor<[3, 8], f32, gpu:3>) {
+  %out:4 = mo.distributed.pure.allreduce.sum(%in0, %in1, %in2, %in3) [group_size = 2] : (!mo.tensor<[5, 8], f32, gpu:0>, !mo.tensor<[5, 8], f32, gpu:1>, !mo.tensor<[3, 8], f32, gpu:2>, !mo.tensor<[3, 8], f32, gpu:3>) -> (!mo.tensor<[5, 8], f32, gpu:0>, !mo.tensor<[5, 8], f32, gpu:1>, !mo.tensor<[3, 8], f32, gpu:2>, !mo.tensor<[3, 8], f32, gpu:3>)
+  mo.output %out#0, %out#1, %out#2, %out#3 : !mo.tensor<[5, 8], f32, gpu:0>, !mo.tensor<[5, 8], f32, gpu:1>, !mo.tensor<[3, 8], f32, gpu:2>, !mo.tensor<[3, 8], f32, gpu:3>
+}
+
+// CHECK-LABEL: mo.graph @pure_all_reduce_folds
+// CHECK-SAME: (%[[IN0:.*]]: !mo.tensor<[2, 17], f32, gpu:0>)
+mo.graph @pure_all_reduce_folds(%in0: !mo.tensor<[2, 17], f32, gpu:0>) -> (!mo.tensor<[2, 17], f32, gpu:0>) {
+  // CHECK-NOT: mo.distributed.pure.allreduce.sum
+  // CHECK: mo.output %[[IN0]]
+  %out = mo.distributed.pure.allreduce.sum(%in0) : (!mo.tensor<[2, 17], f32, gpu:0>) -> (!mo.tensor<[2, 17], f32, gpu:0>)
+  mo.output %out : !mo.tensor<[2, 17], f32, gpu:0>
 }
 
 // CHECK: mo.graph @reduce_scatter_sum(%[[IN0:.*]]: !mo.tensor<[3, 6], f32, gpu:0>, %[[IN1:.*]]: !mo.tensor<[3, 6], f32, gpu:1>, %[[IN2:.*]]: !mo.tensor<[3, 6], f32, gpu:2>

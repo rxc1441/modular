@@ -44,7 +44,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from max import functional as F
 from max import tree
@@ -52,7 +52,6 @@ from max.driver import Buffer
 from max.dtype import DType
 from max.graph import (
     BufferType,
-    BufferValue,
     Dim,
     TensorType,
     TensorValue,
@@ -60,6 +59,7 @@ from max.graph import (
     ops,
 )
 from max.nn.common_layers.kv_cache import PagedCacheValues
+from max.nn.common_layers.lm_head import gather_replica_rows, replica_logits
 from max.nn.ep import init as ep_init
 from max.nn.kv_cache import KVCacheInputsPerDevice, MultiKVCacheParams
 from max.nn.kv_cache import PagedCacheValues as UpstreamPagedCacheValues
@@ -74,21 +74,32 @@ from max.pipelines.speculative.block_driver import (
     Accepted,
     ArgmaxDraftSampler,
     BlockBatch,
-    DraftRowParameters,
+    BlockState,
     DraftSampler,
     SampledDraftSampler,
+    replica_samplers,
 )
 from max.pipelines.speculative.config import SpeculativeConfig
 from max.pipelines.speculative.draft_scores import top_token_logit
 from max.pipelines.speculative.driver import (
-    SequentialBatch,
+    DraftCache,
     gather_variable_rows,
     gather_verify_prefix,
+    replica_variable_rows,
+    replica_verify_prefix,
     slice_requests,
 )
-from max.pipelines.speculative.spec_adapters.target_adapter import TargetAdapter
+from max.pipelines.speculative.spec_adapters.target_adapter import (
+    TargetAdapter,
+    always_takes_prefill_rows,
+)
 from max.pipelines.speculative.spec_input_types import draft_probs_rows_name
-from max.pipelines.speculative.spec_target import Verified
+from max.pipelines.speculative.spec_target import (
+    TapBlockTarget,
+    TrunkRun,
+    Verified,
+)
+from max.pipelines.speculative.unified_graph_ops import join_replica_rows
 from max.tensor import Tensor
 from max.tensor.sharding import (
     DeviceMapping,
@@ -98,7 +109,7 @@ from max.tensor.sharding import (
     Unknown,
 )
 
-from .deepseekV41 import DeepseekV41
+from .deepseekV41 import Batch, DeepseekV41
 from .dspark_drafter import DSparkDrafter
 from .engram_lookback import (
     read_engram_lookback,
@@ -119,6 +130,7 @@ __all__ = [
     "WINDOW_LEAF",
     "DSparkDeepseekV41Proposer",
     "DeepseekV41BlockTarget",
+    "TrunkBlockTarget",
     "TrunkTaps",
     "block_row_positions",
     "context_store_origins",
@@ -174,8 +186,10 @@ def _extras(
 def _vision(batch: BlockBatch, mesh: DeviceMesh) -> VisionInputs[Tensor] | None:
     """The step's image span rows, replicated over the mesh.
 
-    A step that encodes images verifies no drafts, so the scatter indices,
-    which address the prompt rows, address the merged window too.
+    The scatter indices address the merged window: on a fixed-width verify
+    step Mach moves them past the drafts of the rows ahead, it keeps images
+    off a per-row verify step, and the Python engine verifies no drafts on a
+    step that encodes images.
 
     Returns:
         ``None`` when the graph takes no image rows.
@@ -282,46 +296,6 @@ def _shard_block_ids(
     return Tensor.from_shard_values(shards, mapping)
 
 
-def _dp_gather_variable_rows(
-    hidden: Tensor,
-    row_offsets: Tensor,
-    return_n_logits: Tensor,
-    mesh: DeviceMesh,
-    *,
-    join: bool = True,
-) -> Tensor:
-    """Each request's last ``n`` hidden rows, gathered per rank then joined.
-
-    The data-parallel form of the framework's ``gather_variable_rows``:
-    the gather runs once per rank over its own rows (rule-less functional
-    body, so no per-shard shape arithmetic reaches graph IR), and one
-    allgather reconstitutes the global batch in rank order -- which is
-    global request order by construction of the splits. Allgathering the
-    whole merged window would move every prefill row four times; only
-    each request's last ``n`` rows ride the collective.
-    """
-    n_range = F.range(
-        return_n_logits[0],
-        0,
-        -1,
-        out_dim="return_n_logits_range",
-        dtype=DType.int64,
-        device=mesh.devices[0],
-    )
-    n_range = F.distributed_broadcast(n_range, mesh)
-
-    def _body(
-        h: TensorValue, offsets: TensorValue, n: TensorValue
-    ) -> TensorValue:
-        rows = ops.unsqueeze(offsets[1:], -1) - n
-        return ops.gather(h, ops.reshape(rows, (-1,)), axis=0)
-
-    variable_h = F.functional(_body)(
-        hidden, row_offsets, n_range
-    ).rebind_mapping(hidden.mapping)
-    return F.allgather(variable_h, tensor_axis=0) if join else variable_h
-
-
 def context_store_origins(
     row_offsets: Tensor, positions: Tensor, dtype: DType
 ) -> Tensor:
@@ -367,106 +341,6 @@ def _context_store_origins_local(
     return F.gather(positions, starts, axis=0).cast(dtype)
 
 
-def _replica_rows(
-    values: Sequence[TensorValue],
-    splits: Tensor,
-    rows: Sequence[str],
-    mesh: DeviceMesh,
-) -> list[list[TensorValue]]:
-    """Sends each replica its rows of rank 0's ``[batch_size]`` values.
-
-    Returns one list per value, with each replica's rows on its own device,
-    in rank order.
-
-    Each broadcast is a barrier, and a rank can reach it before or after its
-    head GEMM, so the values share as few broadcasts as their dtypes allow.
-    All integers travel in one int64 matrix. ``mo.cast`` lowers to
-    ``SIMD.cast``, which widens exactly and wraps same-width casts in two's
-    complement, so a uint64 seed round-trips unchanged. The graph has no
-    bitcast, so the floats need their own matrix.
-    """
-    by_carrier: dict[DType, list[int]] = {}
-    for index, value in enumerate(values):
-        carrier = DType.int64 if value.dtype.is_integral() else value.dtype
-        by_carrier.setdefault(carrier, []).append(index)
-    placed: list[list[TensorValue]] = [[] for _ in values]
-    for carrier, members in by_carrier.items():
-        packed = F.stack(
-            [F.cast(as_tensors(values[index]), carrier) for index in members]
-        )
-        replicas = F.distributed_broadcast(packed, mesh).local_shards
-        for slot, index in enumerate(members):
-            placed[index] = [
-                as_graph_values(
-                    F.cast(
-                        F.slice_tensor(
-                            shard,
-                            [
-                                slot,
-                                (
-                                    slice(splits[rank], splits[rank + 1]),
-                                    rows[rank],
-                                ),
-                            ],
-                        ),
-                        values[index].dtype,
-                    )
-                )
-                for rank, shard in enumerate(replicas)
-            ]
-    return placed
-
-
-def _delivered_replica_logits(
-    rows: Sequence[TensorValue],
-    head_shards: Sequence[TensorValue],
-    signal_buffers: Sequence[BufferValue],
-    name: str,
-) -> list[TensorValue]:
-    """Returns each replica's float32 logits for its own normalized ``rows``.
-
-    Every device scores every replica's rows against its own vocabulary
-    shard of the head. ``allgather_rows_slice`` then hands each device only
-    its own replica's rows over the whole vocabulary. At decode widths the
-    head GEMM is bound by its weight reads, so a vocabulary shard per device
-    costs a fraction of a whole head per device. The collective needs equal
-    blocks, so each replica's rows are zero-padded to the widest replica's
-    first and cut back after.
-    """
-    lengths = [ops.shape_to_tensor([value.shape[0]]) for value in rows]
-    widest = ops.max(ops.concat(lengths), axis=0)
-    padded = []
-    for rank, value in enumerate(rows):
-        width = value.shape[1]
-        fill = ops.range(
-            0,
-            (widest - lengths[rank])[0],
-            1,
-            out_dim=f"{name}_fill_{rank}",
-            dtype=DType.int64,
-            device=value.device,
-        )
-        zero_row = ops.broadcast_to(
-            ops.constant(0, value.dtype, device=value.device), [1, width]
-        )
-        # The pad's row count is a run-time value, not a shape a broadcast
-        # can take, so the gather repeats the zero row once per fill index.
-        zeros = ops.gather(zero_row, fill * 0, axis=0)
-        padded.append(ops.concat([value, zeros]).rebind([name, width]))
-    every_row = ops.allgather(padded, signal_buffers)
-    logits = [
-        replica_rows @ shard.T
-        for replica_rows, shard in zip(every_row, head_shards, strict=True)
-    ]
-    own = ops.allgather_rows_slice(logits, signal_buffers, axis=-1)
-    return [
-        ops.slice_tensor(
-            block.rebind([name, block.shape[1]]), [slice(0, value.shape[0])]
-        ).cast(DType.float32)
-        for block, value in zip(own, rows, strict=True)
-    ]
-
-
 def _sample_next(
     sampler: DraftSampler, mesh: DeviceMesh
 ) -> Callable[[Tensor, int], Tensor]:
@@ -492,7 +366,13 @@ def _sample_next(
     return sample
 
 
-class DeepseekV41BlockTarget:
+_HiddenT = TypeVar("_HiddenT")
+"""A block verify's hidden payload, opaque to the driver."""
+
+
+class TrunkBlockTarget(
+    TapBlockTarget[_HiddenT, Batch, Tensor], Generic[_HiddenT]
+):
     """Verifies the previous drafts with the trunk over the merged window.
 
     Every prompt and draft token of the merged window runs through the
@@ -503,6 +383,9 @@ class DeepseekV41BlockTarget:
     ``num_speculative_tokens + 1`` rows of each request -- the recovered,
     the drafted, and the bonus positions -- and the taps ride to the
     proposer with the rows and positions that produced them.
+
+    The hidden payload is the model's: the trunk run and the payload it
+    builds are the two hooks a block draft overrides.
     """
 
     def __init__(
@@ -511,12 +394,8 @@ class DeepseekV41BlockTarget:
         self.target = target
         self.kv_params = kv_params
         self.takes_distributed_inputs = target.dp > 1
-        self.replica_logits = False
-        self.delivers_replica_rows = False
 
-    def __call__(
-        self, batch: SequentialBatch | BlockBatch
-    ) -> Verified[TrunkTaps]:
+    def __call__(self, batch: object) -> Verified[_HiddenT]:
         """Runs the trunk over the merged window and returns its taps."""
         assert isinstance(batch, BlockBatch)
         target = self.target
@@ -589,33 +468,43 @@ class DeepseekV41BlockTarget:
                 else None
             ),
         )
-        stream, pre = target.embed_stream(b)
-        stream, pre, taps = target.run_trunk_with_taps(b, stream, pre)
+        run = self.run_trunk(b)
+        stream = run.stream
+        pre = run.pre
+        assert isinstance(stream, Tensor)
+        assert isinstance(pre, Tensor)
         hidden = target.hidden_states(stream, pre)
         # The sampler reads a fixed block of logit rows per request, which the
         # last-K+1 gather produces; a per-row verify gathers each row's prefix.
-        if batch.verify_lengths is not None:
+        # The anchored merge parks filler behind its last row's live end, so
+        # the prefix gather reads the live ends, not the span ends.
+        if batch.verify_lengths is not None and dp > 1:
+            assert batch.data_parallel_splits is not None
+            var_h = replica_verify_prefix(
+                hidden,
+                b.row_offsets,
+                as_tensors(batch.verify_lengths),
+                as_tensors(batch.data_parallel_splits),
+                as_tensors(batch.return_n_logits),
+                target.mesh,
+                dp,
+                live_ends=b.live_ends,
+            )
+        elif batch.verify_lengths is not None:
             var_h, _ = gather_verify_prefix(
                 hidden,
                 b.row_offsets,
                 as_tensors(batch.verify_lengths),
-                as_tensors(batch.data_parallel_splits)
-                if batch.data_parallel_splits is not None
-                else None,
                 as_tensors(batch.return_n_logits),
                 target.mesh,
-                dp,
-                # The anchored merge parks filler behind its last row's live
-                # end, so the gather must read the live ends, not the span ends.
                 live_ends=b.live_ends,
             )
         elif dp > 1:
-            var_h = _dp_gather_variable_rows(
+            var_h = replica_variable_rows(
                 hidden,
                 b.row_offsets,
                 as_tensors(batch.return_n_logits),
                 target.mesh,
-                join=not self.replica_logits,
             )
         else:
             var_h, _ = gather_variable_rows(
@@ -625,18 +514,11 @@ class DeepseekV41BlockTarget:
                 target.mesh,
             )
         per_replica = (
-            _delivered_replica_logits(
-                as_graph_values(var_h.local_shards),
-                as_graph_values(target.head.weight.local_shards),
-                batch.signal_buffers,
-                "variable_logits_replica_rows",
-            )
-            if self.delivers_replica_rows
-            else [
-                as_graph_values(value)
-                for value in target.logits_per_replica(var_h).local_shards
+            [
+                as_graph_values(logits)
+                for logits in replica_logits(var_h, target.head.weight)
             ]
-            if self.replica_logits
+            if dp > 1
             else None
         )
         return Verified(
@@ -646,7 +528,7 @@ class DeepseekV41BlockTarget:
                 else as_graph_values(target.logits_all_rows(var_h))
             ),
             replica_logits=per_replica,
-            hidden=(taps, b.row_offsets, b.positions),
+            hidden=self.hidden_payload(hidden, run),
             roll_forward=(
                 self._record_lookback
                 if "lookback_history" in batch.passthrough_kv
@@ -655,6 +537,22 @@ class DeepseekV41BlockTarget:
                 else None
             ),
         )
+
+    def run_trunk(self, batch: Batch) -> TrunkRun:
+        """Runs the trunk once and returns its stream, ``pre`` and taps."""
+        target = self.target
+        stream, pre = target.embed_stream(batch)
+        stream, pre, taps = target.run_trunk_with_taps(batch, stream, pre)
+        return TrunkRun(
+            stream=stream,
+            pre=pre,
+            taps=(taps, batch.row_offsets, batch.positions),
+        )
+
+    def hidden_payload(self, hidden: Tensor, run: TrunkRun) -> _HiddenT:
+        """Names the hidden states this verify hands its proposer."""
+        del hidden
+        raise NotImplementedError
 
     def _record_lookback(self, batch: BlockBatch) -> None:
         """Records each row's lookback window for the next step to read.
@@ -718,6 +616,17 @@ class DeepseekV41BlockTarget:
         )
 
 
+class DeepseekV41BlockTarget(TrunkBlockTarget[TrunkTaps]):
+    """The DSpark pairing's verify: the trunk's taps, rows and positions."""
+
+    def hidden_payload(self, hidden: Tensor, run: TrunkRun) -> TrunkTaps:
+        """Names the trunk's taps, rows and positions for the proposer."""
+        del hidden
+        taps = run.taps
+        assert isinstance(taps, tuple)
+        return taps
+
+
 def _record_lookback_buffer(batch: BlockBatch) -> None:
     """Records each row's window in a bare MEF's history buffer input.
 
@@ -752,6 +661,7 @@ class DSparkDeepseekV41Proposer:
 
     samples_from_anchor = True
     supports_zero_draft_rows = False
+    draft_cache = DraftCache.OWN
 
     def __init__(
         self,
@@ -759,9 +669,6 @@ class DSparkDeepseekV41Proposer:
         target: DeepseekV41,
         config: DeepseekV41Config,
         *,
-        per_replica_head: bool = False,
-        per_replica_probs: bool = False,
-        delivers_replica_rows: bool = False,
         scores: bool = False,
         head_scores: bool = False,
     ) -> None:
@@ -770,7 +677,7 @@ class DSparkDeepseekV41Proposer:
                 "DeepSeek-V4.1 DSpark needs dspark_noise_token_id to fill "
                 "the draft block"
             )
-        if per_replica_head and scores and head_scores:
+        if drafter.data_parallel_degree > 1 and scores and head_scores:
             raise ValueError(
                 "the per-replica draft head scores head-free only; use "
                 "--draft-score-source head_free"
@@ -778,9 +685,6 @@ class DSparkDeepseekV41Proposer:
         self.drafter = drafter
         self.target = target
         self.config = config
-        self.per_replica_head = per_replica_head
-        self.per_replica_probs = per_replica_probs
-        self.delivers_replica_rows = delivers_replica_rows
         self.mesh = drafter.mesh
         self.block_size = config.dspark_block_size
         self.mask_token_id = config.dspark_noise_token_id
@@ -788,13 +692,6 @@ class DSparkDeepseekV41Proposer:
         # so the drafter's stage weights replicate and the proposer slices
         # the block per replica instead of broadcasting it.
         self.dp = drafter.data_parallel_degree
-        # The vocab-parallel draft is the data-parallel route: each rank
-        # drafts over its own vocab shard of the trunk's lm_head and only
-        # the per-row ``(max, index)`` winners cross the mesh. The joined
-        # head (which allgathers the bf16 logits onto rank 0 and
-        # broadcasts them back as float32) stays as the greedy head's
-        # tensor-parallel route.
-        self.vocab_parallel_draft = self.dp > 1
         # The scores ride beside the drafts, from the mounted head or
         # head-free off the drafter's own biased logits; a head build runs
         # none of the head-free vocabulary work.
@@ -854,11 +751,10 @@ class DSparkDeepseekV41Proposer:
         """
 
         def embed(sharded_ids: Tensor) -> Tensor:
-            # One allgather reconstitutes the global block in rank order --
-            # global request order by construction of the splits -- so the
-            # vocab-sharded gather all-reduces while every rank still
-            # holds the same rows.
-            full = F.allgather(sharded_ids, tensor_axis=0)
+            # The global block in rank order -- global request order by
+            # construction of the splits -- so the vocab-sharded gather
+            # all-reduces while every rank still holds the same rows.
+            full = gather_replica_rows(sharded_ids)
             hidden = self.target.embed(full)
             k = self.block_size
             shards = []
@@ -888,6 +784,7 @@ class DSparkDeepseekV41Proposer:
         embeds: list[TensorValue],
         offsets: list[TensorValue],
         block_kv: list[UpstreamPagedCacheValues],
+        state: BlockState | None = None,
     ) -> Tensor:
         """Runs the DSpark stages over each request's draft block.
 
@@ -898,7 +795,10 @@ class DSparkDeepseekV41Proposer:
         the ids, offsets and windows carry per-rank rows, and the embed
         runs on the full replicated batch first (the vocab-sharded gather
         all-reduces while every rank still holds the same rows).
+        ``state`` is unused: this proposer's ``materialize`` returns
+        ``None``.
         """
+        del state
         if self.dp == 1:
             ids = F.distributed_broadcast(as_tensors(embeds[0]), self.mesh)
             block_offsets = F.distributed_broadcast(
@@ -964,6 +864,7 @@ class DSparkDeepseekV41Proposer:
         block_hs: Tensor,
         accepted: Accepted,
         sampler: DraftSampler,
+        state: BlockState | None = None,
     ) -> TensorValue | tuple[TensorValue, ...]:
         """Turns the block's hidden states into draft tokens, one at a time.
 
@@ -972,52 +873,17 @@ class DSparkDeepseekV41Proposer:
         ``logit(q_max)`` read off the drafter's own biased logits. The
         driver unpacks and pads each beside the drafts.
         """
+        del state
         block_hs = as_tensors(block_hs)
-        if self.dp > 1 and self.per_replica_head:
+        if self.dp > 1:
             return self._replica_head(batch, block_hs, accepted, sampler)
         # The committed anchors arrive on rank 0 (the accept runs there),
         # so stage them onto the mesh where the serial loop and the
-        # replicated Markov head live. Under data parallelism the block
-        # rows are sharded, so one allgather reconstitutes the global batch
-        # in rank order -- global request order by construction of the
-        # splits -- before the head runs, the trunk's own ``logits``
-        # pattern.
-        if self.dp > 1 and block_hs.is_distributed:
-            block_hs = F.allgather(block_hs, tensor_axis=0)
+        # replicated Markov head live.
         anchors = F.distributed_broadcast(
             as_tensors(accepted.next_tokens), self.mesh
         )
         greedy = type(sampler) is ArgmaxDraftSampler
-        if greedy and self.vocab_parallel_draft:
-            # Every rank already holds the whole batch's hidden rows and
-            # its own vocab shard of the head, so the greedy loop runs
-            # vocab-parallel and exchanges only each row's per-shard
-            # winner -- not the ``[b * block_size, vocab]`` float32 logits
-            # the joined head would broadcast to every rank.
-            drawn = self.drafter.draft_vocab_parallel(
-                block_hs,
-                self.target.head.weight,
-                anchors,
-                with_scores=self.head_free_scores,
-            )
-            if not self.confidence_outputs:
-                assert not isinstance(drawn, tuple)
-                return as_graph_values(_to_lead(drawn))
-            if self.head_free_scores:
-                assert isinstance(drawn, tuple)
-                drafts, scores = drawn
-            else:
-                # The head runs on the mesh like its hidden states, so the
-                # drafts re-stage the way the anchors did.
-                assert not isinstance(drawn, tuple)
-                drafts = F.distributed_broadcast(drawn, self.mesh)
-                scores = self.drafter.confidence_scores(
-                    block_hs, anchors, drafts
-                )
-            return (
-                as_graph_values(_to_lead(drafts)),
-                as_graph_values(_to_lead(scores)),
-            )
         # The joined head's logits land on rank 0 (its allgather takes
         # rank 0's copy), so they are re-staged onto the mesh too.
         logits = F.distributed_broadcast(
@@ -1060,23 +926,9 @@ class DSparkDeepseekV41Proposer:
         With head-free scores declared, each replica scores its drafts off
         its own biased logits and the scores come back beside the drafts.
         """
-        assert batch.data_parallel_splits is not None
-        splits = as_tensors(batch.data_parallel_splits)
         rows = [f"dspark_head_rows_{rank}" for rank in range(self.dp)]
-        values = [accepted.next_tokens]
-        if isinstance(sampler, SampledDraftSampler):
-            values.extend(sampler.row_parameters)
-        anchors, *parameters = _replica_rows(values, splits, rows, self.mesh)
-        samplers: Sequence[DraftSampler] = (
-            sampler.split_placed(
-                [
-                    DraftRowParameters(*subset)
-                    for subset in zip(*parameters, strict=True)
-                ],
-                rows,
-            )
-            if isinstance(sampler, SampledDraftSampler)
-            else [sampler] * self.dp
+        (anchors,), samplers = replica_samplers(
+            sampler, [accepted.next_tokens], batch, "dspark_head_rows", rows
         )
         # Module is a pytree: each local view keeps the same code and
         # selects that rank's parameter shards, without copying weights.
@@ -1092,35 +944,13 @@ class DSparkDeepseekV41Proposer:
             )
             for rank in range(self.dp)
         ]
-        replica_logits = (
-            as_tensors(
-                _delivered_replica_logits(
-                    [
-                        as_graph_values(view.norm(shard))
-                        for view, shard in zip(
-                            views, hidden.local_shards, strict=True
-                        )
-                    ],
-                    as_graph_values(self.target.head.weight.local_shards),
-                    batch.signal_buffers,
-                    "dspark_head_replica_rows",
-                )
-            )
-            if self.delivers_replica_rows
-            else [
-                view.logits(shard, weight)
-                for view, shard, weight in zip(
-                    views,
-                    hidden.local_shards,
-                    self.target.replicated_head_weight().local_shards,
-                    strict=True,
-                )
-            ]
+        per_replica = replica_logits(
+            self.drafter.norm(hidden), self.target.head.weight
         )
         drafted = []
         scored = []
         for local, logits, local_anchor, local_sampler in zip(
-            views, replica_logits, anchors, samplers, strict=True
+            views, per_replica, anchors, samplers, strict=True
         ):
             greedy = type(local_sampler) is ArgmaxDraftSampler
             local_ids, biased = local.draft(
@@ -1143,29 +973,26 @@ class DSparkDeepseekV41Proposer:
                 for local in samplers
                 if isinstance(local, SampledDraftSampler)
             ]
-            if self.per_replica_probs:
-                sampler.adopt_replica_distributions(
-                    [
-                        value.rebind(
-                            [draft_probs_rows_name(rank), *value.shape[1:]]
-                        )
-                        for rank, value in enumerate(distributions)
-                    ]
-                )
-            else:
-                sampler.adopt_distributions(
-                    ops.allgather(distributions, batch.signal_buffers)[0]
-                )
+            sampler.adopt_replica_distributions(
+                [
+                    value.rebind(
+                        [draft_probs_rows_name(rank), *value.shape[1:]]
+                    )
+                    for rank, value in enumerate(distributions)
+                ]
+            )
         block: list[Dim | int] = [
             accepted.next_tokens.shape[0],
             self.block_size,
         ]
-        drafts = ops.allgather(drafted, batch.signal_buffers)[0].rebind(block)
+        drafts = join_replica_rows(
+            drafted, batch.devices, batch.signal_buffers
+        ).rebind(block)
         if not scored:
             return drafts
-        return drafts, ops.allgather(scored, batch.signal_buffers)[0].rebind(
-            block
-        )
+        return drafts, join_replica_rows(
+            scored, batch.devices, batch.signal_buffers
+        ).rebind(block)
 
 
 def verify(
@@ -1200,15 +1027,10 @@ def block_proposer(
     assert isinstance(verify, DeepseekV41BlockTarget)
     assert isinstance(draft, DSparkDrafter)
     assert isinstance(draft_config, DeepseekV41Config)
-    verify.replica_logits = speculative.draft_probs_layout == "replica"
-    verify.delivers_replica_rows = speculative.logits_delivery == "replica"
     return DSparkDeepseekV41Proposer(
         draft,
         verify.target,
         draft_config,
-        per_replica_head=speculative.draft_head_parallelism == "replica",
-        per_replica_probs=verify.replica_logits,
-        delivers_replica_rows=verify.delivers_replica_rows,
         scores=speculative.per_row_verify,
         head_scores=speculative.draft_score_source == "head",
     )
@@ -1263,14 +1085,6 @@ def _takes_vision_inputs(target_config: Any) -> bool:
     )
 
 
-def _takes_prefill_rows(target_config: Any) -> bool:
-    """Returns whether the DSpark verify commits a prefill row.
-
-    Only the data-parallel (DEP) layout takes one.
-    """
-    return target_config.data_parallel_degree > 1
-
-
 ADAPTER = TargetAdapter(
     primary_kv=WINDOW_LEAF,
     verify=verify,
@@ -1285,11 +1099,14 @@ ADAPTER = TargetAdapter(
     trailing_input_tree=trailing_input_tree,
     batch_trailing_buffers=batch_trailing_buffers,
     extra=extra,
-    verify_takes_prefill_rows=_takes_prefill_rows,
+    verify_takes_prefill_rows=always_takes_prefill_rows,
     # The only recurrent leaf is the Engram lookback history, which
     # `_record_lookback` writes from each row's own length: a prompt row's
     # window ends at its last real token, its drafts zeroed by the accept.
     verify_commits_long_rows=True,
     per_row_verify_methods=frozenset({"dspark"}),
     head_score_methods=frozenset({"dspark"}),
+    # The trunk serves both of its block pairings; its config reads this
+    # answer when it sizes the draft rows.
+    served_spec_methods=frozenset({"dspark", "dfly"}),
 )

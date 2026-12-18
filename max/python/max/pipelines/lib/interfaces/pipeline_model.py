@@ -95,6 +95,7 @@ from transformers import AutoConfig
 from typing_extensions import TypeVar
 
 if TYPE_CHECKING:
+    from max.pipelines.lib.arch_lookup import SupportedArchitecture
     from max.pipelines.lib.config import PipelineConfig
     from max.pipelines.lib.memory_plan import MemoryPlan
 
@@ -445,8 +446,8 @@ class UnifiedEagleOutputs(ModelOutputs):
     ``[batch_size, num_speculative_tokens, vocab_size]``. Only populated when
     the graph was built with ``draft_proposal="sampled"``."""
     next_draft_probs_replicas: list[Buffer] | None = None
-    """The same distributions under ``draft_probs_layout="replica"``: one
-    tensor per data-parallel replica, holding its rows on its own device."""
+    """The same distributions for a block draft under data parallelism: one
+    tensor per replica, holding its rows on its own device."""
 
     # HACK: These are required to inherit from ModelOutputs but are unused
     # for UnifiedEagleOutputs!
@@ -464,8 +465,8 @@ class UnifiedEagleOutputs(ModelOutputs):
         ``(num_accepted_draft_tokens, next_tokens, next_draft_tokens)``,
         then ``skip`` confidence outputs a score-on export emits, then
         under ``draft_proposal="sampled"`` the distributions: one tensor,
-        or one per replica (always more than one) under
-        ``draft_probs_layout="replica"``.
+        or one per replica (always more than one) for a block draft under
+        data parallelism.
 
         Raises:
             RuntimeError: If there are fewer than three buffers.
@@ -506,7 +507,7 @@ class UnifiedSpecDecodeInputs(ModelInputs):
     exactly when the compiled graph declares it (``draft_proposal="sampled"``),
     so the tail packs it whenever it is present."""
     draft_probs_replicas: list[Buffer] | None = None
-    """``draft_probs_full`` under ``draft_probs_layout="replica"``: each
+    """``draft_probs_full`` for a block draft under data parallelism: each
     replica's rows on its own device, packed in its place."""
     seed: Buffer | None = None
     temperature: Buffer | None = None
@@ -559,11 +560,16 @@ class UnifiedSpecDecodeInputs(ModelInputs):
         and passes over any group :attr:`spec` leaves out.
 
         Raises:
-            ValueError: If :attr:`spec` declares the per-row verify inputs,
-                which this pipeline never feeds.
+            ValueError: If :attr:`spec` declares watermark or per-row verify
+                inputs, which this pipeline never feeds.
         """
         spec = self.spec
         assert spec is not None, "the batch processor sets the graph's spec"
+        if spec.watermark is not None:
+            raise ValueError(
+                "speculative.watermark is not served by MAX Serve's speculative"
+                " pipeline because it does not supply the watermark inputs"
+            )
         if spec.include_per_row_verify:
             raise ValueError(
                 "per_row_verify is not served by MAX Serve's speculative"
@@ -1209,6 +1215,51 @@ class PipelineModel(
             f"{type(self).__qualname__} must implement `graph_specs`."
         )
 
+    @classmethod
+    def registers_decoder_graph(cls) -> bool:
+        """Returns whether loading registers a decoder graph by role.
+
+        ``max export`` reads the decoder from :attr:`compiled_modules`, which
+        :meth:`load_graphs` fills from :meth:`graph_specs`, so it can't
+        export a model that compiles its graphs any other way.
+        """
+        return cls.graph_specs is not PipelineModel.graph_specs
+
+    @classmethod
+    def names_decoder_weights(
+        cls, config: PipelineConfig, arch: SupportedArchitecture
+    ) -> bool:
+        """Returns whether loading *config* names the decoder's weights.
+
+        ``max export`` records the names in :attr:`weight_naming`, and the
+        Mach engine loads the decoder's checkpoint weights by them. A model
+        whose loading fills :attr:`weight_naming` overrides this.
+
+        Args:
+            config: The resolved config.
+            arch: The architecture *config* runs, whose pipeline model this
+                is.
+        """
+        del config, arch
+        return False
+
+    @classmethod
+    def deployment_architecture(
+        cls, config: PipelineConfig, arch: SupportedArchitecture
+    ) -> SupportedArchitecture:
+        """Returns the architecture whose deployment config *config* runs.
+
+        A model that fuses another's graphs overrides this with the one that
+        sets its parallelism, such as speculative decoding's target.
+
+        Args:
+            config: The resolved config.
+            arch: The architecture *config* runs, whose pipeline model this
+                is.
+        """
+        del config
+        return arch
+
     def vision_metadata(self) -> VisionMetadata | None:
         """Returns this model's media layout and prompt-run tokens.
 
@@ -1612,6 +1663,19 @@ class GraphPipelineModelWithKVCache(
     ) -> None:
         """Initializes EP/NVSHMEM or other distributed runtime (no-op by default)."""
         del session, model_config
+
+    @classmethod
+    def registers_decoder_graph(cls) -> bool:
+        """Returns whether loading registers a decoder graph by role.
+
+        A subclass that overrides :meth:`_build_graph_for_compile` loads
+        through :meth:`load_model`, which registers nothing.
+        """
+        return (
+            super().registers_decoder_graph()
+            and cls._build_graph_for_compile
+            is GraphPipelineModelWithKVCache._build_graph_for_compile
+        )
 
     def _build_graph_for_compile(
         self,

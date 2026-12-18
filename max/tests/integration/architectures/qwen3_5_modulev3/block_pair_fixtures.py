@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import NonCallableMock, patch
 
 from beam_dflash2_fixtures import fake_weights
@@ -66,6 +67,15 @@ VOCAB = 512
 MAX_LENGTH = 128
 FusedGraph = StagedGraph[..., Mapping[str, object]]
 
+TargetConfigBuilder = Callable[..., Any]
+"""Builds the target's config from the pipeline config, at ``MAX_LENGTH``."""
+
+TargetDecoderBuilder = Callable[[Any], Module[Any, Any]]
+"""Builds the target's decoder module from its finalized config."""
+
+LoadContextHook = Callable[[Any, PipelineConfig], Any]
+"""Completes a target's config from its load context, before it finalizes."""
+
 
 def target_hf_config(
     *, hidden_size: int = HIDDEN, vocab_size: int = VOCAB
@@ -88,6 +98,32 @@ def target_hf_config(
         rope_theta=10000.0,
         rms_norm_eps=1e-6,
         tie_word_embeddings=False,
+    )
+
+
+def tiny_dflash2_checkpoint() -> PretrainedConfig:
+    """The DFlash2 drafter's config, at the tiny fixture's widths."""
+    return PretrainedConfig(
+        hidden_size=HIDDEN,
+        vocab_size=VOCAB,
+        num_hidden_layers=1,
+        num_target_layers=2,
+        head_dim=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        intermediate_size=512,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        sliding_window=2048,
+        dflash_config={
+            "block_size": 4,
+            "target_layer_ids": [0, 1],
+            "mask_token_id": VOCAB - 1,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 16,
+            "selector_top_k": 4,
+        },
     )
 
 
@@ -177,13 +213,19 @@ class BlockPair:
         )
 
     def build_module(
-        self, *, checkpoint: Weights | None = None
+        self,
+        *,
+        checkpoint: Weights | None = None,
+        target_config_builder: TargetConfigBuilder = Qwen3_5Config.initialize,
+        target_decoder_builder: TargetDecoderBuilder = Qwen3_5Decoder,
+        load_context_hook: LoadContextHook | None = None,
+        n_devices: int = 1,
     ) -> _SpecDecodeModule:
         pc = self.config
         pairing = _Pairing.from_pipeline_config(pc)
         registration = pairing.draft.draft
         assert registration is not None and pc.speculative is not None
-        target = Qwen3_5Config.initialize(pc, max_seq_len=MAX_LENGTH)
+        target = target_config_builder(pc, max_seq_len=MAX_LENGTH)
         kv_tree = _kv_tree(pc, pairing, target.kv_params)
         draft_config = registration.configure(
             NonCallableMock(
@@ -191,6 +233,7 @@ class BlockPair:
                 pipeline_config=pc,
                 kv_params=kv_tree.children["draft"],
                 weights=checkpoint,
+                max_seq_len=MAX_LENGTH,
             ),
             {},
         )
@@ -200,6 +243,10 @@ class BlockPair:
             pc.speculative, draft_config, hf.get_text_config(), reads.layer_ids
         )
         target.kv_params = kv_tree.child("target", MultiKVCacheParams)
+        if load_context_hook is not None:
+            # A target that completes its config from the load context, such
+            # as one capturing replay inputs, does so before it finalizes.
+            target = load_context_hook(target, pc)
         target.finalize(
             hf,
             {},
@@ -207,11 +254,11 @@ class BlockPair:
                 ReturnLogits.VARIABLE, reads.mode, reads.layer_ids
             ),
         )
-        mesh = device_mesh([CPU()], 1)
+        mesh = device_mesh([CPU() for _ in range(n_devices)], 1)
         draft_cls = pairing.draft.modules[GraphRole.DRAFT]
         assert issubclass(draft_cls, Module)
         with F.lazy(), default_dtype(DType.bfloat16), default_device(mesh):
-            decoder = Qwen3_5Decoder(target)
+            decoder = target_decoder_builder(target)
             drafter = construct_module(draft_cls, draft_config, mesh)
             _share_target_slots(
                 _Modules(decoder, target, drafter, draft_config, reads.mode, {})

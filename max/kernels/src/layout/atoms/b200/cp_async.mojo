@@ -29,6 +29,7 @@ from layout.atoms.b200.cp_async import CpAsyncBulk, TmaEngine
 
 from layout import ImmTileTensor, MutTileTensor
 from layout.atoms import Arrives, HasBarrier, TransferAtom, vector_map
+from layout.atoms.engine_ids import ENGINE_TMA
 from layout.atoms.mbarrier import (
     MBarrierExpectTx,
     MBarrierRef,
@@ -56,6 +57,9 @@ struct TmaArrivals(Arrives):
 struct TmaEngine(HasBarrier):
     """The Tensor Memory Accelerator, which runs bulk copies. Its copies
     complete out of order, as transaction bytes on an mbarrier."""
+
+    comptime ID = ENGINE_TMA
+    """This engine's id in the atom catalogs' rows."""
 
     comptime in_order = False
     """Copies may complete in any order."""
@@ -92,13 +96,14 @@ struct CpAsyncBulk[dt: DType, bytes: Int, barrier_origin: MutOrigin](
     comptime DstEngine = DefaultEngine[element_width=1]
     """The engine of the memory the instruction writes."""
     comptime src_map = vector_map(
-        Self.bytes // size_of[Self.dt](), size_of[Self.dt]()
+        Self.bytes // size_of[Self.dt](), size_of[Self.dt](), align=16
     )
-    """Where each index reads the source."""
+    """Where each index reads the source: any 16-byte aligned address."""
     comptime dst_map = vector_map(
-        Self.bytes // size_of[Self.dt](), size_of[Self.dt]()
+        Self.bytes // size_of[Self.dt](), size_of[Self.dt](), align=16
     )
-    """Where each index writes the destination."""
+    """Where each index writes the destination: any 16-byte aligned
+    address."""
 
     var barrier: MBarrierRef[Self.barrier_origin]
     """The mbarrier the copy's bytes arrive on."""

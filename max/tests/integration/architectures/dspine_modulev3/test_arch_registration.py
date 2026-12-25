@@ -82,7 +82,7 @@ _UNREGISTERED_CONFIG_JSON = (
 ).read_text()
 _SIBLING_CONFIG_JSON = (
     Path(__file__).parents[1]
-    / "dflash2_qwen3_5/testdata/zlab_dflash2_config.json"
+    / "dflash2_qwen3_5_modulev3/testdata/zlab_dflash2_config.json"
 ).read_text()
 _CONFIG = AutoConfig.for_model(**json.loads(_CONFIG_JSON))
 _DRAFT = _CONFIG.architectures[0]
@@ -720,7 +720,7 @@ def test_registered_eagle_draft_mismatch_raises_only_for_named_targets(
 
 
 def test_registered_draft_requires_the_serving_variant_to_pair() -> None:
-    target = "LagunaForCausalLM"
+    target = "MambaForCausalLM"
     with pytest.raises(
         ValueError,
         match=rf"Target {target} does not build a fused module for 'dspine'",

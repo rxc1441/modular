@@ -22,8 +22,12 @@ SF_VECTOR_SIZE (32) consecutive elements.
 from std.math import ceildiv
 from std.memory import bitcast
 from max.gpu import block_idx, thread_idx, grid_dim, block_dim
-from max.gpu.host import DeviceContext, GridBlockLaunchConfig, get_gpu_target
-from max.gpu.host.info import get_gpu_info
+from max.gpu.host import (
+    DeviceContext,
+    GridBlockLaunchConfig,
+    default_accelerator,
+)
+from max.gpu.host.info import default_accelerator
 from max.gpu.primitives.grid_controls import PDL, PDLLevel, pdl_launch_config
 from std.utils import StaticTuple
 from max.gpu import MAX_THREADS_PER_BLOCK_METADATA
@@ -180,7 +184,7 @@ def dequant_mxfp4[
         "num_cols must be a multiple of ELEMENTS_PER_THREAD (8)",
     )
     comptime num_max_threads = 512
-    comptime _gpu = get_gpu_info()
+    comptime _gpu = default_accelerator().gpu_info()
     comptime num_SMs = _gpu.sm_count
 
     var num_col_threads = ceildiv(num_cols, ELEMENTS_PER_THREAD)
@@ -313,10 +317,10 @@ def _cast_bf16_to_fp8_unit_scales_kernel[
     """
     comptime UNIT_E8M0 = bitcast[.float8_e8m0fnu](UInt8(127))
     comptime bf16_width = simd_width_of[
-        DType.bfloat16, target=get_gpu_target()
+        DType.bfloat16, target=default_accelerator()
     ]()
     comptime fp8_width = simd_width_of[
-        DType.float8_e4m3fn, target=get_gpu_target()
+        DType.float8_e4m3fn, target=default_accelerator()
     ]()
     comptime CHUNK = max(bf16_width, fp8_width)
     comptime assert (

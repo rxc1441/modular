@@ -25,7 +25,7 @@ that must agree, and where each lives, are listed in the following table.
 | String | Where | Must equal |
 |---|---|---|
 | `"opencl"` (API name) | `driver_plugins` of `opencl_toolchain_impl` in `bazel/toolchain/BUILD.bazel` | `GPUInfo.api` (`INTEL_ARC_B580`, `POCL_CPU` and `INTEL_CPU` in `max/mojo/max/_plugin/opencl/targets.mojo`), `name@` in the `MODULAR_DRIVER_PLUGINS` `env` entries of `Target/BUILD.bazel`, the driver's `api` property (`M_driver_property` in `Target/lib/OpenCLDriver/M_driver_driver.cpp`) |
-| `"opencl"` (hooks name) | `stdlib_plugin` of `_bmg_g21_target`, `_pocl_cpu_target` and `_intel_cpu_target` in `targets.mojo` | `OpenCLPlugin.name` in `max/mojo/max/_plugin/opencl/std_plugin.mojo` |
+| `"opencl"` (hooks name) | `stdlib_plugin` of `INTEL_ARC_B580`, `POCL_CPU` and `INTEL_CPU` in `targets.mojo` | `OpenCLPlugin.name` in `max/mojo/max/_plugin/opencl/std_plugin.mojo` |
 | `"bmg-g21"`, `"intel-cpu"`, `"pocl-cpu"` | `classify` in `Target/lib/OpenCLDriver/Arch.cpp` | `GPUInfo.arch_name` (`INTEL_ARC_B580`, `POCL_CPU` and `INTEL_CPU` in `targets.mojo`), the target `arch`, and the `local_defines` select in `Target/BUILD.bazel` |
 | `"opencl:<arch>"` | `copts` of the `opencl_*_copts_toolchain_impl` targets in `bazel/toolchain/BUILD.bazel` | `OpenCLTargetCollection.normalize_target_arch` in `targets.mojo`, which strips only `opencl:` |
 
@@ -224,10 +224,12 @@ custom messages. See the
 
 ## Step 6: driver hooks and the first kernel
 
-Unchanged: `OpenCLMaxPluginHooks` (`max/mojo/max/_plugin/opencl/__init__.mojo`)
-overrides none of the driver hooks, because the driver takes only the grid and
-block of a launch. The first kernels (M4) run on every device:
-`max/test/opencl_vector_add.mojo`, `opencl_block_reduce.mojo`,
+`OpenCLMaxPluginHooks` (`max/mojo/max/_plugin/opencl/__init__.mojo`) implements
+the three launch members that
+[execution config](../../docs/bring-up.md#execution-config) describes. The
+driver takes only the grid and block of a launch, so `_normalize_config` raises
+for launch attributes and for dynamic shared memory. The first kernels (M4) run
+on every device: `max/test/opencl_vector_add.mojo`, `opencl_block_reduce.mojo`,
 `opencl_kernel_args.mojo` and `opencl_struct_args.mojo`, except
 `opencl_struct_args.mojo` on the Intel CPU (see the
 [known issues section in the SPIR-V doc](spirv.md#known-issues)). On macOS they
@@ -250,7 +252,7 @@ As in the
 [hardware tests of the bring-up workflow](../../docs/bring-up.md#hardware-tests),
 with these differences:
 
-- The eight Mojo device tests (`max/test/BUILD.bazel`) are tagged `local`,
+- The Mojo device tests (`max/test/BUILD.bazel`) are tagged `local`,
   `no-remote`, `no-sandbox` and `manual`, and so are the C++ tests that reach
   a runtime.
 - The [negative control](../README.md#negative-control) must fail on every

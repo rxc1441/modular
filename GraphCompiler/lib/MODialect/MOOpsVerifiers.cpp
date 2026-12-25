@@ -1574,6 +1574,36 @@ LogicalResult PureAllReduceSumOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// SignalBuffersCreateOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult SignalBuffersCreateOp::verify() {
+  auto buffers = getBuffers();
+  if (buffers.empty())
+    return emitOpError("must create at least one signal buffer");
+
+  llvm::SmallDenseSet<DeviceRefAttr> devices;
+  for (Value buffer : buffers) {
+    TensorType type = castFromTensorLike(buffer.getType());
+    std::optional<int64_t> size = type.getNumElements();
+    if (type.getDtype() != DType::ui8 || type.getRank() != 1 || !size)
+      return emitOpError("signal buffers must be static rank-1 ui8 buffers");
+    // Initialization writes the Lamport region at a fixed offset.
+    if (*size != kNumBytes)
+      return emitOpError() << "signal buffers must be " << kNumBytes
+                           << " bytes, but got " << *size;
+
+    DeviceRefAttr device = type.getDeviceRef();
+    if (!device)
+      return emitOpError("signal buffers must be on a known device");
+    if (!devices.insert(device).second)
+      return emitOpError() << "creates more than one signal buffer on "
+                           << device;
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // BundledExpandOp
 //===----------------------------------------------------------------------===//
 
@@ -2316,34 +2346,45 @@ LogicalResult Composite::DistributedMatmulReduceScatterSumOp::verify() {
 // AllGatherOp
 //===----------------------------------------------------------------------===//
 
-LogicalResult AllGatherOp::verify() {
-  auto outputs = getOutputs();
-  auto inputs = getInputs();
-  auto signalBuffers = getSignalBuffers();
-
-  if (signalBuffers.size() != inputs.size())
-    return emitError(
-        llvm::formatv("number of signal buffers should match number of inputs. "
-                      "Expected {0} signal buffers but got {1}",
-                      inputs.size(), signalBuffers.size()));
+// Shared by AllGatherOp and PureAllGatherOp.
+static LogicalResult verifyAllGatherInputs(auto op) {
+  auto outputs = op.getOutputs();
+  auto inputs = op.getInputs();
 
   int64_t numInputs = inputs.size();
-  int64_t groupSize = getGroupSize();
+  int64_t groupSize = op.getGroupSize();
   if (groupSize < 1)
-    return emitError("group_size must be at least 1");
+    return op.emitError("group_size must be at least 1");
   if (numInputs % groupSize != 0)
-    return emitError(llvm::formatv(
+    return op.emitError(llvm::formatv(
         "group_size must evenly divide the number of inputs ({0}), but got {1}",
         numInputs, groupSize));
 
   int64_t expectedOutputs = numInputs * groupSize;
   if (static_cast<int64_t>(outputs.size()) != expectedOutputs)
-    return emitError(llvm::formatv(
+    return op.emitError(llvm::formatv(
         "number of outputs must be num_inputs * group_size for all-gather; "
         "expected {0} outputs, found {1} (num_inputs={2}, group_size={3})",
         expectedOutputs, outputs.size(), inputs.size(), groupSize));
   return success();
 }
+
+LogicalResult AllGatherOp::verify() {
+  auto inputs = getInputs();
+  auto signalBuffers = getSignalBuffers();
+  if (signalBuffers.size() != inputs.size())
+    return emitError(
+        llvm::formatv("number of signal buffers should match number of inputs. "
+                      "Expected {0} signal buffers but got {1}",
+                      inputs.size(), signalBuffers.size()));
+  return verifyAllGatherInputs(*this);
+}
+
+//===----------------------------------------------------------------------===//
+// PureAllGatherOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult PureAllGatherOp::verify() { return verifyAllGatherInputs(*this); }
 
 //===----------------------------------------------------------------------===//
 // AllGatherConcatOp

@@ -198,6 +198,13 @@ def ParamListTabulateAttr : DialectAttribute<(attr
   TypedAttr:$generator
 )>;
 
+def TypeTreeRecAttr : DialectAttribute<(attr
+  Type:$type,
+  TypedAttr:$trait,
+  TypedAttr:$step,
+  TypedAttr:$node
+)>;
+
 def ParamListSizeAttr : DialectAttribute<(attr
   ConcreteType<"IndexType">:$type,
   TypedAttr:$paramList
@@ -318,6 +325,11 @@ def WrappedParamOperatorAttr : DialectAttribute<(attr
 )>;
 
 def ParamIdenticalAttr : DialectAttribute<(attr
+  TypedAttrArray:$operands
+)>;
+
+def PropositionChainAttr : DialectAttribute<(attr
+  EnumAttr<"PropositionChainKind">:$kind,
   TypedAttrArray:$operands
 )>;
 
@@ -612,6 +624,15 @@ def SIMDSplatAttr : DialectAttribute<(attr
   TypedAttr:$arg, ConcreteType<"SIMDType">:$type
 )>;
 
+def StructFieldDefaultAttr : DialectAttribute<(attr
+  TypedAttr:$typeValue, TypedAttr:$fieldIndex, Type:$type
+)>;
+
+def StructFieldHasDefaultAttr : DialectAttribute<(attr
+  TypedAttr:$typeValue, TypedAttr:$fieldIndex,
+  ConcreteType<"IntegerType">:$type
+)>;
+
 def KGENDialectAttributes : DialectAttributes<"kgen"> {
   let elems = [
     ConstraintAttr,
@@ -697,7 +718,11 @@ def KGENDialectAttributes : DialectAttributes<"kgen"> {
     GetAnnotationValueAttr,
     GetAnnotationTypeAttr,
     UntaggedUnionAttr,
-    ParamsBindingArrayAttr
+    ParamsBindingArrayAttr,
+    TypeTreeRecAttr,
+    PropositionChainAttr,
+    StructFieldDefaultAttr,
+    StructFieldHasDefaultAttr
   ];
 }
 

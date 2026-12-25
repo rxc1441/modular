@@ -33,7 +33,7 @@ from max.pipelines.architectures.deepseekV2.model_config import (
 from max.pipelines.architectures.deepseekV41.model_config import (
     DeepseekV41Config,
 )
-from max.pipelines.architectures.gemma4.model_config import (
+from max.pipelines.architectures.gemma4_modulev3.model_config import (
     Gemma4ForConditionalGenerationConfig,
 )
 from max.pipelines.architectures.gemma_common.model_config import Gemma3Config
@@ -93,7 +93,7 @@ CASES = [
     (Gemma3Config.construct_kv_params, "gemma3", True, 5_767_168, 4727, {}),
     (
         Gemma4ForConditionalGenerationConfig.construct_kv_params,
-        "gemma4",
+        "gemma4_modulev3",
         False,
         104_857_600,
         260,

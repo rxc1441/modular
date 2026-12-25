@@ -16,7 +16,7 @@ from max.gpu.primitives.grid_controls import (
     launch_dependent_grids,
     wait_on_dependent_grids,
 )
-from max.gpu.host import get_gpu_target
+from max.gpu.host.info import A100, H100
 from max.gpu.host.compile import _compile_code
 
 
@@ -37,15 +37,15 @@ def test_grid_control_primitives() raises:
     print(
         _compile_code[
             control_dep_grids_kernel,
-            emission_kind="asm",
-            target=get_gpu_target["sm_90"](),
+            emission_kind=.asm,
+            target=H100,
         ]()
     )
     print(
         _compile_code[
             control_dep_grids_kernel,
-            emission_kind="asm",
-            target=get_gpu_target["sm_90a"](),
+            emission_kind=.asm,
+            target=H100,
         ]()
     )
 
@@ -64,8 +64,8 @@ def test_grid_control_primitives_context() raises:
     print(
         _compile_code[
             control_dep_grids_kernel_context,
-            emission_kind="asm",
-            target=get_gpu_target["sm_90a"](),
+            emission_kind=.asm,
+            target=H100,
         ]()
     )
 
@@ -80,8 +80,8 @@ def test_grid_control_primitives_sm80() raises:
     print(
         _compile_code[
             control_dep_grids_kernel,
-            emission_kind="asm",
-            target=get_gpu_target["sm_80"](),
+            emission_kind=.asm,
+            target=A100,
         ]()
     )
 

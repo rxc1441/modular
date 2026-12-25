@@ -745,7 +745,7 @@ static REGISTRY: &[Profile] = &[
         // VIDEO_MAX_COUNT (video_validation.py).
         media_counts: MediaCountCaps::per_kind(200, 20),
     },
-    // max/python/max/pipelines/architectures/gemma4/{image_processor,processing_utils}.py
+    // max/python/max/pipelines/architectures/gemma4_modulev3/{image_processor,processing_utils}.py
     Profile {
         name: "gemma4",
         vision: VisionConfig {
@@ -771,7 +771,7 @@ static REGISTRY: &[Profile] = &[
             template_markers: None,
             video_layout: VideoLayoutMode::PerFrame,
         },
-        // max/python/max/pipelines/architectures/gemma4/video_processor.py — one
+        // max/python/max/pipelines/architectures/gemma4_modulev3/video_processor.py — one
         // sampled VIDEO FRAME. Same tower and the very same resize function as
         // the image config; only the soft-token budget differs
         // (`Gemma4VideoProcessor` defaults `max_soft_tokens` to 70 against the
@@ -813,7 +813,7 @@ static REGISTRY: &[Profile] = &[
         media_counts: MediaCountCaps::DEFAULT,
     },
     // max/python/max/pipelines/architectures/qwen3vl_moe/tokenizer.py
-    // (qwen3vl_image_preprocessing) over qwen2_5vl/nn/qwen_vl_utils.py's
+    // (qwen3vl_image_preprocessing) over qwen3vl_moe/data_processing.py's
     // smart_resize. The image path always takes the area-budget branch: MAX
     // calls smart_resize with min/max_pixels only, never a long side, so the
     // long-side branch is disabled here (default 0) and hints are ignored.

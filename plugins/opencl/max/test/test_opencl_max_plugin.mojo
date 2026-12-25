@@ -10,37 +10,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
-"""Tests that the OpenCL targets select the OpenCL MAX plugin."""
+"""Tests the OpenCL MAX plugin's target selection and launch config checks."""
 
 from std.sys.info import _accelerator_arch
-from std.testing import TestSuite, assert_equal
+from std.testing import TestSuite, assert_equal, assert_raises
 
 from std._gpu.host.info import TargetAccelerator
+from max._driver.max_license.hal.status import STATUS_UNSUPPORTED, HALError
 from max._plugin import MaxPluginForTarget
 from max._plugin._overlay import TARGETS
 from max._plugin.opencl import OpenCLMaxPluginHooks
 from max._plugin.opencl.targets import (
-    _bmg_g21_target,
-    _intel_cpu_target,
-    _pocl_cpu_target,
+    INTEL_ARC_B580,
+    INTEL_CPU,
+    POCL_CPU,
 )
+from max.gpu.host import Dim, GridBlockLaunchConfig, LaunchAttribute
 
 
 def test_targets_select_opencl_max_plugin() raises:
-    comptime bmg = _bmg_g21_target
+    comptime bmg = INTEL_ARC_B580
     comptime assert MaxPluginForTarget[bmg] == OpenCLMaxPluginHooks[bmg]
-    comptime pocl = _pocl_cpu_target
+    comptime pocl = POCL_CPU
     comptime assert MaxPluginForTarget[pocl] == OpenCLMaxPluginHooks[pocl]
-    comptime intel_cpu = _intel_cpu_target
+    comptime intel_cpu = INTEL_CPU
     comptime assert (
         MaxPluginForTarget[intel_cpu] == OpenCLMaxPluginHooks[intel_cpu]
     )
 
 
 def test_warp_size_per_target() raises:
-    assert_equal(OpenCLMaxPluginHooks[_bmg_g21_target].warp_size, 32)
-    assert_equal(OpenCLMaxPluginHooks[_pocl_cpu_target].warp_size, 1)
-    assert_equal(OpenCLMaxPluginHooks[_intel_cpu_target].warp_size, 16)
+    assert_equal(OpenCLMaxPluginHooks[INTEL_ARC_B580].warp_size, 32)
+    assert_equal(OpenCLMaxPluginHooks[POCL_CPU].warp_size, 1)
+    assert_equal(OpenCLMaxPluginHooks[INTEL_CPU].warp_size, 16)
 
 
 def test_warp_size_of_built_target() raises:
@@ -59,6 +61,28 @@ def test_warp_size_of_built_target() raises:
         assert_equal(warp_size, 16)
     else:
         raise Error(t"unexpected OpenCL arch: {arch}")
+
+
+def _is_unsupported(e: HALError) -> Bool:
+    return e.status == STATUS_UNSUPPORTED
+
+
+def test_normalize_config_rejects_unsupported_launches() raises:
+    comptime Hooks = OpenCLMaxPluginHooks[POCL_CPU]
+    var no_attributes: List[LaunchAttribute] = []
+
+    var grid_block = GridBlockLaunchConfig(grid_dim=Dim(4), block_dim=Dim(8))
+    _ = Hooks._normalize_config(grid_block, Span(no_attributes))
+
+    var attributes = [LaunchAttribute.from_cluster_dim(Dim(2, 1, 1))]
+    with assert_raises(check=_is_unsupported):
+        _ = Hooks._normalize_config(grid_block, Span(attributes))
+
+    var shared_mem = GridBlockLaunchConfig(
+        grid_dim=Dim(4), block_dim=Dim(8), shared_mem_bytes=64
+    )
+    with assert_raises(check=_is_unsupported):
+        _ = Hooks._normalize_config(shared_mem, Span(no_attributes))
 
 
 def main() raises:

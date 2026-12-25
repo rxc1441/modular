@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from max import tree
 from max._artifact import overlap_helpers
 from max._artifact.model_artifact import ModelArtifact
 from max._artifact.overlap_helpers import (
@@ -29,6 +30,7 @@ from max._artifact.overlap_helpers import (
     artifact_helper_builds,
     attention_cache_count,
     compile_helpers,
+    feed_signal_bytes,
 )
 from max._artifact.pipeline_modules import PipelineModules
 from max._artifact.serialization import deserialize, serialize
@@ -43,7 +45,9 @@ from max.nn.kv_cache import (
     MultiKVCacheParams,
     RecurrentStateParams,
 )
-from max.tensor.sharding import BufferLayout
+from max.nn.legacy.graph_groups import TPSignals
+from max.tensor.sharding import BufferLayout, TensorLayout
+from max.tree import TreeDef
 
 
 def _tree(**children: object) -> MultiKVCacheParams:
@@ -102,6 +106,63 @@ def test_a_speculative_artifact_ships_its_one_feed_sliced_by_replica(
     assert [cache.device for cache in caches] == devices * 2
 
 
+@pytest.mark.parametrize("signal_bytes", [0, 64])
+def test_a_multi_device_feed_reaches_each_device_once(
+    signal_bytes: int,
+) -> None:
+    """Every cache of a device takes the same rows, so each device gets the
+    increments once, whatever the cache count: in one broadcast over the
+    decoder's signal buffers, which the feed takes last, or by one copy per
+    other device when the decoder takes none."""
+    (helper,) = artifact_helper_builds(
+        SpecFeed(tp=4, kv_groups=3, dp=2, signal_bytes=signal_bytes)
+    )
+    devices = [DeviceRef.GPU(i) for i in range(4)]
+    graph = helper.build(devices)
+    ir = str(graph)
+    if signal_bytes:
+        signals = [value.buffer for value in graph.inputs[-4:]]
+        assert [signal.device for signal in signals] == devices
+        assert all(signal.dtype == DType.uint8 for signal in signals)
+        assert ir.count("mo.distributed.broadcast") == 1
+        assert "mo.transfer" not in ir
+    else:
+        assert int(graph.inputs[-1].tensor.shape[0]) == 3
+        assert ir.count("mo.transfer") == 3
+
+
+def test_the_feed_shares_a_multi_device_graphs_signal_buffers() -> None:
+    """The feed takes the decoder's own signal buffers, so it reads their
+    size from the decoder's ``tp_signals`` group: 0 without one, and 0 on
+    one device, where a broadcast has no peer and the builder refuses one."""
+
+    class _Traced:
+        def __init__(self, inputs: object) -> None:
+            self.inputs = inputs
+
+        def graph_signature(self) -> tuple[list[TensorLayout], TreeDef]:
+            return tree.flatten(self.inputs, leaf=TensorLayout)
+
+    tokens = TensorLayout(DType.int64, ["tokens"], DeviceRef.CPU())
+
+    def traced(devices: int) -> _Traced:
+        signal = BufferLayout(DType.uint8, [64], DeviceRef.CPU())
+        return _Traced(
+            {"tokens": tokens, "signals": TPSignals(signal=(signal,) * devices)}
+        )
+
+    assert feed_signal_bytes(traced(2), 2) == 64
+    assert feed_signal_bytes(traced(1), 1) == 0
+    with pytest.raises(ArtifactError):
+        feed_signal_bytes(traced(2), 4)
+    assert feed_signal_bytes(_Traced({"tokens": tokens}), 2) == 0
+    (one_device,) = artifact_helper_builds(
+        SpecFeed(tp=1, kv_groups=1, dp=1, signal_bytes=64)
+    )
+    with pytest.raises(ValueError):
+        one_device.build([DeviceRef.CPU()])
+
+
 def test_the_artifact_feed_advances_positions_for_an_mrope_graph() -> None:
     (helper,) = artifact_helper_builds(
         SpecFeed(tp=2, kv_groups=1, dp=2, positions=True)
@@ -124,9 +185,7 @@ def test_the_mixed_feed_lands_each_row_at_its_token_offset() -> None:
     int32 drafts, and advances each verify row's position window, which
     starts k positions later than its token offset for each row ahead. A
     departed row changes nothing."""
-    feed = SpecFeed(
-        tp=1, kv_groups=1, dp=1, next_draft_dtype=DType.int32, positions=True
-    )
+    feed = SpecFeed(tp=1, kv_groups=1, dp=1, positions=True)
     (mixed,) = [
         helper
         for helper in artifact_helper_builds(feed)
@@ -150,7 +209,7 @@ def test_the_mixed_feed_lands_each_row_at_its_token_offset() -> None:
         cache,
         positions,
         np.array([1, 0, 0], dtype=np.int64),  # accepted
-        np.array([7, 8, 9], dtype=np.int64),  # next tokens
+        np.array([7, 8, 9], dtype=np.int32),  # next tokens
         np.array([[1, 2], [3, 4], [5, 6]], dtype=np.int32),  # next drafts
         np.array([1, 2, 3], dtype=np.int64),  # previous row -> current row
         np.array([5, 6, 7], dtype=np.int64),  # token offsets
@@ -178,7 +237,7 @@ def test_the_token_feed_lands_each_token_at_its_offset() -> None:
     _executed(
         graph,
         tokens,
-        np.array([7, 8, 9], dtype=np.int64),  # next tokens
+        np.array([7, 8, 9], dtype=np.int32),  # next tokens
         np.array([3, 4, 5], dtype=np.int64),  # token offsets
     )
     np.testing.assert_array_equal(tokens, [0, 0, 0, 7, 8])
@@ -193,7 +252,6 @@ def test_the_scored_feed_scatters_each_rows_scores() -> None:
         tp=1,
         kv_groups=1,
         dp=1,
-        next_draft_dtype=DType.int32,
         draft_scores=True,
     )
     graph = feed.packed_build()([DeviceRef.from_device(CPU())])
@@ -203,7 +261,7 @@ def test_the_scored_feed_scatters_each_rows_scores() -> None:
     scores = np.full(6, 9.0, dtype=np.float32)
     cache = np.full(3, 10, dtype=np.uint32)
     accepted = np.array([1, 2, 0], dtype=np.int64)
-    next_tokens = np.array([7, 8, 9], dtype=np.int64)
+    next_tokens = np.array([7, 8, 9], dtype=np.int32)
     next_drafts = np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=np.int32)
     prev_scores = np.array(
         [[0.5, 0.25, 0.125], [1.5, 1.25, 0.375], [2.5, 2.25, 0.625]],

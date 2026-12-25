@@ -32,15 +32,19 @@ from async_asgi_testclient import TestClient as AsyncTestClient
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient as SyncTestClient
-from max.pipelines.architectures.kimik2_5.tokenizer import (
+from max.pipelines.architectures.kimik2_5_modulev3.tokenizer import (
     TOOL_CALL_ARGUMENT_BEGIN,
     TOOL_CALL_BEGIN,
     TOOL_CALL_END,
     TOOL_CALLS_SECTION_BEGIN,
     TOOL_CALLS_SECTION_END,
 )
-from max.pipelines.architectures.kimik2_5.tool_parser import KimiToolParser
-from max.pipelines.architectures.qwen3_5.tool_parser import Qwen3_5ToolParser
+from max.pipelines.architectures.kimik2_5_modulev3.tool_parser import (
+    KimiToolParser,
+)
+from max.pipelines.architectures.qwen3_5_modulev3.tool_parser import (
+    Qwen3_5ToolParser,
+)
 from max.pipelines.context import (
     BaseContext,
     GenerationStatus,
@@ -138,7 +142,7 @@ from PIL import Image
 from pydantic import AnyUrl, ValidationError
 from sse_starlette.sse import AppStatus
 from starlette.types import Message, Scope
-from transformers import PretrainedConfig
+from transformers import PreTrainedConfig
 
 if sys.version_info >= (3, 11):
     from asyncio import TaskGroup
@@ -501,7 +505,7 @@ def text_tokenizer_app(
     tokenizer_config = MagicMock()
     tokenizer_config.tokenizer_impl = None
     tokenizer_config.draft_model = None
-    tokenizer_config.model.huggingface_config = PretrainedConfig(
+    tokenizer_config.model.huggingface_config = PreTrainedConfig(
         vocab_size=_TESTDATA_VOCAB_SIZE
     )
     serving_settings = ServingTokenGeneratorSettings(
@@ -4415,7 +4419,7 @@ async def test_completion_logprobs_with_speculative_decoding_rejected(
     _assert_speculative_logprobs_error(response)
 
 
-@pytest_asyncio.fixture(scope="function")
+@pytest.fixture
 def enable_echo_app(mock_pipeline_config: PipelineConfig) -> FastAPI:
     model = mock_pipeline_config.model.model_copy(update={"enable_echo": True})
     serving_settings = ServingTokenGeneratorSettings(

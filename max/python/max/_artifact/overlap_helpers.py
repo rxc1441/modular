@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
-from typing import Any
+from typing import Any, Protocol
 
 from max import tree
 from max.driver import Device
@@ -55,6 +55,11 @@ from .value_types import ArtifactError
 # and the scheduler's slot-index type.
 _TOK = DType.int64
 
+# Sampled and draft tokens leave the graphs as int32, so the feeds take int32
+# tokens and drafts and widen them into the int64 inputs they scatter into.
+_DRAFT = DType.int32
+_SAMPLED = DType.int32
+
 
 def _build_realize_future_tokens_inplace(device_ref: DeviceRef) -> Graph:
     """Builds the graph that feeds the next decode batch's token input in place.
@@ -80,7 +85,7 @@ def _build_realize_future_tokens_inplace(device_ref: DeviceRef) -> Graph:
     symbolic so one MEF serves every batch size.
     """
     dest_type = BufferType(_TOK, ["curr_batch"], device_ref)
-    prev_tokens_type = TensorType(_TOK, ["prev_batch"], device_ref)
+    prev_tokens_type = TensorType(_SAMPLED, ["prev_batch"], device_ref)
     prev_to_curr_type = TensorType(_TOK, ["prev_batch"], device_ref)
     with Graph(
         "realize_future_tokens_inplace",
@@ -91,7 +96,7 @@ def _build_realize_future_tokens_inplace(device_ref: DeviceRef) -> Graph:
         prev_to_curr_map = graph.inputs[2].tensor
         realized = scatter_nd_skip_oob_indices(
             input=ops.buffer_load(dest_tokens),
-            updates=prev_generated_tokens,
+            updates=prev_generated_tokens.cast(_TOK),
             indices=ops.unsqueeze(prev_to_curr_map, axis=-1),
         )
         ops.buffer_store(dest_tokens, realized)
@@ -104,23 +109,21 @@ def _build_realize_future_tokens_inplace(device_ref: DeviceRef) -> Graph:
 def spec_realize_mixed_inplace_graph_name(
     dp: int,
     kv_groups: int,
-    next_draft_dtype: DType = DType.int32,
     positions: bool = False,
     draft_scores: bool = False,
+    broadcast: bool = False,
 ) -> str:
     """Returns the name of the speculative overlap feed for its geometry.
 
-    The geometry is ``(dp, kv_groups)``, the next drafts' dtype, and whether
-    the feed advances positions and scatters draft scores.
+    The geometry is ``(dp, kv_groups)`` and whether the feed advances
+    positions, scatters draft scores and broadcasts the cache-length bump
+    over signal buffers.
     """
-    if next_draft_dtype == DType.int32:
-        suffix = "_i32drafts"
-    else:
-        suffix = ""
-    if positions:
-        suffix += "_positions"
+    suffix = "_positions" if positions else ""
     if draft_scores:
         suffix += "_scores"
+    if broadcast:
+        suffix += "_bcast"
     return f"spec_realize_mixed_inplace_dp{dp}_kv{kv_groups}{suffix}"
 
 
@@ -234,9 +237,9 @@ def _build_spec_realize_inplace_dp(
     device_refs: list[DeviceRef],
     data_parallel_degree: int,
     kv_groups: int,
-    next_draft_dtype: DType = _TOK,
     positions: bool = False,
     draft_scores: bool = False,
+    signal_bytes: int = 0,
 ) -> Graph:
     """Graph: the speculative overlap feed, in place, in one dispatch.
 
@@ -247,11 +250,14 @@ def _build_spec_realize_inplace_dp(
 
     A data-parallel export serves each attention replica's rows on that
     replica's devices, so the ``cache_lengths`` destinations hold one
-    replica's rows. The increment is one global scatter, as the row map and
-    the previous step's outputs are global, but each (group, device)
-    destination is bumped with its own replica's rows-portion of it, sliced
-    by the CPU replica bounds the engine wires per step. All groups of one
-    device share the same rows, so they share the same slice::
+    replica's rows. The increment is one global scatter on the first device,
+    as the row map and the previous step's outputs are global, but each
+    (group, device) destination is bumped with its own replica's
+    rows-portion of it, sliced by the CPU replica bounds the engine wires per
+    step. All groups of one device share the same rows, so each device gets
+    the increment once: in one broadcast over the decoder's signal buffers
+    when the build takes them (``signal_bytes``), else by one copy per
+    device::
 
         dest_tokens[offsets[prev]] = prev_next_tokens[prev]
         dest_draft[curr]           = prev_next_draft[prev]
@@ -267,9 +273,9 @@ def _build_spec_realize_inplace_dp(
     at one KV group it serves an engine that keeps one cache-length buffer
     per device for all its caches.
 
-    ``next_draft_dtype`` is the dtype the served model's fused graph emits
-    its ``next_draft_tokens`` at. The destination stays the engine's int64
-    draft input either way; a narrower source is widened at the scatter.
+    The previous tokens and drafts are the fused graph's int32 outputs. The
+    destinations stay the engine's int64 inputs, so the sources are widened
+    at the scatter.
 
     With ``positions`` the step also takes ``[3, merged_seq_len]`` position
     ids (M-RoPE) after the cache destinations, each row's window advanced by
@@ -280,8 +286,9 @@ def _build_spec_realize_inplace_dp(
     Input order: ``dest_tokens``, ``dest_draft``, ``dest_cache`` (group-major,
     device-minor), ``dest_positions`` when built with them, then
     ``prev_num_accepted``, ``prev_next_tokens``, ``prev_next_draft``,
-    ``prev_to_curr_map``, the token offsets, and the ``[dp + 1]`` replica
-    row bounds on the host.
+    ``prev_to_curr_map``, the token offsets, the ``[dp + 1]`` replica row
+    bounds on the host, and with ``signal_bytes`` one ``uint8`` signal
+    buffer of that size per device, the decoder's own.
 
     ``draft_scores`` adds the per-row draft scores beside the drafts: one
     more float32 destination right after the drafts one, scattered from one
@@ -295,6 +302,11 @@ def _build_spec_realize_inplace_dp(
         raise ValueError(
             f"DP spec feedback needs a replica count dividing {n_devices}, "
             f"got {data_parallel_degree}"
+        )
+    if signal_bytes and n_devices < 2:
+        raise ValueError(
+            "a feed on one device has nothing to broadcast: build it without"
+            " signal buffers"
         )
     per_replica = n_devices // data_parallel_degree
     dev0 = device_refs[0]
@@ -319,8 +331,8 @@ def _build_spec_realize_inplace_dp(
         dest_types.append(BufferType(_TOK, [3, "merged_seq_len"], dev0))
     prev_types = [
         TensorType(_TOK, ["prev_batch"], dev0),  # num_accepted
-        TensorType(_TOK, ["prev_batch"], dev0),  # next_tokens
-        TensorType(next_draft_dtype, ["prev_batch", "prev_k"], dev0),
+        TensorType(_SAMPLED, ["prev_batch"], dev0),  # next_tokens
+        TensorType(_DRAFT, ["prev_batch", "prev_k"], dev0),  # drafts
     ]
     if draft_scores:
         prev_types.append(
@@ -335,14 +347,22 @@ def _build_spec_realize_inplace_dp(
     prev_types.append(
         TensorType(_TOK, [data_parallel_degree + 1], DeviceRef.CPU())
     )
+    n_inputs = len(dest_types) + len(prev_types)
+    signal_types = (
+        [BufferType(DType.uint8, [signal_bytes], dev) for dev in device_refs]
+        if signal_bytes
+        else []
+    )
     name = spec_realize_mixed_inplace_graph_name(
         data_parallel_degree,
         kv_groups,
-        next_draft_dtype,
         positions,
         draft_scores,
+        broadcast=bool(signal_bytes),
     )
-    with Graph(name, input_types=[*dest_types, *prev_types]) as graph:
+    with Graph(
+        name, input_types=[*dest_types, *prev_types, *signal_types]
+    ) as graph:
         n_dest = len(dest_types)
         n_cache = kv_groups * n_devices
         prev = iter(graph.inputs[n_dest:])
@@ -365,19 +385,12 @@ def _build_spec_realize_inplace_dp(
             dest_tokens,
             scatter_nd_skip_oob_indices(
                 input=ops.buffer_load(dest_tokens),
-                updates=prev_next_tokens,
+                updates=prev_next_tokens.cast(_TOK),
                 indices=ops.unsqueeze(offsets, axis=-1),
             ),
         )
         dest_draft = graph.inputs[1].buffer
-        # A narrower draft source widens here; the int64 default casts
-        # nothing.
-        draft_updates = (
-            prev_next_draft
-            if next_draft_dtype == _TOK
-            else prev_next_draft.cast(_TOK)
-        )
-        _feed_drafts(dest_draft, draft_updates, indices)
+        _feed_drafts(dest_draft, prev_next_draft.cast(_TOK), indices)
         k = dest_draft.shape[1]
         if prev_scores is not None:
             _feed_flat(
@@ -394,20 +407,31 @@ def _build_spec_realize_inplace_dp(
         increments = scatter_nd_skip_oob_indices(
             input=zeros, updates=prev_num_accepted + one, indices=indices
         )
-        for group in range(kv_groups):
-            for i, dev in enumerate(device_refs):
-                replica = i // per_replica
-                local = ops.slice_tensor(
-                    increments,
-                    [
-                        (
-                            slice(splits[replica], splits[replica + 1]),
-                            f"replica_{replica}_batch",
-                        )
-                    ],
-                )
-                if dev != dev0:
-                    local = ops.transfer_to(local, dev)
+        # Every device's groups take the same rows, so each device gets them
+        # once: in one collective over the decoder's signal buffers, or by
+        # one copy per device when the decoder takes none.
+        shared = (
+            ops.distributed_broadcast(
+                increments,
+                [value.buffer for value in graph.inputs[n_inputs:]],
+            )
+            if signal_bytes
+            else [increments] * n_devices
+        )
+        for i, dev in enumerate(device_refs):
+            replica = i // per_replica
+            local = ops.slice_tensor(
+                shared[i],
+                [
+                    (
+                        slice(splits[replica], splits[replica + 1]),
+                        f"replica_{replica}_batch",
+                    )
+                ],
+            )
+            if local.device != dev:
+                local = ops.transfer_to(local, dev)
+            for group in range(kv_groups):
                 dest = dest_cache[group * n_devices + i]
                 bumped = (ops.buffer_load(dest).cast(_TOK) + local).cast(
                     DType.uint32
@@ -449,7 +473,6 @@ class SpecFeed:
     dp: int = 1
     """The data-parallel replicas the feed slices each device's cache-length
     bump by."""
-    next_draft_dtype: DType = DType.int64
     positions: bool = False
     """Whether the feed also advances 3-axis positions."""
     draft_scores: bool = False
@@ -457,6 +480,10 @@ class SpecFeed:
     drafts: bool = True
     """Whether the step feeds drafts: ``False`` for a sampled decoder's
     feed, which writes tokens alone (:func:`artifact_helper_builds`)."""
+    signal_bytes: int = 0
+    """The size of each of the decoder's signal buffers, one per device,
+    which the feed then takes last and broadcasts the cache-length bump
+    over; 0 when the feed broadcasts nothing (:func:`feed_signal_bytes`)."""
 
     def packed_build(self) -> Callable[[list[DeviceRef]], Graph]:
         """Returns the builder of the speculative feed.
@@ -467,9 +494,9 @@ class SpecFeed:
             _build_spec_realize_inplace_dp,
             data_parallel_degree=self.dp,
             kv_groups=self.kv_groups,
-            next_draft_dtype=self.next_draft_dtype,
             positions=self.positions,
             draft_scores=self.draft_scores,
+            signal_bytes=self.signal_bytes,
         )
 
 
@@ -484,6 +511,60 @@ def attention_cache_count(params: CacheLeafParamInterface) -> int:
             attention_cache_count(child) for child in params.children.values()
         )
     return 0 if isinstance(params, RecurrentStateParams) else 1
+
+
+class SignedGraph(Protocol):
+    """A compiled graph that reports every input, its signal buffers too."""
+
+    def graph_signature(self) -> tuple[list[TensorLayout], tree.TreeDef]:
+        """Returns the layouts and the structure of every graph input."""
+        ...
+
+
+def feed_signal_bytes(graph: SignedGraph, devices: int) -> int:
+    """Returns the size of the signal buffers an overlap feed shares with a graph.
+
+    The buffers are the graph's ``tp_signals`` group, one per device, which a
+    serving engine allocates once and wires into every graph that takes it.
+    A feed built with this size takes the same buffers and broadcasts over
+    them, which needs two devices or more.
+
+    Args:
+        graph: The compiled graph the feed feeds.
+        devices: The devices the graph spans.
+
+    Returns:
+        The size in bytes, or 0 when the graph takes no signal buffers or
+        spans one device.
+
+    Raises:
+        ArtifactError: If the signal buffers are not one rank-1 ``uint8``
+            buffer of one size per device.
+    """
+    if devices < 2:
+        return 0
+    layouts, in_tree = graph.graph_signature()
+    pending = [tree.unflatten(in_tree, layouts)]
+    while pending:
+        node = pending.pop()
+        if tree.kind_of(type(node)) == "tp_signals":
+            buffers = node["signal"]
+            kinds = {(buffer.dtype, len(buffer.shape)) for buffer in buffers}
+            sizes = {int(buffer.shape[0]) for buffer in buffers}
+            if (
+                len(buffers) != devices
+                or kinds != {(DType.uint8, 1)}
+                or len(sizes) != 1
+            ):
+                raise ArtifactError(
+                    f"the graph takes {len(buffers)} signal buffers over"
+                    f" {devices} devices, not one rank-1 uint8 buffer of one"
+                    " size per device"
+                )
+            return sizes.pop()
+        if tree.is_node(node):
+            pending.extend(tree.flatten_one_level(node)[0])
+    return 0
 
 
 @dataclass(frozen=True)
@@ -546,9 +627,9 @@ def artifact_helper_builds(
         tp=feed.tp,
         kv_groups=feed.kv_groups,
         dp=feed.dp,
-        next_draft_dtype=feed.next_draft_dtype,
         positions=feed.positions,
         draft_scores=per_row_verify,
+        signal_bytes=feed.signal_bytes,
     )
     return [
         HelperBuild(
